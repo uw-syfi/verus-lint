@@ -1,4 +1,5 @@
 //! The runner over a real workspace on disk: crate discovery, `--rule`, `--changed`, levels,
+#![allow(clippy::unwrap_used, reason = "test helpers")]
 //! test-code policy and parse errors.
 
 use std::fs;

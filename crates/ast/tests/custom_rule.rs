@@ -1,4 +1,5 @@
 //! A project rule registered beside the built-ins runs on the same footing: the runner scopes it,
+#![allow(clippy::unwrap_used, reason = "test helpers")]
 //! sets its level and tags its findings.
 
 use verus_lint_ast::check_snippet_with_registry as check;
