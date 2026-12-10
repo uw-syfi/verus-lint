@@ -236,6 +236,46 @@ pub struct UsePath {
     pub col: u32,
 }
 
+/// What a type definition is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeKind {
+    /// `struct`.
+    Struct,
+    /// `enum`.
+    Enum,
+    /// `type` alias.
+    Alias,
+}
+
+impl TypeKind {
+    /// The keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Alias => "type",
+        }
+    }
+}
+
+/// An item-level `struct`, `enum` or `type` definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeDef {
+    /// Which.
+    pub kind: TypeKind,
+    /// The name.
+    pub name: String,
+    /// Declared `pub` (not `pub(crate)` or private).
+    pub public: bool,
+    /// For a struct with exactly one field: that field's type, tokens joined without spaces.
+    pub single_field: Option<String>,
+    /// Line of the name.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
 /// A named struct field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldInfo {
@@ -372,6 +412,8 @@ pub struct ParsedFile {
     pub use_paths: Vec<UsePath>,
     /// Named struct fields.
     pub fields: Vec<FieldInfo>,
+    /// Item-level `struct`, `enum` and `type` definitions.
+    pub types: Vec<TypeDef>,
     /// The parse error, if `verus_syn` rejected the file (`line:col: message`).
     pub parse_error: Option<String>,
 }
@@ -921,6 +963,24 @@ impl<'ast> Visit<'ast> for Collector {
 
     fn visit_item_struct(&mut self, i: &'ast verus_syn::ItemStruct) {
         let public = is_pub(&i.vis);
+        let single_field = match &i.fields {
+            verus_syn::Fields::Named(n) if n.named.len() == 1 => {
+                Some(compact(quote_tokens(&n.named[0].ty)))
+            }
+            verus_syn::Fields::Unnamed(u) if u.unnamed.len() == 1 => {
+                Some(compact(quote_tokens(&u.unnamed[0].ty)))
+            }
+            _ => None,
+        };
+        let (line, col) = pos(i.ident.span());
+        self.out.types.push(TypeDef {
+            kind: TypeKind::Struct,
+            name: i.ident.to_string(),
+            public,
+            single_field,
+            line,
+            col,
+        });
         if let verus_syn::Fields::Named(n) = &i.fields {
             for f in &n.named {
                 if let Some(id) = &f.ident {
@@ -1042,8 +1102,29 @@ impl<'ast> Visit<'ast> for Collector {
         visit::visit_item_use(self, i);
     }
 
+    fn visit_item_enum(&mut self, i: &'ast verus_syn::ItemEnum) {
+        let (line, col) = pos(i.ident.span());
+        self.out.types.push(TypeDef {
+            kind: TypeKind::Enum,
+            name: i.ident.to_string(),
+            public: is_pub(&i.vis),
+            single_field: None,
+            line,
+            col,
+        });
+        visit::visit_item_enum(self, i);
+    }
+
     fn visit_item_type(&mut self, i: &'ast verus_syn::ItemType) {
         let (line, col) = pos(i.ident.span());
+        self.out.types.push(TypeDef {
+            kind: TypeKind::Alias,
+            name: i.ident.to_string(),
+            public: is_pub(&i.vis),
+            single_field: None,
+            line,
+            col,
+        });
         let mut target_idents = Vec::new();
         idents_in(quote_tokens(&i.ty), &mut target_idents);
         self.out.type_aliases.push(TypeAlias {

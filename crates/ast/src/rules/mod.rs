@@ -9,6 +9,7 @@ pub mod forbid_type_pattern;
 pub mod forbid_use_path;
 pub mod lint_policy;
 pub mod modes;
+pub mod no_duplicate_pub_type_name;
 pub mod no_exec_layers;
 pub mod no_trivial_spec_body;
 pub mod no_unused_spec_param;
@@ -18,12 +19,13 @@ pub mod quarantined_syntax;
 pub mod require_main_call;
 pub mod restrict_reveal;
 pub mod restricted_constructors;
+pub mod single_home_newtype;
 pub mod spec_readability;
 pub mod tcb_boundary;
 
 /// Register every built-in rule.
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 16] = [
+    let all: [(&'static str, &'static str, crate::Factory); 18] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -94,6 +96,16 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             require_main_call::ID,
             require_main_call::SUMMARY,
             require_main_call::factory,
+        ),
+        (
+            no_duplicate_pub_type_name::ID,
+            no_duplicate_pub_type_name::SUMMARY,
+            no_duplicate_pub_type_name::factory,
+        ),
+        (
+            single_home_newtype::ID,
+            single_home_newtype::SUMMARY,
+            single_home_newtype::factory,
         ),
         (
             restrict_reveal::ID,

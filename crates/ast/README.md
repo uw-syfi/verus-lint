@@ -60,6 +60,8 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `restrict_reveal` | file | `symbols`: each name is `reveal`ed only in its allowed globs |
 | `forbid_use_path` | file | `paths` (`std::net`) neither imported nor named inline |
 | `require_main_call` | file | The entry point (`function`, default `main`) calls one of `calls` (`run_server`) |
+| `no_duplicate_pub_type_name` | workspace | A `pub struct`/`enum`/`type` name is defined in one crate only (`allow` for names that may repeat; test code not counted) |
+| `single_home_newtype` | file | A `pub` struct with one scalar field (`u8`..`u128`, `usize`, `NonZero*`, `int`, `nat`, `real`, `[u8; N]`; `extra_types`) only outside `exclude`, the vocabulary modules |
 | `crate_hygiene` | file / crate | `max_crate_lines`, `max_crate_non_test_lines`, `max_file_lines`; `forbid_macros` (`println`, `dbg`); `forbid_identifiers` (regex over identifiers and string contents, not comments); `forbid_crate_names`; `const_true_predicates` (`fn wf() -> bool { true }`); `test_modules_gated`; `forbid_verus` |
 
 Each rule's module documentation in `src/rules/` has a config example. Token patterns are
