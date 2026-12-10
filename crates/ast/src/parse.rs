@@ -580,12 +580,12 @@ struct RestFinder(Vec<RestPattern>);
 
 impl<'ast> Visit<'ast> for RestFinder {
     fn visit_pat_struct(&mut self, i: &'ast verus_syn::PatStruct) {
-        if let (Some(r), Some(first)) = (&i.rest, i.path.segments.first()) {
-            let _ = r;
+        if let (Some(_), Some(first)) = (&i.rest, i.path.segments.first()) {
             let (line, col) = pos(first.ident.span());
             self.0.push(RestPattern {
                 path: path_string(&i.path),
                 tuple: false,
+                binds: !i.fields.is_empty(),
                 line,
                 col,
             });
@@ -601,6 +601,10 @@ impl<'ast> Visit<'ast> for RestFinder {
             self.0.push(RestPattern {
                 path: path_string(&i.path),
                 tuple: true,
+                binds: i
+                    .elems
+                    .iter()
+                    .any(|e| !matches!(e, verus_syn::Pat::Rest(_))),
                 line,
                 col,
             });
