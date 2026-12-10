@@ -8,7 +8,7 @@
 
 [[crate]]
 name = "verus-lint"
-allow = []
+allow = ["verus-lint-ast"]
 
 # Dispatch: the supported-release table and adapter selection. The adapters are its children.
 [[crate.module]]
@@ -95,3 +95,8 @@ deny = ["adapters::*", "sexp", "facts"]
 [[crate]]
 name = "verus-lint-example-rules"
 allow = ["verus-lint"]
+
+# The source-level pass: no fact store, no Verus driver, so it installs and runs on its own.
+[[crate]]
+name = "verus-lint-ast"
+allow = []

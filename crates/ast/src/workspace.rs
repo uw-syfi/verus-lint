@@ -1,0 +1,347 @@
+//! The workspace: its crates and parsed files, and the per-rule view rules read.
+
+use crate::parse::ParsedFile;
+use anyhow::{Context, Result};
+use globset::{GlobSet, GlobSetBuilder};
+use rayon::prelude::*;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// One crate of the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrateInfo {
+    /// Package name.
+    pub name: String,
+    /// Directory relative to the workspace root, `/`-separated (`""` for the root package).
+    pub dir: String,
+    /// Indices into [`Workspace::files`] of the crate's `.rs` files.
+    pub files: Vec<usize>,
+}
+
+/// Every crate and parsed file, plus the non-Rust files rules read (ledgers).
+#[derive(Debug, Default)]
+pub struct Workspace {
+    /// Root directory (empty for an in-memory workspace).
+    pub root: PathBuf,
+    /// Crates, sorted by directory.
+    pub crates: Vec<CrateInfo>,
+    /// Parsed files, sorted by path.
+    pub files: Vec<ParsedFile>,
+    /// In-memory non-Rust files by workspace-relative path (snippets); read before the disk.
+    pub virtual_files: BTreeMap<String, String>,
+    /// The `test_files` globs: paths that are test code as a whole.
+    pub test_files: GlobSet,
+}
+
+/// Compile workspace-relative globs: `*` stays inside one directory, `**` crosses them.
+///
+/// # Errors
+/// A malformed glob.
+pub fn globset(globs: &[String]) -> Result<GlobSet> {
+    let mut b = GlobSetBuilder::new();
+    for g in globs {
+        b.add(
+            globset::GlobBuilder::new(g)
+                .literal_separator(true)
+                .build()
+                .with_context(|| format!("bad glob `{g}`"))?,
+        );
+    }
+    Ok(b.build()?)
+}
+
+fn is_rs(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+}
+
+fn rel(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn package_name(manifest: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(manifest).ok()?;
+    let doc: toml::Table = toml::from_str(&text).ok()?;
+    doc.get("package")?.get("name")?.as_str().map(String::from)
+}
+
+fn walk_rs(dir: &Path, crate_dir: &Path, skip: &[String], out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for e in entries {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if name == "target" || name.starts_with('.') || skip.contains(&name) {
+                continue;
+            }
+            if p != crate_dir && p.join("Cargo.toml").exists() {
+                continue; // a nested crate owns its own files
+            }
+            walk_rs(&p, crate_dir, skip, out);
+        } else if ft.is_file() && is_rs(&name) {
+            out.push(p);
+        }
+    }
+}
+
+impl Workspace {
+    /// Discover the crates of the Cargo workspace at `root` (its `[workspace] members` globs and
+    /// a root `[package]`), and parse every `.rs` file under them in parallel.
+    ///
+    /// # Errors
+    /// No readable `Cargo.toml` at `root`, or a bad glob.
+    pub fn load(root: &Path, test_files: &[String], skip_dirs: &[String]) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("workspace root {}", root.display()))?;
+        let manifest = root.join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .with_context(|| format!("reading {}", manifest.display()))?;
+        let doc: toml::Table =
+            toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if doc.contains_key("package") {
+            dirs.push(root.clone());
+        }
+        let ws = doc.get("workspace");
+        let list = |k: &str| -> Vec<String> {
+            ws.and_then(|w| w.get(k))
+                .and_then(toml::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let excluded = globset(&list("exclude"))?;
+        for m in list("members") {
+            let pat = root.join(&m).to_string_lossy().into_owned();
+            for p in glob::glob(&pat)
+                .with_context(|| format!("bad member glob `{m}`"))?
+                .flatten()
+            {
+                if p.join("Cargo.toml").is_file()
+                    && !excluded.is_match(rel(&root, &p))
+                    && !dirs.contains(&p)
+                {
+                    dirs.push(p);
+                }
+            }
+        }
+        let mut crates: Vec<(CrateInfo, Vec<PathBuf>)> = dirs
+            .iter()
+            .filter_map(|d| {
+                let name = package_name(&d.join("Cargo.toml"))?;
+                let mut files = Vec::new();
+                walk_rs(d, d, skip_dirs, &mut files);
+                Some((
+                    CrateInfo {
+                        name,
+                        dir: rel(&root, d),
+                        files: Vec::new(),
+                    },
+                    files,
+                ))
+            })
+            .collect();
+        crates.sort_by(|a, b| a.0.dir.cmp(&b.0.dir));
+        let tests = globset(test_files)?;
+        let mut jobs: Vec<(usize, String, PathBuf)> = Vec::new();
+        for (ci, (_, files)) in crates.iter().enumerate() {
+            for f in files {
+                jobs.push((ci, rel(&root, f), f.clone()));
+            }
+        }
+        jobs.sort_by(|a, b| a.1.cmp(&b.1));
+        let files: Vec<ParsedFile> = jobs
+            .par_iter()
+            .map(|(ci, r, p)| {
+                let src = std::fs::read_to_string(p).unwrap_or_default();
+                let mut f = ParsedFile::parse(r, src, tests.is_match(r));
+                f.crate_index = Some(*ci);
+                f
+            })
+            .collect();
+        let mut crates: Vec<CrateInfo> = crates.into_iter().map(|(c, _)| c).collect();
+        for (i, f) in files.iter().enumerate() {
+            if let Some(ci) = f.crate_index {
+                crates[ci].files.push(i);
+            }
+        }
+        Ok(Self {
+            root,
+            crates,
+            files,
+            virtual_files: BTreeMap::new(),
+            test_files: tests,
+        })
+    }
+
+    /// Build an in-memory workspace from `(path, contents)` pairs. `.rs` files are parsed; a
+    /// `Cargo.toml` names the crate of its directory; any other file is a virtual file. A `.rs`
+    /// file under no `Cargo.toml` belongs to the crate whose directory is the part of its path
+    /// before `/src/` (or its parent directory), named after that directory.
+    ///
+    /// # Errors
+    /// A bad `test_files` glob.
+    pub fn from_memory(files: &[(&str, &str)], test_files: &[String]) -> Result<Self> {
+        let tests = globset(test_files)?;
+        let mut named: BTreeMap<String, String> = BTreeMap::new();
+        let mut virtual_files = BTreeMap::new();
+        for (p, text) in files {
+            if let Some(dir) = p.strip_suffix("Cargo.toml") {
+                let dir = dir.trim_end_matches('/').to_string();
+                let name = toml::from_str::<toml::Table>(text)
+                    .ok()
+                    .and_then(|d| d.get("package")?.get("name")?.as_str().map(String::from))
+                    .unwrap_or_else(|| dir.replace('/', "-"));
+                named.insert(dir, name);
+            } else if !is_rs(p) {
+                virtual_files.insert((*p).to_string(), (*text).to_string());
+            }
+        }
+        let mut rs: Vec<(&str, &str)> = files.iter().copied().filter(|(p, _)| is_rs(p)).collect();
+        rs.sort_unstable();
+        let mut crate_dirs: BTreeMap<String, String> = named.clone();
+        let owner = |p: &str, named: &BTreeMap<String, String>| -> String {
+            if let Some(d) = named
+                .keys()
+                .filter(|d| d.is_empty() || p.starts_with(&format!("{d}/")))
+                .max_by_key(|d| d.len())
+            {
+                return d.clone();
+            }
+            p.find("/src/").map_or_else(
+                || {
+                    p.rsplit_once('/')
+                        .map_or(String::new(), |(d, _)| d.to_string())
+                },
+                |i| p[..i].to_string(),
+            )
+        };
+        for (p, _) in &rs {
+            let d = owner(p, &named);
+            crate_dirs.entry(d.clone()).or_insert_with(|| {
+                if d.is_empty() {
+                    "root".into()
+                } else {
+                    d.replace('/', "-")
+                }
+            });
+        }
+        let mut crates: Vec<CrateInfo> = crate_dirs
+            .into_iter()
+            .map(|(dir, name)| CrateInfo {
+                name,
+                dir,
+                files: Vec::new(),
+            })
+            .collect();
+        crates.sort_by(|a, b| a.dir.cmp(&b.dir));
+        let mut parsed = Vec::new();
+        for (i, (p, text)) in rs.iter().enumerate() {
+            let d = owner(p, &named);
+            let ci = crates.iter().position(|c| c.dir == d);
+            let mut f = ParsedFile::parse(p, (*text).to_string(), tests.is_match(p));
+            f.crate_index = ci;
+            if let Some(ci) = ci {
+                crates[ci].files.push(i);
+            }
+            parsed.push(f);
+        }
+        Ok(Self {
+            root: PathBuf::new(),
+            crates,
+            files: parsed,
+            virtual_files,
+            test_files: tests,
+        })
+    }
+
+    /// Read a workspace-relative non-source file (a ledger): the in-memory copy, else the disk.
+    #[must_use]
+    pub fn read(&self, rel: &str) -> Option<String> {
+        if let Some(t) = self.virtual_files.get(rel) {
+            return Some(t.clone());
+        }
+        if self.root.as_os_str().is_empty() {
+            return None;
+        }
+        std::fs::read_to_string(self.root.join(rel)).ok()
+    }
+}
+
+/// What one rule instance sees: the workspace, restricted by the runner to the files the
+/// instance's `include`/`exclude` globs select. Rules never filter paths themselves.
+#[derive(Clone, Copy)]
+pub struct WorkspaceCtx<'a> {
+    /// The whole workspace.
+    pub ws: &'a Workspace,
+    pub(crate) in_scope: &'a [bool],
+}
+
+impl<'a> WorkspaceCtx<'a> {
+    /// The files this instance judges.
+    pub fn files(&self) -> impl Iterator<Item = &'a ParsedFile> + 'a {
+        let scope = self.in_scope;
+        self.ws
+            .files
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| scope[*i])
+            .map(|(_, f)| f)
+    }
+
+    /// Does this instance judge the file?
+    #[must_use]
+    pub fn in_scope(&self, file: &ParsedFile) -> bool {
+        self.ws
+            .files
+            .binary_search_by(|f| f.path.as_str().cmp(&file.path))
+            .is_ok_and(|i| self.in_scope[i])
+    }
+
+    /// Every crate.
+    #[must_use]
+    pub fn crates(&self) -> &'a [CrateInfo] {
+        &self.ws.crates
+    }
+
+    /// The crate owning a file.
+    #[must_use]
+    pub fn crate_of(&self, file: &ParsedFile) -> Option<&'a CrateInfo> {
+        file.crate_index.map(|i| &self.ws.crates[i])
+    }
+
+    /// The in-scope files of one crate.
+    pub fn crate_files(&self, c: &'a CrateInfo) -> impl Iterator<Item = &'a ParsedFile> + 'a {
+        let scope = self.in_scope;
+        let ws = self.ws;
+        c.files
+            .iter()
+            .filter(move |&&i| scope[i])
+            .map(move |&i| &ws.files[i])
+    }
+
+    /// Read a workspace-relative non-source file.
+    #[must_use]
+    pub fn read(&self, rel: &str) -> Option<String> {
+        self.ws.read(rel)
+    }
+
+    /// Is a workspace-relative path test code as a whole (`[ast] test_files`)?
+    #[must_use]
+    pub fn is_test_path(&self, rel: &str) -> bool {
+        self.ws.test_files.is_match(rel)
+    }
+}

@@ -21,6 +21,8 @@ pub mod verify;
 pub mod version;
 
 pub use cli::run;
+/// The source-level pass (`verus-lint ast`): rule trait, registry, built-in rules and runner.
+pub use verus_lint_ast as ast;
 
 /// Compiles the Rust examples of `docs/api.md` as doctests so they cannot drift from the crate.
 #[cfg(doctest)]

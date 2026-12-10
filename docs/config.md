@@ -147,6 +147,13 @@ Entities in the file that a rule no longer reports are listed as fixed. They
 stay until the next `--update-baseline`, so the baseline only shrinks on
 purpose. Commit the file.
 
+## `[ast]`
+
+The source-level pass (`verus-lint ast`) reads only this section; the other
+commands ignore it. Its keys and every built-in rule's parameters are in
+[crates/ast/README.md](../crates/ast/README.md) and in each rule's module
+documentation (`crates/ast/src/rules/`).
+
 ## Command-line settings that have no config key
 
 `--workspace`, `--config`, `--out` (database and log directory, default
