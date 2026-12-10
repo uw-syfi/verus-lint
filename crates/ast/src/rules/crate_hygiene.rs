@@ -186,6 +186,9 @@ impl Rule {
                 }
             }
         }
+    }
+
+    fn wf_const(&self, f: &ParsedFile, out: &mut Vec<Diagnostic>) {
         for func in f.fns.iter().filter(|x| {
             x.mode == FnMode::Exec
                 && x.body_is_true
