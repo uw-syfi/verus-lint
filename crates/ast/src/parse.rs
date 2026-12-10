@@ -161,6 +161,10 @@ pub struct RestPattern {
 
 /// One `match` arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one arm"
+)]
 pub struct ArmInfo {
     /// The whole pattern is `_` (a catch-all).
     pub wildcard: bool,

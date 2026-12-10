@@ -62,7 +62,7 @@ impl AstRule for Rule {
             for r in arm
                 .rests
                 .iter()
-                .filter(|r| (self.0.tuple_struct || !r.tuple) && !(tag_arm && !r.binds))
+                .filter(|r| (self.0.tuple_struct || !r.tuple) && (!tag_arm || r.binds))
             {
                 let shown = if r.tuple {
                     format!("{}(..)", r.path)
