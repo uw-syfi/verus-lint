@@ -17,6 +17,7 @@
 //! const_true_predicates = ["wf"]     # an exec `fn wf(..) -> bool { true }` checks nothing
 //! test_modules_gated = true          # `mod tests;` needs `#[cfg(test)]`
 //! forbid_verus = true                # no `verus!` and no `proof fn` (a data-only layer)
+//! max_rlimit = 10                    # no `#[verifier::rlimit(N)]` above N (or `infinity`)
 //! ```
 
 use crate::diag::Diagnostic;
@@ -60,6 +61,7 @@ struct Params {
     test_modules_gated: bool,
     #[serde(default)]
     forbid_verus: bool,
+    max_rlimit: Option<f64>,
 }
 
 struct Rule {
@@ -150,6 +152,7 @@ impl AstRule for Rule {
         self.wf_const(f, out);
         self.test_gate(f, ctx, out);
         self.verus(f, out);
+        self.rlimit(f, out);
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
@@ -251,6 +254,34 @@ impl Rule {
         }
     }
 
+    fn rlimit(&self, f: &ParsedFile, out: &mut Vec<Diagnostic>) {
+        let Some(max) = self.p.max_rlimit else { return };
+        for a in &f.attrs {
+            let value = match a.path.as_str() {
+                "verifier::rlimit" => a.args.as_str(),
+                "verifier" => match a
+                    .args
+                    .strip_prefix("rlimit(")
+                    .and_then(|r| r.strip_suffix(')'))
+                {
+                    Some(v) => v,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let over = value
+                .replace('_', "")
+                .parse::<f64>()
+                .map_or(true, |n| n > max);
+            if over {
+                out.push(
+                    Diagnostic::at(&f.path, a.line, a.col, format!("`rlimit({value})` is above the cap {max}"))
+                        .help("an attribute may lower a function's solver budget, never raise it: split the proof instead"),
+                );
+            }
+        }
+    }
+
     fn crates(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         for c in ctx.crates() {
             let mut files = ctx.crate_files(c).peekable();
@@ -306,6 +337,16 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use crate::check_snippet;
+
+    #[test]
+    fn rlimit_cap() {
+        let src = "verus! {\n#[verifier::rlimit(20)]\nproof fn a() {}\n#[verifier(rlimit(infinity))]\nproof fn b() {}\n\
+                   #[verifier::rlimit(5)]\nproof fn c() {}\n#[verifier::rlimit(10)]\nproof fn d() {}\n}\n";
+        let d =
+            check_snippet("crate_hygiene", "max_rlimit = 10", &[("a/src/lib.rs", src)]).unwrap();
+        let lines: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(lines, [2, 4], "{d:#?}");
+    }
 
     #[test]
     fn sizes() {
