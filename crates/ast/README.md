@@ -1,0 +1,75 @@
+# verus-lint-ast
+
+The source-level pass of [verus-lint](https://github.com/uw-syfi/verus-lint): `verus-lint ast`,
+or the standalone `verus-lint-ast` binary (no DuckDB, so it installs in seconds).
+
+One parallel pass parses every `.rs` file of a Cargo workspace with `verus_syn`, `verus! { }`
+bodies included, into immutable facts: tokens (comments and doc comments dropped), functions
+by mode (`spec`, `proof`, `exec`) with spans and signatures, `use` renames, `type` aliases,
+module declarations, attributes, `reveal`/`hide`, `broadcast use`, macro calls and the spans
+of `#[cfg(test)]` items. Rules read those facts. No Verus run, no VIR log: a 70,000-line
+workspace checks in tens of milliseconds.
+
+```sh
+cargo install verus-lint-ast --locked          # or: cargo install verus-lint (then `verus-lint ast`)
+verus-lint-ast --config verus-lint.toml         # every rule instance in [ast.rules]
+verus-lint-ast --rule no-exec-in-spec           # one instance (or every instance of a rule id)
+verus-lint-ast --changed spec/a/src/lib.rs      # only findings these files can affect
+verus-lint-ast --list-rules                     # registered rules and configured instances
+```
+
+Exit status: 0 clean, 1 findings at level `deny`, 2 config or runtime error. A file
+`verus_syn` cannot parse is always an error (`error[parse]`): rules would not see its facts.
+
+## Config
+
+Rule instances live in the `[ast]` section of `verus-lint.toml`. An instance names a rule
+(`kind`, default: the instance id) and the runner applies everything a rule does not own:
+
+| Key | Meaning |
+| --- | --- |
+| `kind` | The rule id |
+| `level` | `deny`, `warn` or `allow` (does not run); default: the rule's own |
+| `include` | Workspace-relative file globs the instance sees (`*` within a directory, `**` across); default: all |
+| `exclude` | Globs it never sees: for an "only here" rule, the allowlist |
+| `tests` | Also judge test code (files matching `[ast] test_files`, and `#[cfg(test)]` items); default false |
+| any other key | The rule's own parameter (unknown keys are errors) |
+
+`[ast] test_files` (default `["**/tests/**", "**/tests.rs", "**/test.rs"]`) and `skip_dirs`
+set what is test code and which directories are not walked; `root` sets the workspace root
+relative to the config file.
+
+## Built-in rules
+
+Opinionated defaults, configured per project; none names a project path or identifier.
+
+| Rule | Blast radius | What |
+| --- | --- | --- |
+| `no_exec_layers` | file | No executable function (`exec fn`, or `fn` with no mode) in the included files (`explicit_only` to count only `exec fn`) |
+| `spec_readability` | file | `proof fn` only in `proof_files` (`lemmas.rs`, `proofs.rs`); no `rlimit`, `reveal`/`hide` or `broadcast use` in definition files (`#[trigger]` is fine); `spec fn` at most `max_spec_fn_lines` (50) lines |
+| `tcb_boundary` | file / workspace | `forbid` token patterns (`unsafe`, `external_body`, `assume(`, `admit()`) outside the allowlisted trusted code; `require_tag` a ledger-row tag above each trusted mint; `loc` caps over the included files; `ledger` table of crates and line counts kept equal to the source |
+| `restricted_constructors` | file / workspace | Capability constructors called only from allowlisted files, from an `allow` list or a markdown ledger column; every spelling of `Type::f`; a rename of the type outside its `home` is refused |
+| `quarantined_syntax` | file | Token `patterns` (`choose|`, `nonlinear_arith`) and `spec_signature_types` (`Seq<u8>`) only in allowlisted layers |
+| `crate_hygiene` | file / crate | `max_crate_lines`, `max_crate_non_test_lines`, `max_file_lines`; `forbid_macros` (`println`, `dbg`); `forbid_identifiers` (regex over identifiers and string contents, not comments); `forbid_crate_names`; `const_true_predicates` (`fn wf() -> bool { true }`); `test_modules_gated`; `forbid_verus` |
+
+Each rule's module documentation in `src/rules/` has a config example. Token patterns are
+spelled as the tokens they match: `assume(` is the identifier followed by a parenthesis,
+`admit()` an empty call, `Tracked::assume_new` a path, `println!` a macro, `choose|` the
+quantifier; a match right after `fn` is a definition and is skipped.
+
+## Project rules
+
+A project rule implements the same `AstRule` trait (`id`, `default_level`, `scope`,
+`check_file`, `check_workspace`) and registers in the same `RuleRegistry`; a binary of a few
+lines runs it with the built-ins:
+
+```rust,ignore
+fn main() -> std::process::ExitCode {
+    let mut r = verus_lint_ast::RuleRegistry::with_builtins();
+    r.register("kernel_certs", "every kernel certificate is sealed", my_rules::kernel_certs);
+    verus_lint_ast::cli::main_with(&r)
+}
+```
+
+`check_snippet(rule, instance_toml, files)` runs one rule over in-memory files, for unit tests
+and negative controls (`check_snippet_with_registry` for project rules).

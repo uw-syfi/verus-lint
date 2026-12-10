@@ -157,6 +157,8 @@ enum Cmd {
         #[command(flatten)]
         check: CheckArgs,
     },
+    /// Source-level lints from one `verus_syn` parse (no Verus run): the `[ast]` rules.
+    Ast(verus_lint_ast::cli::AstArgs),
 }
 
 fn load_config(c: &Common) -> Result<Config> {
@@ -472,6 +474,10 @@ fn dispatch(native: &[&dyn Rule], cli: Cli) -> Result<ExitCode> {
             let db = do_extract(&extract)?;
             do_check(native, &check, &db, &cfg, &extract.common.workspace)
         }
+        Cmd::Ast(a) => Ok(verus_lint_ast::cli::run_args(
+            &a,
+            &verus_lint_ast::RuleRegistry::with_builtins(),
+        )),
     }
 }
 
