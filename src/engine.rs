@@ -104,10 +104,8 @@ pub fn evaluate(
             continue;
         }
         if meta.needs_dynamic && !facts.has_dynamic() {
-            out.skipped.push((
-                meta.id,
-                "needs dynamic facts; none extracted".into(),
-            ));
+            out.skipped
+                .push((meta.id, "needs dynamic facts; none extracted".into()));
             continue;
         }
         let mut values: BTreeMap<String, String> = meta.params.iter().cloned().collect();
