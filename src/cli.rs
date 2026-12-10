@@ -506,7 +506,6 @@ fn dispatch(native: &[&dyn Rule], cli: Cli) -> Result<ExitCode> {
 ///     verus_lint::run(&[&NoOp])
 /// }
 /// ```
-#[must_use]
 pub fn run(native: &[&dyn Rule]) -> ExitCode {
     match dispatch(native, Cli::parse()) {
         Ok(c) => c,
