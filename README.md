@@ -13,7 +13,7 @@ baselines, and reports come out as text, JSON or SARIF.
 ## Quick start
 
 ```sh
-cargo install verus-lint --version 0.2.0 --locked   # Rust 1.88+; Verus releases below
+cargo install verus-lint --version 0.3.0 --locked   # Rust 1.88+; Verus releases below
 verus-lint extract                                  # crates need [package.metadata.verus] verify = true
 verus-lint query "SELECT mode, count(*) FROM functions GROUP BY mode"
 verus-lint check --rules lints/sql                  # run your SQL rules
@@ -31,6 +31,20 @@ Verus in a container: set `[extract] toolchain = ["./verify"]` to a wrapper
 script that runs its arguments in the image with the workspace mounted at the
 same path ([docs/getting-started.md](docs/getting-started.md#2-prepare-the-workspace)).
 
+## Source-level lints without Verus
+
+`verus-lint ast` (or the DuckDB-free `verus-lint-ast` binary) checks the source
+with one parallel `verus_syn` parse: no Verus run, tens of milliseconds per
+workspace. Configurable built-in rules (spec layers without exec code, readable
+specifications, the trusted-code boundary and its ledger, capability
+constructors, quarantined syntax, crate hygiene, lint policy) and your own rules
+share one trait and registry. See [crates/ast/README.md](crates/ast/README.md).
+
+```sh
+cargo install verus-lint-ast --locked
+verus-lint-ast --config verus-lint.toml [--rule ID] [--changed FILE..]
+```
+
 ## Documentation
 
 | Page | Contents |
@@ -39,7 +53,7 @@ same path ([docs/getting-started.md](docs/getting-started.md#2-prepare-the-works
 | [docs/schema.md](docs/schema.md) | Every table and view: columns, types, what fills them, example queries |
 | [docs/sql-rules.md](docs/sql-rules.md) | SQL rule header and result columns |
 | [docs/api.md](docs/api.md) | Rust SDK for rules (`Rule`, `Facts`, `Graph`, `Finding`, `run`) |
-| [docs/config.md](docs/config.md) | Every `verus-lint.toml` key |
+| [docs/config.md](docs/config.md) | Every `verus-lint.toml` key (the `[ast]` section: [crates/ast/README.md](crates/ast/README.md)) |
 | [docs/verus-versions.md](docs/verus-versions.md) | Supported Verus releases, adapters, adding a release |
 | [DESIGN.md](DESIGN.md) | Design notes and measurements |
 | [examples/](examples/README.md) | Sample SQL rules and a Rust rules crate |

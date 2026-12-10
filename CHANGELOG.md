@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+- New: `verus-lint ast`, a source-level pass that needs no Verus run. One
+  parallel `verus_syn` parse of every `.rs` file (`verus!` bodies included)
+  yields immutable facts per file (tokens, functions by mode, `use` renames,
+  `type` aliases, module declarations, attributes, `reveal`/`broadcast use`,
+  macro calls, `#[cfg(test)]` spans, line counts); rules read those facts. A
+  428-file, 70,000-line workspace checks in about 150 ms on 8 cores.
+- Rules are configured instances in the `[ast]` section of `verus-lint.toml`
+  (`[ast.rules.<id>]`, with `kind`, `level`, `include`, `exclude`, `tests` and
+  the rule's own parameters). The runner applies levels, scoping, the test-code
+  policy, `--rule` and `--changed`; rules never filter paths.
+- Built-in, configurable rules: `no_exec_layers`, `spec_readability`,
+  `tcb_boundary` (forbidden trust markers, ledger tags, LoC caps, a markdown
+  ledger kept in sync), `restricted_constructors` (capability mints, every
+  type-path spelling, renames refused, callers from a ledger column),
+  `quarantined_syntax`, `crate_hygiene` and `lint_policy`. None names a project
+  path or identifier.
+- API: the pass is the crate `verus-lint-ast` (re-exported as
+  `verus_lint::ast`): the `AstRule` trait and `RuleRegistry` that built-in and
+  project rules share, `ParsedFile`, `WorkspaceCtx`, `run`, and `check_snippet`
+  for in-memory unit tests and negative controls. Its binary `verus-lint-ast`
+  installs without DuckDB.
+
 ## 0.2.0
 
 - Support Verus 0.2026.08.30.b432e82 beside 0.2026.07.18.3a4d30b. The release
