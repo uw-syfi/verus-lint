@@ -1,6 +1,6 @@
 //! A project rule registered beside the built-ins runs on the same footing: the runner scopes it,
-#![allow(clippy::unwrap_used, reason = "test helpers")]
 //! sets its level and tags its findings.
+#![allow(clippy::unwrap_used, reason = "test helpers")]
 
 use verus_lint_ast::check_snippet_with_registry as check;
 use verus_lint_ast::{AstRule, Diagnostic, ParsedFile, RuleRegistry, Scope, WorkspaceCtx};

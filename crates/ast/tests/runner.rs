@@ -1,6 +1,6 @@
 //! The runner over a real workspace on disk: crate discovery, `--rule`, `--changed`, levels,
-#![allow(clippy::unwrap_used, reason = "test helpers")]
 //! test-code policy and parse errors.
+#![allow(clippy::unwrap_used, reason = "test helpers")]
 
 use std::fs;
 use std::path::Path;
@@ -100,8 +100,8 @@ fn full_run() {
         [
             "parse:lib/b/src/bad.rs Deny",
             "no-print:lib/b/src/lib.rs Warn",
-            "gate:spec/a/src/lib.rs Deny",
             "no-exec:spec/a/src/lib.rs Deny",
+            "gate:spec/a/src/lib.rs Deny",
         ],
         "{d:#?}"
     );
