@@ -33,6 +33,7 @@ Rule instances live in the `[ast]` section of `verus-lint.toml`. An instance nam
 | `include` | Workspace-relative file globs the instance sees (`*` within a directory, `**` across); default: all |
 | `exclude` | Globs it never sees: for an "only here" rule, the allowlist |
 | `tests` | Also judge test code (files matching `[ast] test_files`, and `#[cfg(test)]` items); default false |
+| `overridable` | Honor `// verus-lint: allow(<instance id or rule>): <reason>` on the finding's line or in the comment and attribute lines just above it; a missing reason keeps the finding; default false |
 | any other key | The rule's own parameter (unknown keys are errors) |
 
 `[ast] test_files` (default `["**/tests/**", "**/tests.rs", "**/test.rs"]`) and `skip_dirs`
@@ -50,6 +51,15 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `tcb_boundary` | file / workspace | `forbid` token patterns (`unsafe`, `external_body`, `assume(`, `admit()`) outside the allowlisted trusted code; `require_tag` a ledger-row tag above each trusted mint; `loc` caps over the included files; `ledger` table of crates and line counts kept equal to the source |
 | `restricted_constructors` | file / workspace | Capability constructors called only from allowlisted files, from an `allow` list or a markdown ledger column; every spelling of `Type::f`; a rename of the type outside its `home` is refused |
 | `quarantined_syntax` | file | Token `patterns` (`choose|`, `nonlinear_arith`) and `spec_signature_types` (`Seq<u8>`) only in allowlisted layers |
+| `forbid_path_in_external_body_ensures` | file | The `ensures` of a trusted function (`attributes`, default `verifier::external_body`) names none of the `forbid` identifiers or paths: trusted code states its effect, never a top-level claim |
+| `no_wildcard_struct_pattern` | file | No `match` arm pattern ignores fields with `..` (`Foo { a, .. }`; `tuple_struct` adds `Foo(..)`); `allow_tag_arms` passes an arm that binds no field and returns a literal; `modes` |
+| `no_unused_spec_param` | file | Every named parameter of a public `spec fn` is read by its body or clauses (`_name` exempt; `public_only`, `trait_impls`, `modes`) |
+| `no_trivial_spec_body` | file | No placeholder definitions: `identity_closures` (`|x| x`), `constant_closures` (`|_, _| true`), and `forbid_exprs` (`Set::empty()`) in method bodies of `impl_types` (self type or trait) |
+| `no_wildcard_match_arm` | file | No catch-all `_ =>` arm (`bindings` adds `other =>`) unless its body fails closed (`fail_closed`: `Err(`, `None`, `panic!`, ...); `functions` regex, `modes` |
+| `forbid_type_pattern` | file | `patterns` (`ISet<int>`, `Map<int, _>`, `_` one type argument) in no public signature or public struct field (`public_only`, `fields`) |
+| `restrict_reveal` | file | `symbols`: each name is `reveal`ed only in its allowed globs |
+| `forbid_use_path` | file | `paths` (`std::net`) neither imported nor named inline |
+| `require_main_call` | file | The entry point (`function`, default `main`) calls one of `calls` (`run_server`) |
 | `crate_hygiene` | file / crate | `max_crate_lines`, `max_crate_non_test_lines`, `max_file_lines`; `forbid_macros` (`println`, `dbg`); `forbid_identifiers` (regex over identifiers and string contents, not comments); `forbid_crate_names`; `const_true_predicates` (`fn wf() -> bool { true }`); `test_modules_gated`; `forbid_verus` |
 
 Each rule's module documentation in `src/rules/` has a config example. Token patterns are

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0
+
+- Nine new built-in rules for specification soundness and architecture, all
+  configured per project:
+  - `forbid_path_in_external_body_ensures`: a trusted (`external_body`)
+    function's `ensures` names none of the configured claim predicates.
+  - `no_wildcard_struct_pattern`: no `Foo { .. }` field-ignoring match arms
+    (a variant tag that binds nothing and returns a literal may be allowed).
+  - `no_unused_spec_param`: public spec functions read every parameter.
+  - `no_trivial_spec_body`: no identity or constant closures, and no
+    configured stub expressions in the methods of configured types or traits.
+  - `no_wildcard_match_arm`: catch-all arms fail closed.
+  - `forbid_type_pattern`: configured raw types stay out of public signatures
+    and fields (`_` matches one type argument).
+  - `restrict_reveal`: each configured symbol is revealed only in its files.
+  - `forbid_use_path`: configured module paths are neither imported nor named.
+  - `require_main_call`: the entry point calls one of the configured functions.
+- Instances may set `overridable = true` to honor
+  `// verus-lint: allow(<id>): <reason>`; an allow without a reason keeps the
+  finding.
+- Parsed facts gain function visibility, enclosing impl and trait, normalized
+  attributes, parameters, `ensures` tokens and body spans, plus `match` arms,
+  closures, `reveal` targets, expanded `use` paths and struct fields.
+- Token patterns match literals (`|_| 0`).
+
 ## 0.3.0
 
 - New: `verus-lint ast`, a source-level pass that needs no Verus run. One

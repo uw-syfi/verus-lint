@@ -37,7 +37,8 @@ same path ([docs/getting-started.md](docs/getting-started.md#2-prepare-the-works
 with one parallel `verus_syn` parse: no Verus run, tens of milliseconds per
 workspace. Configurable built-in rules (spec layers without exec code, readable
 specifications, the trusted-code boundary and its ledger, capability
-constructors, quarantined syntax, crate hygiene, lint policy) and your own rules
+constructors, quarantined syntax, crate hygiene, lint policy, specification
+soundness, architecture boundaries) and your own rules
 share one trait and registry. See [crates/ast/README.md](crates/ast/README.md).
 
 ```sh
