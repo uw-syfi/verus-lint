@@ -55,7 +55,7 @@ impl Pattern {
 
     fn part_matches(p: &Part, t: &Tok) -> bool {
         match p {
-            Part::Ident(s) => t.is_ident(s),
+            Part::Ident(s) => t.is_ident(s) || (t.kind == TokKind::Literal && t.text == *s),
             Part::Punct(c) => {
                 matches!(
                     t.kind,

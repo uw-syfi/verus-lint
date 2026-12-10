@@ -4,16 +4,26 @@
 use crate::registry::RuleRegistry;
 
 pub mod crate_hygiene;
+pub mod forbid_path_in_external_body_ensures;
+pub mod forbid_type_pattern;
+pub mod forbid_use_path;
 pub mod lint_policy;
+pub mod modes;
 pub mod no_exec_layers;
+pub mod no_trivial_spec_body;
+pub mod no_unused_spec_param;
+pub mod no_wildcard_match_arm;
+pub mod no_wildcard_struct_pattern;
 pub mod quarantined_syntax;
+pub mod require_main_call;
+pub mod restrict_reveal;
 pub mod restricted_constructors;
 pub mod spec_readability;
 pub mod tcb_boundary;
 
 /// Register every built-in rule.
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 7] = [
+    let all: [(&'static str, &'static str, crate::Factory); 16] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -45,6 +55,51 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             crate_hygiene::factory,
         ),
         (lint_policy::ID, lint_policy::SUMMARY, lint_policy::factory),
+        (
+            forbid_path_in_external_body_ensures::ID,
+            forbid_path_in_external_body_ensures::SUMMARY,
+            forbid_path_in_external_body_ensures::factory,
+        ),
+        (
+            forbid_type_pattern::ID,
+            forbid_type_pattern::SUMMARY,
+            forbid_type_pattern::factory,
+        ),
+        (
+            forbid_use_path::ID,
+            forbid_use_path::SUMMARY,
+            forbid_use_path::factory,
+        ),
+        (
+            no_trivial_spec_body::ID,
+            no_trivial_spec_body::SUMMARY,
+            no_trivial_spec_body::factory,
+        ),
+        (
+            no_unused_spec_param::ID,
+            no_unused_spec_param::SUMMARY,
+            no_unused_spec_param::factory,
+        ),
+        (
+            no_wildcard_match_arm::ID,
+            no_wildcard_match_arm::SUMMARY,
+            no_wildcard_match_arm::factory,
+        ),
+        (
+            no_wildcard_struct_pattern::ID,
+            no_wildcard_struct_pattern::SUMMARY,
+            no_wildcard_struct_pattern::factory,
+        ),
+        (
+            require_main_call::ID,
+            require_main_call::SUMMARY,
+            require_main_call::factory,
+        ),
+        (
+            restrict_reveal::ID,
+            restrict_reveal::SUMMARY,
+            restrict_reveal::factory,
+        ),
     ];
     for (id, summary, factory) in all {
         r.register(id, summary, factory);

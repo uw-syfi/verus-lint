@@ -25,7 +25,10 @@ pub mod workspace;
 
 pub use config::{AstConfig, Level, RuleInstanceCfg};
 pub use diag::Diagnostic;
-pub use parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
+pub use parse::{
+    ArmInfo, ClosureBody, ClosureInfo, FieldInfo, FnCtx, FnInfo, FnMode, Param, ParsedFile,
+    RestPattern, RevealInfo, Tok, TokKind, UsePath,
+};
 pub use registry::{AstRule, Factory, RuleRegistry, Scope};
 pub use runner::{Report, RunOptions, run};
 pub use snippet::{check_snippet, check_snippet_with as check_snippet_with_registry};

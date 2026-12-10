@@ -10,6 +10,7 @@
 //! include = ["spec/**"]                # files the instance sees (default: all)
 //! exclude = []                         # files it never sees
 //! tests = false                        # also judge test code (default false)
+//! overridable = false                  # honor `// verus-lint: allow(<id>): <reason>` (default false)
 //! # any other key is the rule's own parameter
 //! ```
 
@@ -58,6 +59,10 @@ pub struct RuleInstanceCfg {
     /// Judge test code too (test files and `#[cfg(test)]` items). Default: skip it.
     #[serde(default)]
     pub tests: bool,
+    /// Findings may be kept out with a comment on the line or just above it:
+    /// `// verus-lint: allow(<instance id or rule>): <reason>`. Default: no override.
+    #[serde(default)]
+    pub overridable: bool,
     /// Every other key: the rule's own parameters.
     #[serde(flatten)]
     pub params: toml::Table,
