@@ -7,7 +7,7 @@
 //! * `identity_closures`: flag `|x| x` (default false).
 //! * `constant_closures`: literal bodies to flag (`["true"]`; `"*"` flags any literal).
 //! * `impl_types`, `forbid_exprs`: token patterns (`Set::empty()`, `|_| 0`) not allowed in
-//!   method bodies of an `impl` whose self type is listed.
+//!   method bodies of an `impl` whose self type or trait is listed.
 //!
 //! A real definition that looks like a placeholder is kept with an allow comment, when the
 //! instance sets `overridable = true`: `// verus-lint: allow(<instance id>): <reason>`.
@@ -109,12 +109,16 @@ impl AstRule for Rule {
             );
         }
         for func in &f.fns {
-            let (Some(ty), Some((a, b))) = (&func.impl_self, func.body_span) else {
+            let Some((a, b)) = func.body_span else {
                 continue;
             };
-            if !self.p.impl_types.contains(ty) {
+            let Some(ty) = [&func.impl_trait, &func.impl_self]
+                .into_iter()
+                .flatten()
+                .find(|t| self.p.impl_types.contains(t))
+            else {
                 continue;
-            }
+            };
             let body = f.tokens_between(a, b);
             for pat in &self.exprs {
                 for i in pat.find_all(body) {
@@ -163,11 +167,14 @@ mod tests {
     fn stub_exprs_in_impls_and_the_allow_comment() {
         let src = "verus! {\n\
             impl Claim for Req {\n  spec fn reads(&self) -> Set<int> { Set::empty() }\n  spec fn n(&self) -> spec_fn(int) -> int { |_| 0 }\n}\n\
-            impl Claim for Other { spec fn reads(&self) -> Set<int> { Set::empty() } }\n\
-            impl Req {\n  // verus-lint: allow(no_trivial_spec_body): the request reads nothing by design\n  spec fn none(&self) -> Set<int> { Set::empty() }\n}\n}\n";
+            impl Other for X { spec fn reads(&self) -> Set<int> { Set::empty() } }\n\
+            impl Req for Y { spec fn r(&self) -> Set<int> { Set::empty() } }\n\
+            impl Req {\n  // verus-lint: allow(no_trivial_spec_body): the request reads nothing by design\n  spec fn none(&self) -> Set<int> { Set::empty() }\n}\n\
+            impl Req {\n  // verus-lint: allow(no_trivial_spec_body)\n  spec fn z(&self) -> Set<int> { Set::empty() }\n}\n}\n";
         let inst = "impl_types = [\"Req\"]\nforbid_exprs = [\"Set::empty()\", \"|_| 0\"]\noverridable = true";
         let d = check_snippet("no_trivial_spec_body", inst, &[("lib/a/src/lib.rs", src)]).unwrap();
         let got: Vec<_> = d.iter().map(|d| d.line).collect();
-        assert_eq!(got, [3, 4], "{d:#?}");
+        assert_eq!(got, [3, 4, 7, 14], "{d:#?}");
+        assert!(d[3].message.contains("gives no reason"), "{d:#?}");
     }
 }
