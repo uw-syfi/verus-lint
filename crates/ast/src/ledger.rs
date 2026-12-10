@@ -1,4 +1,6 @@
-//! Markdown ledgers: tables in a checked-in `.md` file that a rule keeps in sync with the code
+//! Markdown ledgers.
+//!
+//! A ledger is a table in a checked-in `.md` file that a rule keeps in sync with the code
 //! (a trusted-code inventory, an allowlist of call sites). One table is a header row, a
 //! separator row and body rows; any non-table line ends it.
 

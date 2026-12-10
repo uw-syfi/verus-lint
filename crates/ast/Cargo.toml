@@ -30,3 +30,6 @@ verus_syn = { version = "0.0.0-2026-09-06-0133", features = ["full", "visit"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

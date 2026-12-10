@@ -146,6 +146,19 @@ impl AstRule for Rule {
                 ),
             );
         }
+        self.identifiers(f, out);
+        self.wf_const(f, out);
+        self.test_gate(f, ctx, out);
+        self.verus(f, out);
+    }
+
+    fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        self.crates(ctx, out);
+    }
+}
+
+impl Rule {
+    fn identifiers(&self, f: &ParsedFile, out: &mut Vec<Diagnostic>) {
         if let (Some(re), Some(cfg)) = (&self.ident, &self.p.forbid_identifiers) {
             let help = cfg
                 .help
@@ -190,6 +203,9 @@ impl AstRule for Rule {
                 );
             }
         }
+    }
+
+    fn test_gate(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         if self.p.test_modules_gated && !f.is_test_file {
             let parent = f.path.rsplit_once('/').map_or("", |(d, _)| d);
             for m in f.mods.iter().filter(|m| m.external && !m.cfg_test) {
@@ -208,6 +224,9 @@ impl AstRule for Rule {
                 }
             }
         }
+    }
+
+    fn verus(&self, f: &ParsedFile, out: &mut Vec<Diagnostic>) {
         if self.p.forbid_verus {
             for m in f.macros.iter().filter(|m| m.name == "verus") {
                 out.push(
@@ -229,7 +248,7 @@ impl AstRule for Rule {
         }
     }
 
-    fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+    fn crates(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         for c in ctx.crates() {
             let mut files = ctx.crate_files(c).peekable();
             if files.peek().is_none() {

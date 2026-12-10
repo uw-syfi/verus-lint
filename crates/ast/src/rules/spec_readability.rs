@@ -1,4 +1,6 @@
-//! `spec_readability`: specification files read as definitions. Proofs live in proof files
+//! `spec_readability`: specification files read as definitions.
+//!
+//! Proofs live in proof files
 //! (`lemmas.rs`, `proofs.rs`); a definition file carries no solver tuning (`rlimit`), no
 //! `reveal`/`hide` and no `broadcast use` (`#[trigger]` stays allowed); a `spec fn` stays short.
 //!
@@ -8,7 +10,7 @@
 //! include = ["spec/**"]
 //! proof_files = ["lemmas.rs", "proofs.rs"]            # file names (or directory names without .rs)
 //! forbid_in_definitions = ["rlimit", "reveal", "broadcast_use"]
-//! max_spec_fn_lines = 50
+//! max_spec_fn_lines = 50                              # 0: no cap
 //! ```
 
 use crate::diag::Diagnostic;
@@ -29,8 +31,8 @@ fn default_proof_files() -> Vec<String> {
 fn default_forbid() -> Vec<String> {
     vec!["rlimit".into(), "reveal".into(), "broadcast_use".into()]
 }
-const fn default_max() -> Option<u32> {
-    Some(50)
+const fn default_max() -> u32 {
+    50
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,7 +43,8 @@ struct Params {
     #[serde(default = "default_forbid")]
     forbid_in_definitions: Vec<String>,
     #[serde(default = "default_max")]
-    max_spec_fn_lines: Option<u32>,
+    /// 0: no cap.
+    max_spec_fn_lines: u32,
 }
 
 struct Rule(Params);
@@ -102,9 +105,8 @@ impl AstRule for Rule {
                     )),
                 );
             }
-            if func.mode == FnMode::Spec
-                && let Some(max) = self.0.max_spec_fn_lines
-            {
+            let max = self.0.max_spec_fn_lines;
+            if func.mode == FnMode::Spec && max > 0 {
                 let n = func.end_line.saturating_sub(func.line) + 1;
                 if n > max {
                     out.push(

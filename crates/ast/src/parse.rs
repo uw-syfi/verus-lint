@@ -311,6 +311,30 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
     }
 }
 
+/// Split the top-level `verus! { .. }` bodies out of a file's tokens: the file with each body
+/// replaced by an empty group (same span), and the bodies.
+fn split_verus(ts: TokenStream) -> (TokenStream, Vec<TokenStream>) {
+    let trees: Vec<TokenTree> = ts.into_iter().collect();
+    let mut bodies = Vec::new();
+    let mut out = Vec::with_capacity(trees.len());
+    for (i, tt) in trees.iter().enumerate() {
+        if let TokenTree::Group(g) = tt
+            && i >= 2
+            && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '!')
+            && matches!(&trees[i - 2], TokenTree::Ident(id) if id == "verus")
+            && !(i >= 3 && matches!(&trees[i - 3], TokenTree::Punct(p) if p.as_char() == ':'))
+        {
+            bodies.push(g.stream());
+            let mut empty = proc_macro2::Group::new(g.delimiter(), TokenStream::new());
+            empty.set_span(g.span());
+            out.push(TokenTree::Group(empty));
+        } else {
+            out.push(tt.clone());
+        }
+    }
+    (out.into_iter().collect(), bodies)
+}
+
 /// Tokens of a syntax node joined without spaces.
 fn compact(ts: TokenStream) -> String {
     let mut toks = Vec::new();
@@ -422,6 +446,22 @@ impl Collector {
         });
     }
 
+    fn verus_body(&mut self, body: TokenStream) {
+        match verus_syn::parse2::<verus_syn::File>(body) {
+            Ok(f) => {
+                let was = std::mem::replace(&mut self.in_verus, true);
+                self.visit_file(&f);
+                self.in_verus = was;
+            }
+            Err(e) => {
+                let (l, c) = pos(e.span());
+                if self.error.is_none() {
+                    self.error = Some(format!("{l}:{c}: verus! body: {e}"));
+                }
+            }
+        }
+    }
+
     /// Record a `#[cfg(test)]` item from its first attribute to `end` (its last token).
     fn test_item(&mut self, attrs: &[verus_syn::Attribute], end: impl FnOnce() -> Span) {
         if is_cfg_test(attrs)
@@ -498,7 +538,7 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_item_mod(&mut self, i: &'ast verus_syn::ItemMod) {
         self.test_item(&i.attrs, || {
             i.content.as_ref().map_or_else(
-                || i.semi.map_or(i.ident.span(), |t| t.span),
+                || i.semi.map_or_else(|| i.ident.span(), |t| t.span),
                 |c| c.0.span.close(),
             )
         });
@@ -580,18 +620,10 @@ impl<'ast> Visit<'ast> for Collector {
             col,
         });
         if name == "verus" {
-            match verus_syn::parse2::<verus_syn::File>(m.tokens.clone()) {
-                Ok(f) => {
-                    let was = std::mem::replace(&mut self.in_verus, true);
-                    self.visit_file(&f);
-                    self.in_verus = was;
-                }
-                Err(e) => {
-                    let (l, c) = pos(e.span());
-                    if self.error.is_none() {
-                        self.error = Some(format!("{l}:{c}: verus! body: {e}"));
-                    }
-                }
+            // A top-level body was taken out before parsing (empty here) and is parsed by
+            // `verus_body`; a nested one (inside a module) is parsed now.
+            if !m.tokens.is_empty() {
+                self.verus_body(m.tokens.clone());
             }
         } else if m.delimiter_is_brace()
             && let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.tokens.clone())
@@ -636,12 +668,18 @@ impl ParsedFile {
         match text.parse::<TokenStream>() {
             Ok(ts) => {
                 flatten(ts.clone(), &mut tokens);
-                match verus_syn::parse2::<verus_syn::File>(ts) {
+                // Parse the top level with the `verus!` bodies taken out (a parser walks every
+                // token of its input once to buffer it), then each body on its own.
+                let (outer, bodies) = split_verus(ts);
+                match verus_syn::parse2::<verus_syn::File>(outer) {
                     Ok(f) => c.visit_file(&f),
                     Err(e) => {
                         let (l, col) = pos(e.span());
                         c.error = Some(format!("{l}:{col}: {e}"));
                     }
+                }
+                for body in bodies {
+                    c.verus_body(body);
                 }
             }
             Err(e) => {
@@ -656,6 +694,10 @@ impl ParsedFile {
         out.lines = lines;
         out.tokens = tokens;
         out.test_spans.sort_unstable();
+        out.fns.sort_by_key(|f| f.line);
+        out.mods.sort_by_key(|m| m.line);
+        out.attrs.sort_by_key(|a| a.line);
+        out.macros.sort_by_key(|m| m.line);
         out.non_test_lines = if is_test_file {
             0
         } else {

@@ -282,7 +282,21 @@ impl AstRule for Rule {
                 );
             }
         }
-        let Some(l) = &self.p.ledger else { return };
+        if let Some(l) = &self.p.ledger {
+            self.ledger(l, ctx, &per_crate, (total, prod), out);
+        }
+    }
+}
+
+impl Rule {
+    fn ledger(
+        &self,
+        l: &LedgerCfg,
+        ctx: &WorkspaceCtx<'_>,
+        per_crate: &BTreeMap<&str, (u64, u64)>,
+        (total, prod): (u64, u64),
+        out: &mut Vec<Diagnostic>,
+    ) {
         let Some(text) = ctx.read(&l.file) else {
             out.push(
                 Diagnostic::workspace(format!("{} does not exist", l.file))
@@ -317,7 +331,7 @@ impl AstRule for Rule {
             }
         }
         let fix = format!("update {} to the source's counts", l.file);
-        for (dir, (t_all, t_prod)) in &per_crate {
+        for (dir, (t_all, t_prod)) in per_crate {
             match rows.get(*dir) {
                 None => out.push(Diagnostic::workspace(format!("{dir} has no row (`{dir}` | lines | non-test lines |) in {}", l.file)).help(fix.clone())),
                 Some((line, a, p)) if (*a, *p) != (Some(*t_all), Some(*t_prod)) => out.push(
