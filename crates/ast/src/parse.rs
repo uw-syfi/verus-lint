@@ -548,7 +548,7 @@ fn attr_names(a: &verus_syn::Attribute) -> Vec<String> {
     }
 }
 
-fn is_pub(v: &verus_syn::Visibility) -> bool {
+const fn is_pub(v: &verus_syn::Visibility) -> bool {
     matches!(v, verus_syn::Visibility::Public(_))
 }
 

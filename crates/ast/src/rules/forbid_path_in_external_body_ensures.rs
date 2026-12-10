@@ -1,6 +1,8 @@
 //! `forbid_path_in_external_body_ensures`: a trusted function body (one the verifier does not
 //! check, such as `#[verifier::external_body]`) must not promise a configured predicate in its
-//! `ensures`. Otherwise the trusted code could assume a top-level claim instead of proving it.
+//! `ensures`.
+//!
+//! Otherwise the trusted code could assume a top-level claim instead of proving it.
 //!
 //! * `forbid`: identifiers or paths (`served_ok`, `claims::served_ok`) not allowed in the `ensures`.
 //! * `attributes`: which function attributes mark trusted code (default `["verifier::external_body"]`).

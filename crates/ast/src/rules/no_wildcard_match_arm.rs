@@ -1,4 +1,5 @@
 //! `no_wildcard_match_arm`: no catch-all `_ =>` arm that maps unknown values to a valid result.
+//!
 //! A decoder of raw codes (an FFI enum, a status word) must fail closed: an unknown code is an
 //! error, never silently one of the known variants.
 //!

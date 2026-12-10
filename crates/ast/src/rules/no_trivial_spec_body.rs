@@ -1,6 +1,8 @@
-//! `no_trivial_spec_body`: no placeholder definitions. Flags identity closures (`|x| x`),
-//! closures whose body is one of the configured constants (`|_, _| true`), and configured
-//! expressions inside the methods of configured types (`Set::empty()` in `impl Claim`).
+//! `no_trivial_spec_body`: no placeholder definitions.
+//!
+//! Flags identity closures (`|x| x`), closures whose body is one of the configured constants (`|_,
+//! _| true`), and configured expressions inside the methods of configured types (`Set::empty()` in
+//! `impl Claim`).
 //!
 //! * `identity_closures`: flag `|x| x` (default false).
 //! * `constant_closures`: literal bodies to flag (`["true"]`; `"*"` flags any literal).

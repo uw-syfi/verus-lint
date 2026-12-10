@@ -1,6 +1,7 @@
 //! `restrict_reveal`: each configured symbol may be `reveal`ed (or `reveal_with_fuel`ed) only in
-//! the files its globs name. Use it to keep an expensive definition opaque everywhere except the
-//! module that owns its proofs.
+//! the files its globs name.
+//!
+//! Use it to keep an expensive definition opaque everywhere except the module that owns its proofs.
 //!
 //! * `symbols`: symbol (last path segment, or a `::` path suffix) to the workspace-relative globs
 //!   of the files allowed to reveal it.

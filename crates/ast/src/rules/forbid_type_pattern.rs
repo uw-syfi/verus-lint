@@ -75,7 +75,7 @@ pub fn type_matches(ty: &str, pat: &str) -> bool {
     })
 }
 
-fn match_at(t: &[u8], mut i: usize, p: &[u8]) -> Option<usize> {
+const fn match_at(t: &[u8], mut i: usize, p: &[u8]) -> Option<usize> {
     let mut j = 0;
     while j < p.len() {
         let wild = p[j] == b'_'
@@ -88,9 +88,8 @@ fn match_at(t: &[u8], mut i: usize, p: &[u8]) -> Option<usize> {
             while i < t.len() {
                 match t[i] {
                     b'<' | b'(' | b'[' => depth += 1,
-                    b'>' | b')' | b']' if depth == 0 => break,
+                    b'>' | b')' | b']' | b',' if depth == 0 => break,
                     b'>' | b')' | b']' => depth -= 1,
-                    b',' if depth == 0 => break,
                     _ => {}
                 }
                 i += 1;
@@ -98,14 +97,13 @@ fn match_at(t: &[u8], mut i: usize, p: &[u8]) -> Option<usize> {
             if i == start {
                 return None;
             }
-            j += 1;
         } else {
             if i >= t.len() || t[i] != p[j] {
                 return None;
             }
             i += 1;
-            j += 1;
         }
+        j += 1;
     }
     Some(i)
 }
