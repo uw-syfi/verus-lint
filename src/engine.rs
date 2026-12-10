@@ -100,12 +100,12 @@ pub fn evaluate(
         }
         let level = o.cfg.level(&meta.id)?;
         if level == Level::Off {
-            out.skipped.push((meta.id.clone(), "level off".into()));
+            out.skipped.push((meta.id, "level off".into()));
             continue;
         }
         if meta.needs_dynamic && !facts.has_dynamic() {
             out.skipped.push((
-                meta.id.clone(),
+                meta.id,
                 "needs dynamic facts; none extracted".into(),
             ));
             continue;
