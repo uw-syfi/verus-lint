@@ -69,5 +69,5 @@ fn project_workspace_rule() {
         &[("a/src/lib.rs", ""), ("LEDGER.md", "x")],
     )
     .unwrap();
-    assert!(d.is_empty());
+    assert!(d.is_empty(), "{d:#?}");
 }
