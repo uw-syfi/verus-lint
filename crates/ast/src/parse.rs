@@ -137,6 +137,8 @@ pub struct ModDecl {
     pub cfg_test: bool,
     /// The value of `#[path = ".."]`, if any.
     pub path_attr: Option<String>,
+    /// Lines of the module's own (outer) attributes.
+    pub attr_lines: Vec<u32>,
     /// Line of the `mod` keyword.
     pub line: u32,
     /// Column.
@@ -151,6 +153,10 @@ pub struct AttrInfo {
     pub path: String,
     /// Identifiers inside the arguments.
     pub arg_idents: Vec<String>,
+    /// The arguments' tokens joined without spaces (`20` in `#[verifier::rlimit(20)]`).
+    pub args: String,
+    /// An inner attribute (`#![..]`).
+    pub inner: bool,
     /// Line.
     pub line: u32,
     /// Column.
@@ -548,6 +554,7 @@ impl<'ast> Visit<'ast> for Collector {
             external: i.content.is_none(),
             cfg_test: is_cfg_test(&i.attrs),
             path_attr: path_attr(&i.attrs),
+            attr_lines: i.attrs.iter().map(|a| pos(a.pound_token.span).0).collect(),
             line,
             col,
         });
@@ -576,14 +583,22 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_attribute(&mut self, a: &'ast verus_syn::Attribute) {
         let (line, col) = pos(a.pound_token.span);
         let mut arg_idents = Vec::new();
-        match &a.meta {
-            verus_syn::Meta::List(l) => idents_in(l.tokens.clone(), &mut arg_idents),
-            verus_syn::Meta::NameValue(nv) => idents_in(quote_tokens(&nv.value), &mut arg_idents),
-            verus_syn::Meta::Path(_) => {}
-        }
+        let args = match &a.meta {
+            verus_syn::Meta::List(l) => {
+                idents_in(l.tokens.clone(), &mut arg_idents);
+                compact(l.tokens.clone())
+            }
+            verus_syn::Meta::NameValue(nv) => {
+                idents_in(quote_tokens(&nv.value), &mut arg_idents);
+                compact(quote_tokens(&nv.value))
+            }
+            verus_syn::Meta::Path(_) => String::new(),
+        };
         self.out.attrs.push(AttrInfo {
             path: path_string(a.path()),
             arg_idents,
+            args,
+            inner: matches!(a.style, verus_syn::AttrStyle::Inner(_)),
             line,
             col,
         });

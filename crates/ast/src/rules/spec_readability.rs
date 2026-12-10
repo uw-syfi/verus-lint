@@ -1,7 +1,7 @@
 //! `spec_readability`: specification files read as definitions.
 //!
-//! Proofs live in proof files
-//! (`lemmas.rs`, `proofs.rs`); a definition file carries no solver tuning (`rlimit`), no
+//! Proofs live in proof files (`lemmas.rs`, `proofs.rs`; a bodiless trait `proof fn`, a law
+//! implementors must prove, is part of the definition and stays); a definition file carries no solver tuning (`rlimit`), no
 //! `reveal`/`hide` and no `broadcast use` (`#[trigger]` stays allowed); a `spec fn` stays short.
 //!
 //! ```toml
@@ -92,7 +92,7 @@ impl AstRule for Rule {
         let proof_file = self.is_proof_file(f);
         let files = self.0.proof_files.join(", ");
         for func in &f.fns {
-            if func.mode == FnMode::Proof && !proof_file {
+            if func.mode == FnMode::Proof && func.has_body && !proof_file {
                 out.push(
                     Diagnostic::at(
                         &f.path,
@@ -170,6 +170,13 @@ mod tests {
         .unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("proof fn p"));
+    }
+
+    #[test]
+    fn bodiless_trait_laws_stay() {
+        let def = "verus! { pub trait Rule { spec fn allows(&self) -> bool; proof fn law(&self) ensures self.allows(); } }";
+        let d = check_snippet("spec_readability", "", &[("spec/a/src/lib.rs", def)]).unwrap();
+        assert!(d.is_empty(), "{d:#?}");
     }
 
     #[test]

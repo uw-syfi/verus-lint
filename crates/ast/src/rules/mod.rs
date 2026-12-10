@@ -4,6 +4,7 @@
 use crate::registry::RuleRegistry;
 
 pub mod crate_hygiene;
+pub mod lint_policy;
 pub mod no_exec_layers;
 pub mod quarantined_syntax;
 pub mod restricted_constructors;
