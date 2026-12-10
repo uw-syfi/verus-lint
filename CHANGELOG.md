@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.1
+
+- Two new built-in rules:
+  - `no_duplicate_pub_type_name` (workspace-wide): a `pub struct`, `pub enum`
+    or `pub type` name is defined in one crate only (`allow` lists names that
+    may repeat; test code is not counted).
+  - `single_home_newtype`: a `pub` struct with one scalar field (`u8`..`u128`,
+    `i8`..`i128`, `usize`, `isize`, `NonZero*`, `int`, `nat`, `real`,
+    `[u8; N]`) is defined only outside the instance's `exclude` (the
+    vocabulary modules).
+- Parsed facts gain item-level type definitions (`ParsedFile::types`).
+
 ## 0.4.0
 
 - Nine new built-in rules for specification soundness and architecture, all

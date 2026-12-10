@@ -27,7 +27,7 @@ pub use config::{AstConfig, Level, RuleInstanceCfg};
 pub use diag::Diagnostic;
 pub use parse::{
     ArmInfo, ClosureBody, ClosureInfo, FieldInfo, FnCtx, FnInfo, FnMode, Param, ParsedFile,
-    RestPattern, RevealInfo, Tok, TokKind, UsePath,
+    RestPattern, RevealInfo, Tok, TokKind, TypeDef, TypeKind, UsePath,
 };
 pub use registry::{AstRule, Factory, RuleRegistry, Scope};
 pub use runner::{Report, RunOptions, run};
