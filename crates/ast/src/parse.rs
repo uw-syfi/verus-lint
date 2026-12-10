@@ -151,6 +151,8 @@ pub struct RestPattern {
     pub path: String,
     /// A tuple-struct pattern.
     pub tuple: bool,
+    /// Binds or matches at least one field (`Foo { a, .. }`), unlike `Foo { .. }`.
+    pub binds: bool,
     /// Line.
     pub line: u32,
     /// Column.
@@ -166,6 +168,8 @@ pub struct ArmInfo {
     pub binding: bool,
     /// Has an `if` guard.
     pub guarded: bool,
+    /// The body is a literal (`true`, `0`).
+    pub body_is_lit: bool,
     /// Field-ignoring struct patterns anywhere in the arm's pattern.
     pub rests: Vec<RestPattern>,
     /// For a catch-all arm: the body's tokens joined without spaces, at most 120 characters.
@@ -951,6 +955,7 @@ impl<'ast> Visit<'ast> for Collector {
             wildcard,
             binding,
             guarded: a.guard.is_some(),
+            body_is_lit: matches!(&*a.body, verus_syn::Expr::Lit(_)),
             rests: rf.0,
             body,
             func: self.func.clone(),
