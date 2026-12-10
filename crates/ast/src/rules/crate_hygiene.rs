@@ -74,9 +74,21 @@ struct Rule {
 /// Unknown or malformed parameters, or a bad regular expression.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    let ident = p.forbid_identifiers.as_ref().map(|c| regex::Regex::new(&c.pattern)).transpose()?;
-    let crate_name = p.forbid_crate_names.as_deref().map(regex::Regex::new).transpose()?;
-    Ok(Box::new(Rule { p, ident, crate_name }))
+    let ident = p
+        .forbid_identifiers
+        .as_ref()
+        .map(|c| regex::Regex::new(&c.pattern))
+        .transpose()?;
+    let crate_name = p
+        .forbid_crate_names
+        .as_deref()
+        .map(regex::Regex::new)
+        .transpose()?;
+    Ok(Box::new(Rule {
+        p,
+        ident,
+        crate_name,
+    }))
 }
 
 /// The contents of a string literal token (`"..."`, `r#".."#`, `b".."`); `None` for other literals.
@@ -93,7 +105,10 @@ impl AstRule for Rule {
 
     fn scope(&self) -> Scope {
         let p = &self.p;
-        if p.max_crate_lines.is_some() || p.max_crate_non_test_lines.is_some() || p.forbid_crate_names.is_some() {
+        if p.max_crate_lines.is_some()
+            || p.max_crate_non_test_lines.is_some()
+            || p.forbid_crate_names.is_some()
+        {
             Scope::Crate
         } else {
             Scope::File
@@ -104,16 +119,38 @@ impl AstRule for Rule {
         if let Some(max) = self.p.max_file_lines
             && f.lines > max
         {
-            out.push(Diagnostic::at(&f.path, 0, 0, format!("file has {} lines (cap {max})", f.lines)).help("split the file by concern"));
-        }
-        for m in f.macros.iter().filter(|m| self.p.forbid_macros.contains(&m.name)) {
             out.push(
-                Diagnostic::at(&f.path, m.line, m.col, format!("`{}!` in library code", m.name))
-                    .help("return the information to the caller, or log through the engine's own channel"),
+                Diagnostic::at(
+                    &f.path,
+                    0,
+                    0,
+                    format!("file has {} lines (cap {max})", f.lines),
+                )
+                .help("split the file by concern"),
+            );
+        }
+        for m in f
+            .macros
+            .iter()
+            .filter(|m| self.p.forbid_macros.contains(&m.name))
+        {
+            out.push(
+                Diagnostic::at(
+                    &f.path,
+                    m.line,
+                    m.col,
+                    format!("`{}!` in library code", m.name),
+                )
+                .help(
+                    "return the information to the caller, or log through the engine's own channel",
+                ),
             );
         }
         if let (Some(re), Some(cfg)) = (&self.ident, &self.p.forbid_identifiers) {
-            let help = cfg.help.as_deref().unwrap_or("take the value as data or a parameter instead of naming it here");
+            let help = cfg
+                .help
+                .as_deref()
+                .unwrap_or("take the value as data or a parameter instead of naming it here");
             for t in &f.tokens {
                 let text = match t.kind {
                     TokKind::Ident => t.text.as_str(),
@@ -124,24 +161,46 @@ impl AstRule for Rule {
                     _ => continue,
                 };
                 if let Some(m) = re.find(text) {
-                    out.push(Diagnostic::at(&f.path, t.line, t.col, format!("forbidden name `{}` in `{}`", m.as_str(), t.text)).help(help));
+                    out.push(
+                        Diagnostic::at(
+                            &f.path,
+                            t.line,
+                            t.col,
+                            format!("forbidden name `{}` in `{}`", m.as_str(), t.text),
+                        )
+                        .help(help),
+                    );
                 }
             }
         }
-        for func in f.fns.iter().filter(|x| x.mode == FnMode::Exec && x.body_is_true && self.p.const_true_predicates.contains(&x.name)) {
+        for func in f.fns.iter().filter(|x| {
+            x.mode == FnMode::Exec
+                && x.body_is_true
+                && self.p.const_true_predicates.contains(&x.name)
+        }) {
             if func.output == "bool" || func.output.ends_with(":bool)") {
                 out.push(
-                    Diagnostic::at(&f.path, func.line, func.col, format!("exec `fn {}` returns the constant `true`", func.name))
-                        .help("state the real predicate (a spec fn) or delete it"),
+                    Diagnostic::at(
+                        &f.path,
+                        func.line,
+                        func.col,
+                        format!("exec `fn {}` returns the constant `true`", func.name),
+                    )
+                    .help("state the real predicate (a spec fn) or delete it"),
                 );
             }
         }
         if self.p.test_modules_gated && !f.is_test_file {
             let parent = f.path.rsplit_once('/').map_or("", |(d, _)| d);
             for m in f.mods.iter().filter(|m| m.external && !m.cfg_test) {
-                let target = m.path_attr.as_ref().map_or_else(|| format!("{parent}/{}.rs", m.name), |p| format!("{parent}/{p}"));
+                let target = m.path_attr.as_ref().map_or_else(
+                    || format!("{parent}/{}.rs", m.name),
+                    |p| format!("{parent}/{p}"),
+                );
                 let target = target.trim_start_matches('/');
-                if (m.path_attr.is_none() && (m.name == "tests" || m.name == "test")) || ctx.is_test_path(target) {
+                if (m.path_attr.is_none() && (m.name == "tests" || m.name == "test"))
+                    || ctx.is_test_path(target)
+                {
                     out.push(
                         Diagnostic::at(&f.path, m.line, m.col, format!("`mod {};` declares a test-only file without `#[cfg(test)]`", m.name))
                             .help("add `#[cfg(test)]`: rules skip test files, which is sound only if they compile for tests alone"),
@@ -151,12 +210,20 @@ impl AstRule for Rule {
         }
         if self.p.forbid_verus {
             for m in f.macros.iter().filter(|m| m.name == "verus") {
-                out.push(Diagnostic::at(&f.path, m.line, m.col, "`verus!` in a data-only layer").help("move proofs and specifications to a verified layer"));
+                out.push(
+                    Diagnostic::at(&f.path, m.line, m.col, "`verus!` in a data-only layer")
+                        .help("move proofs and specifications to a verified layer"),
+                );
             }
             for func in f.fns.iter().filter(|x| x.mode == FnMode::Proof) {
                 out.push(
-                    Diagnostic::at(&f.path, func.line, func.col, format!("`proof fn {}` in a data-only layer", func.name))
-                        .help("move proofs and specifications to a verified layer"),
+                    Diagnostic::at(
+                        &f.path,
+                        func.line,
+                        func.col,
+                        format!("`proof fn {}` in a data-only layer", func.name),
+                    )
+                    .help("move proofs and specifications to a verified layer"),
                 );
             }
         }
@@ -168,24 +235,46 @@ impl AstRule for Rule {
             if files.peek().is_none() {
                 continue;
             }
-            let (all, prod) = files.fold((0u64, 0u64), |a, f| (a.0 + u64::from(f.lines), a.1 + u64::from(f.non_test_lines)));
-            let at = if c.dir.is_empty() { "Cargo.toml".to_string() } else { format!("{}/Cargo.toml", c.dir) };
+            let (all, prod) = files.fold((0u64, 0u64), |a, f| {
+                (a.0 + u64::from(f.lines), a.1 + u64::from(f.non_test_lines))
+            });
+            let at = if c.dir.is_empty() {
+                "Cargo.toml".to_string()
+            } else {
+                format!("{}/Cargo.toml", c.dir)
+            };
             if let Some(m) = self.p.max_crate_lines
                 && all > m
             {
-                out.push(Diagnostic::workspace(format!("{at}: crate `{}` has {all} lines (cap {m})", c.name)).help("split the crate by concern"));
+                out.push(
+                    Diagnostic::workspace(format!(
+                        "{at}: crate `{}` has {all} lines (cap {m})",
+                        c.name
+                    ))
+                    .help("split the crate by concern"),
+                );
             }
             if let Some(m) = self.p.max_crate_non_test_lines
                 && prod > m
             {
-                out.push(Diagnostic::workspace(format!("{at}: crate `{}` has {prod} non-test lines (cap {m})", c.name)).help("split the crate by concern"));
+                out.push(
+                    Diagnostic::workspace(format!(
+                        "{at}: crate `{}` has {prod} non-test lines (cap {m})",
+                        c.name
+                    ))
+                    .help("split the crate by concern"),
+                );
             }
             if let Some(re) = &self.crate_name
                 && let Some(m) = re.find(&c.name)
             {
                 out.push(
-                    Diagnostic::workspace(format!("{at}: crate name `{}` contains the forbidden name `{}`", c.name, m.as_str()))
-                        .help("name the crate for what it does, not for a milestone or a model"),
+                    Diagnostic::workspace(format!(
+                        "{at}: crate name `{}` contains the forbidden name `{}`",
+                        c.name,
+                        m.as_str()
+                    ))
+                    .help("name the crate for what it does, not for a milestone or a model"),
                 );
             }
         }
@@ -200,7 +289,12 @@ mod tests {
     fn sizes() {
         let big = "fn f() {}\n".repeat(12);
         let cfg = "tests = true\nmax_file_lines = 10\nmax_crate_lines = 20\nmax_crate_non_test_lines = 12";
-        let d = check_snippet("crate_hygiene", cfg, &[("a/src/lib.rs", &big), ("a/src/tests.rs", &big)]).unwrap();
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/src/lib.rs", &big), ("a/src/tests.rs", &big)],
+        )
+        .unwrap();
         let m: Vec<_> = d.iter().map(|d| d.message.clone()).collect();
         assert_eq!(m.len(), 3, "{m:#?}"); // two files over 10, crate over 20 lines; non-test 12 is at the cap
     }
@@ -209,7 +303,15 @@ mod tests {
     fn macros_identifiers_and_names() {
         let src = "// qwen in a comment is fine\n/// so is Qwen here\npub struct Qwen36Dims;\nfn f() { println!(\"deepseek\"); dbg!(1); }\n";
         let cfg = "forbid_macros = [\"println\", \"dbg\"]\nforbid_identifiers = { pattern = \"(?i)qwen|deep[-_.]?seek\" }\nforbid_crate_names = \"(?i)(^|[-_])g1([-_]|$)\"";
-        let d = check_snippet("crate_hygiene", cfg, &[("lib/x-g1/Cargo.toml", "[package]\nname = \"x-g1\""), ("lib/x-g1/src/lib.rs", src)]).unwrap();
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[
+                ("lib/x-g1/Cargo.toml", "[package]\nname = \"x-g1\""),
+                ("lib/x-g1/src/lib.rs", src),
+            ],
+        )
+        .unwrap();
         let m: Vec<_> = d.iter().map(|d| d.message.clone()).collect();
         assert_eq!(m.len(), 5, "{m:#?}");
         assert!(m.iter().any(|x| x.contains("`Qwen36Dims`")), "{m:#?}");
@@ -225,7 +327,12 @@ mod tests {
         let d = check_snippet("crate_hygiene", cfg, &[("a/src/lib.rs", src)]).unwrap();
         let m: Vec<_> = d.iter().map(|d| d.message.clone()).collect();
         assert_eq!(m.len(), 3, "{m:#?}");
-        let d = check_snippet("crate_hygiene", "forbid_verus = true", &[("models/m/src/lib.rs", "verus! { proof fn p() {} }")]).unwrap();
+        let d = check_snippet(
+            "crate_hygiene",
+            "forbid_verus = true",
+            &[("models/m/src/lib.rs", "verus! { proof fn p() {} }")],
+        )
+        .unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
     }
 }

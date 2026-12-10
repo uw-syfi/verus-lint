@@ -52,8 +52,14 @@ struct Rule(Params);
 /// Unknown or malformed parameters.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    if let Some(bad) = p.forbid_in_definitions.iter().find(|k| !["rlimit", "reveal", "broadcast_use"].contains(&k.as_str())) {
-        bail!("rule `{ID}`: forbid_in_definitions: unknown construct `{bad}` (rlimit, reveal, broadcast_use)");
+    if let Some(bad) = p
+        .forbid_in_definitions
+        .iter()
+        .find(|k| !["rlimit", "reveal", "broadcast_use"].contains(&k.as_str()))
+    {
+        bail!(
+            "rule `{ID}`: forbid_in_definitions: unknown construct `{bad}` (rlimit, reveal, broadcast_use)"
+        );
     }
     Ok(Box::new(Rule(p)))
 }
@@ -61,7 +67,12 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 impl Rule {
     fn is_proof_file(&self, f: &ParsedFile) -> bool {
         self.0.proof_files.iter().any(|p| {
-            f.file_name() == p || f.path.split('/').rev().skip(1).any(|d| Some(d) == p.strip_suffix(".rs"))
+            f.file_name() == p
+                || f.path
+                    .split('/')
+                    .rev()
+                    .skip(1)
+                    .any(|d| Some(d) == p.strip_suffix(".rs"))
         })
     }
     fn forbids(&self, k: &str) -> bool {
@@ -80,8 +91,15 @@ impl AstRule for Rule {
         for func in &f.fns {
             if func.mode == FnMode::Proof && !proof_file {
                 out.push(
-                    Diagnostic::at(&f.path, func.line, func.col, format!("`proof fn {}` in a definition file", func.name))
-                        .help(format!("move proofs to a proof file ({files}) so definitions read on their own")),
+                    Diagnostic::at(
+                        &f.path,
+                        func.line,
+                        func.col,
+                        format!("`proof fn {}` in a definition file", func.name),
+                    )
+                    .help(format!(
+                        "move proofs to a proof file ({files}) so definitions read on their own"
+                    )),
                 );
             }
             if func.mode == FnMode::Spec
@@ -90,8 +108,13 @@ impl AstRule for Rule {
                 let n = func.end_line.saturating_sub(func.line) + 1;
                 if n > max {
                     out.push(
-                        Diagnostic::at(&f.path, func.line, func.col, format!("`spec fn {}` is {n} lines (cap {max})", func.name))
-                            .help("split it into named spec fns a reader can check one at a time"),
+                        Diagnostic::at(
+                            &f.path,
+                            func.line,
+                            func.col,
+                            format!("`spec fn {}` is {n} lines (cap {max})", func.name),
+                        )
+                        .help("split it into named spec fns a reader can check one at a time"),
                     );
                 }
             }
@@ -100,7 +123,10 @@ impl AstRule for Rule {
             return;
         }
         if self.forbids("rlimit") {
-            for a in f.attrs.iter().filter(|a| a.path.split("::").any(|s| s == "rlimit") || a.arg_idents.iter().any(|i| i == "rlimit")) {
+            for a in f.attrs.iter().filter(|a| {
+                a.path.split("::").any(|s| s == "rlimit")
+                    || a.arg_idents.iter().any(|i| i == "rlimit")
+            }) {
                 out.push(
                     Diagnostic::at(&f.path, a.line, a.col, "`rlimit` in a definition file")
                         .help("a definition needs no solver budget; move the proof that needs it to a proof file"),
@@ -134,7 +160,12 @@ mod tests {
     fn proof_fn_only_in_proof_files() {
         let def = "verus! { spec fn s() -> int { 1 } proof fn p() {} }";
         let lem = "verus! { proof fn q() {} }";
-        let d = check_snippet("spec_readability", "", &[("spec/a/src/lib.rs", def), ("spec/a/src/lemmas.rs", lem)]).unwrap();
+        let d = check_snippet(
+            "spec_readability",
+            "",
+            &[("spec/a/src/lib.rs", def), ("spec/a/src/lemmas.rs", lem)],
+        )
+        .unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("proof fn p"));
     }
@@ -143,7 +174,12 @@ mod tests {
     fn tuning_forbidden_in_definitions_trigger_allowed() {
         let src = "verus! {\nbroadcast use group_x;\n#[verifier::rlimit(20)]\nproof fn p() { reveal(f); }\n\
                    spec fn t(s: Seq<int>) -> bool { forall|i: int| #[trigger] s[i] > 0 }\n}\n";
-        let d = check_snippet("spec_readability", "proof_files = []", &[("spec/a/src/lib.rs", src)]).unwrap();
+        let d = check_snippet(
+            "spec_readability",
+            "proof_files = []",
+            &[("spec/a/src/lib.rs", src)],
+        )
+        .unwrap();
         let msgs: Vec<_> = d.iter().map(|d| d.message.as_str()).collect();
         assert!(msgs.iter().any(|m| m.contains("rlimit")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("reveal")), "{msgs:?}");
@@ -157,7 +193,12 @@ mod tests {
     fn long_spec_fn() {
         let body = "    1 +\n".repeat(60);
         let src = format!("verus! {{\nspec fn long() -> int {{\n{body}    0\n}}\n}}\n");
-        let d = check_snippet("spec_readability", "max_spec_fn_lines = 50", &[("spec/a/src/lib.rs", &src)]).unwrap();
+        let d = check_snippet(
+            "spec_readability",
+            "max_spec_fn_lines = 50",
+            &[("spec/a/src/lib.rs", &src)],
+        )
+        .unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("63 lines"), "{d:#?}");
     }

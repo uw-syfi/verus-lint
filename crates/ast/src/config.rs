@@ -64,7 +64,11 @@ pub struct RuleInstanceCfg {
 }
 
 fn default_test_files() -> Vec<String> {
-    vec!["**/tests/**".into(), "**/tests.rs".into(), "**/test.rs".into()]
+    vec![
+        "**/tests/**".into(),
+        "**/tests.rs".into(),
+        "**/test.rs".into(),
+    ]
 }
 
 /// The `[ast]` section.
@@ -87,7 +91,12 @@ pub struct AstConfig {
 
 impl Default for AstConfig {
     fn default() -> Self {
-        Self { root: None, test_files: default_test_files(), skip_dirs: Vec::new(), rules: BTreeMap::new() }
+        Self {
+            root: None,
+            test_files: default_test_files(),
+            skip_dirs: Vec::new(),
+            rules: BTreeMap::new(),
+        }
     }
 }
 
@@ -110,7 +119,8 @@ impl AstConfig {
     /// # Errors
     /// Unreadable file, or as [`Self::from_toml`].
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Self::from_toml(&text).with_context(|| format!("in {}", path.display()))
     }
 }

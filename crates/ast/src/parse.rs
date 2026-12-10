@@ -8,7 +8,6 @@
 //! and line counts and records the parse error; token rules still see it.
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
-use verus_syn::spanned::Spanned;
 use verus_syn::visit::{self, Visit};
 
 /// What a token is.
@@ -52,7 +51,10 @@ impl Tok {
     /// True for the punctuation character or delimiter `s`.
     #[must_use]
     pub fn is_punct(&self, s: &str) -> bool {
-        matches!(self.kind, TokKind::Punct { .. } | TokKind::Open | TokKind::Close) && self.text == s
+        matches!(
+            self.kind,
+            TokKind::Punct { .. } | TokKind::Open | TokKind::Close
+        ) && self.text == s
     }
 }
 
@@ -69,6 +71,10 @@ pub enum FnMode {
 
 /// One function, method or trait method.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one function"
+)]
 pub struct FnInfo {
     /// The name.
     pub name: String,
@@ -233,11 +239,21 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
         match tt {
             TokenTree::Ident(i) => {
                 let (line, col) = pos(i.span());
-                out.push(Tok { kind: TokKind::Ident, text: i.to_string(), line, col });
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: i.to_string(),
+                    line,
+                    col,
+                });
             }
             TokenTree::Literal(l) => {
                 let (line, col) = pos(l.span());
-                out.push(Tok { kind: TokKind::Literal, text: l.to_string(), line, col });
+                out.push(Tok {
+                    kind: TokKind::Literal,
+                    text: l.to_string(),
+                    line,
+                    col,
+                });
             }
             TokenTree::Punct(p) => {
                 // `#[doc = ".."]` and `#![doc = ".."]` are comments: drop them whole.
@@ -256,7 +272,9 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
                 }
                 let (line, col) = pos(p.span());
                 out.push(Tok {
-                    kind: TokKind::Punct { joint: p.spacing() == Spacing::Joint },
+                    kind: TokKind::Punct {
+                        joint: p.spacing() == Spacing::Joint,
+                    },
                     text: p.as_char().to_string(),
                     line,
                     col,
@@ -271,12 +289,22 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
                 };
                 let (line, col) = pos(g.span_open());
                 if !open.is_empty() {
-                    out.push(Tok { kind: TokKind::Open, text: open.into(), line, col });
+                    out.push(Tok {
+                        kind: TokKind::Open,
+                        text: open.into(),
+                        line,
+                        col,
+                    });
                 }
                 flatten(g.stream(), out);
                 if !close.is_empty() {
                     let (line, col) = pos(g.span_close());
-                    out.push(Tok { kind: TokKind::Close, text: close.into(), line, col });
+                    out.push(Tok {
+                        kind: TokKind::Close,
+                        text: close.into(),
+                        line,
+                        col,
+                    });
                 }
             }
         }
@@ -301,7 +329,11 @@ fn idents_in(ts: TokenStream, out: &mut Vec<String>) {
 }
 
 fn path_string(p: &verus_syn::Path) -> String {
-    p.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::")
+    p.segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 fn is_cfg_test(attrs: &[verus_syn::Attribute]) -> bool {
@@ -317,7 +349,10 @@ fn is_cfg_test(attrs: &[verus_syn::Attribute]) -> bool {
 fn path_attr(attrs: &[verus_syn::Attribute]) -> Option<String> {
     attrs.iter().find_map(|a| match &a.meta {
         verus_syn::Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
-            verus_syn::Expr::Lit(verus_syn::ExprLit { lit: verus_syn::Lit::Str(s), .. }) => Some(s.value()),
+            verus_syn::Expr::Lit(verus_syn::ExprLit {
+                lit: verus_syn::Lit::Str(s),
+                ..
+            }) => Some(s.value()),
             _ => None,
         },
         _ => None,
@@ -332,9 +367,10 @@ struct Collector {
 }
 
 impl Collector {
+    /// `end`: the span of the item's last token (the body's closing brace, or a `;`).
     fn record_fn(
         &mut self,
-        span: Span,
+        end: Span,
         sig: &verus_syn::Signature,
         block: Option<&verus_syn::Block>,
     ) {
@@ -344,7 +380,8 @@ impl Collector {
             verus_syn::FnMode::Exec(_) => (FnMode::Exec, true),
             verus_syn::FnMode::Default => (FnMode::Exec, false),
         };
-        let (line, col) = pos(span);
+        let line = pos(sig.fn_token.span).0;
+        let col = pos(sig.ident.span()).1;
         let output = match &sig.output {
             verus_syn::ReturnType::Default => String::new(),
             verus_syn::ReturnType::Type(_, _, name, ty) => {
@@ -377,7 +414,7 @@ impl Collector {
             in_verus: self.in_verus,
             line,
             col,
-            end_line: end_line(span),
+            end_line: end_line(end),
             signature,
             output,
             body_is_true,
@@ -385,9 +422,14 @@ impl Collector {
         });
     }
 
-    fn test_item(&mut self, attrs: &[verus_syn::Attribute], span: Span) {
-        if is_cfg_test(attrs) {
-            self.out.test_spans.push((pos(span).0, end_line(span)));
+    /// Record a `#[cfg(test)]` item from its first attribute to `end` (its last token).
+    fn test_item(&mut self, attrs: &[verus_syn::Attribute], end: impl FnOnce() -> Span) {
+        if is_cfg_test(attrs)
+            && let Some(first) = attrs.first()
+        {
+            self.out
+                .test_spans
+                .push((pos(first.pound_token.span).0, end_line(end())));
         }
     }
 }
@@ -403,7 +445,12 @@ fn use_renames(tree: &verus_syn::UseTree, out: &mut Vec<UseRename>) {
         verus_syn::UseTree::Path(p) => use_renames(&p.tree, out),
         verus_syn::UseTree::Rename(r) => {
             let (line, col) = pos(r.ident.span());
-            out.push(UseRename { name: r.ident.to_string(), rename: r.rename.to_string(), line, col });
+            out.push(UseRename {
+                name: r.ident.to_string(),
+                rename: r.rename.to_string(),
+                line,
+                col,
+            });
         }
         verus_syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_renames(t, out)),
         verus_syn::UseTree::Name(_) | verus_syn::UseTree::Glob(_) => {}
@@ -412,30 +459,49 @@ fn use_renames(tree: &verus_syn::UseTree, out: &mut Vec<UseRename>) {
 
 impl<'ast> Visit<'ast> for Collector {
     fn visit_item_fn(&mut self, i: &'ast verus_syn::ItemFn) {
-        self.test_item(&i.attrs, i.span());
-        let body = if i.semi_token.is_some() && i.block.stmts.is_empty() { None } else { Some(&*i.block) };
-        self.record_fn(i.span(), &i.sig, body);
+        let end = i
+            .semi_token
+            .map_or_else(|| i.block.brace_token.span.close(), |t| t.span);
+        self.test_item(&i.attrs, || end);
+        let body = if i.semi_token.is_some() && i.block.stmts.is_empty() {
+            None
+        } else {
+            Some(&*i.block)
+        };
+        self.record_fn(end, &i.sig, body);
         visit::visit_item_fn(self, i);
     }
 
     fn visit_impl_item_fn(&mut self, i: &'ast verus_syn::ImplItemFn) {
-        self.test_item(&i.attrs, i.span());
-        self.record_fn(i.span(), &i.sig, Some(&i.block));
+        let end = i.block.brace_token.span.close();
+        self.test_item(&i.attrs, || end);
+        self.record_fn(end, &i.sig, Some(&i.block));
         visit::visit_impl_item_fn(self, i);
     }
 
     fn visit_trait_item_fn(&mut self, i: &'ast verus_syn::TraitItemFn) {
-        self.record_fn(i.span(), &i.sig, i.default.as_ref());
+        let end = i
+            .default
+            .as_ref()
+            .map(|b| b.brace_token.span.close())
+            .or_else(|| i.semi_token.map(|t| t.span))
+            .unwrap_or_else(|| i.sig.ident.span());
+        self.record_fn(end, &i.sig, i.default.as_ref());
         visit::visit_trait_item_fn(self, i);
     }
 
     fn visit_item_impl(&mut self, i: &'ast verus_syn::ItemImpl) {
-        self.test_item(&i.attrs, i.span());
+        self.test_item(&i.attrs, || i.brace_token.span.close());
         visit::visit_item_impl(self, i);
     }
 
     fn visit_item_mod(&mut self, i: &'ast verus_syn::ItemMod) {
-        self.test_item(&i.attrs, i.span());
+        self.test_item(&i.attrs, || {
+            i.content.as_ref().map_or_else(
+                || i.semi.map_or(i.ident.span(), |t| t.span),
+                |c| c.0.span.close(),
+            )
+        });
         let (line, col) = pos(i.mod_token.span);
         self.out.mods.push(ModDecl {
             name: i.ident.to_string(),
@@ -449,7 +515,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_use(&mut self, i: &'ast verus_syn::ItemUse) {
-        self.test_item(&i.attrs, i.span());
+        self.test_item(&i.attrs, || i.semi_token.span);
         use_renames(&i.tree, &mut self.out.use_renames);
         visit::visit_item_use(self, i);
     }
@@ -458,36 +524,61 @@ impl<'ast> Visit<'ast> for Collector {
         let (line, col) = pos(i.ident.span());
         let mut target_idents = Vec::new();
         idents_in(quote_tokens(&i.ty), &mut target_idents);
-        self.out.type_aliases.push(TypeAlias { name: i.ident.to_string(), target_idents, line, col });
+        self.out.type_aliases.push(TypeAlias {
+            name: i.ident.to_string(),
+            target_idents,
+            line,
+            col,
+        });
         visit::visit_item_type(self, i);
     }
 
     fn visit_attribute(&mut self, a: &'ast verus_syn::Attribute) {
-        let (line, col) = pos(a.span());
+        let (line, col) = pos(a.pound_token.span);
         let mut arg_idents = Vec::new();
         match &a.meta {
             verus_syn::Meta::List(l) => idents_in(l.tokens.clone(), &mut arg_idents),
             verus_syn::Meta::NameValue(nv) => idents_in(quote_tokens(&nv.value), &mut arg_idents),
             verus_syn::Meta::Path(_) => {}
         }
-        self.out.attrs.push(AttrInfo { path: path_string(a.path()), arg_idents, line, col });
+        self.out.attrs.push(AttrInfo {
+            path: path_string(a.path()),
+            arg_idents,
+            line,
+            col,
+        });
         visit::visit_attribute(self, a);
     }
 
     fn visit_reveal_hide(&mut self, i: &'ast verus_syn::RevealHide) {
-        self.out.reveals.push(pos(i.span()));
+        self.out.reveals.push(pos(i.paren_token.span.open()));
         visit::visit_reveal_hide(self, i);
     }
 
     fn visit_broadcast_use(&mut self, i: &'ast verus_syn::BroadcastUse) {
-        self.out.broadcast_uses.push(pos(i.span()));
+        self.out
+            .broadcast_uses
+            .push(pos(i.broadcast_use_tokens.0.span));
         visit::visit_broadcast_use(self, i);
     }
 
     fn visit_macro(&mut self, m: &'ast verus_syn::Macro) {
-        let name = m.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
-        let (line, col) = pos(m.path.span());
-        self.out.macros.push(MacroCall { name: name.clone(), line, col });
+        let name = m
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default();
+        let (line, col) = m
+            .path
+            .segments
+            .first()
+            .map_or((0, 0), |s| pos(s.ident.span()));
+        self.out.macros.push(MacroCall {
+            name: name.clone(),
+            line,
+            col,
+        });
         if name == "verus" {
             match verus_syn::parse2::<verus_syn::File>(m.tokens.clone()) {
                 Ok(f) => {
@@ -497,12 +588,14 @@ impl<'ast> Visit<'ast> for Collector {
                 }
                 Err(e) => {
                     let (l, c) = pos(e.span());
-                    self.error.get_or_insert(format!("{l}:{c}: verus! body: {e}"));
+                    if self.error.is_none() {
+                        self.error = Some(format!("{l}:{c}: verus! body: {e}"));
+                    }
                 }
             }
-        } else if let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.tokens.clone())
+        } else if m.delimiter_is_brace()
+            && let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.tokens.clone())
             && !f.items.is_empty()
-            && m.delimiter_is_brace()
         {
             // An item macro whose body is items (`cfg_if! { .. }`-style): read the items in place.
             self.visit_file(&f);
@@ -533,7 +626,9 @@ impl ParsedFile {
         // A shebang line is not Rust; blank it so line numbers stay.
         let owned;
         let text = if text.starts_with("#!") && !text.starts_with("#![") {
-            owned = text.find('\n').map_or_else(String::new, |i| text[i..].to_string());
+            owned = text
+                .find('\n')
+                .map_or_else(String::new, |i| text[i..].to_string());
             owned.as_str()
         } else {
             text
@@ -561,7 +656,11 @@ impl ParsedFile {
         out.lines = lines;
         out.tokens = tokens;
         out.test_spans.sort_unstable();
-        out.non_test_lines = if is_test_file { 0 } else { lines.saturating_sub(span_lines(&out.test_spans)) };
+        out.non_test_lines = if is_test_file {
+            0
+        } else {
+            lines.saturating_sub(span_lines(&out.test_spans))
+        };
         out.source = source;
         out
     }
@@ -575,7 +674,10 @@ impl ParsedFile {
     /// The text of 1-based line `n` (empty when out of range).
     #[must_use]
     pub fn line_text(&self, n: u32) -> &str {
-        self.source.lines().nth((n as usize).saturating_sub(1)).unwrap_or("")
+        self.source
+            .lines()
+            .nth((n as usize).saturating_sub(1))
+            .unwrap_or("")
     }
 
     /// The file name (last path segment).
@@ -621,7 +723,11 @@ mod tests {
                    #[cfg(test)]\nmod tests {\n  fn t() {}\n}\n";
         let f = ParsedFile::parse("a/src/lib.rs", src.into(), false);
         assert!(f.parse_error.is_none(), "{:?}", f.parse_error);
-        let modes: Vec<_> = f.fns.iter().map(|f| (f.name.as_str(), f.mode, f.explicit_mode, f.in_verus)).collect();
+        let modes: Vec<_> = f
+            .fns
+            .iter()
+            .map(|f| (f.name.as_str(), f.mode, f.explicit_mode, f.in_verus))
+            .collect();
         assert_eq!(
             modes,
             [
@@ -646,7 +752,11 @@ mod tests {
         let src = "/// unsafe in a doc\n// unsafe here\nconst S: &str = \"unsafe\";\n";
         let f = ParsedFile::parse("x.rs", src.into(), false);
         assert!(!f.tokens.iter().any(|t| t.is_ident("unsafe")));
-        assert!(f.tokens.iter().any(|t| t.kind == TokKind::Literal && t.text.contains("unsafe")));
+        assert!(
+            f.tokens
+                .iter()
+                .any(|t| t.kind == TokKind::Literal && t.text.contains("unsafe"))
+        );
     }
 
     #[test]

@@ -108,7 +108,9 @@ struct Rule {
 }
 
 fn compile(list: &[String]) -> Result<Vec<Pattern>> {
-    list.iter().map(|s| Pattern::new(s).ok_or_else(|| anyhow!("rule `{ID}`: empty pattern `{s}`"))).collect()
+    list.iter()
+        .map(|s| Pattern::new(s).ok_or_else(|| anyhow!("rule `{ID}`: empty pattern `{s}`")))
+        .collect()
 }
 
 fn template(t: &str, keys: &[&str]) -> Result<regex::Regex> {
@@ -118,7 +120,14 @@ fn template(t: &str, keys: &[&str]) -> Result<regex::Regex> {
         if !re.contains(&esc) {
             return Err(anyhow!("rule `{ID}`: template `{t}` lacks `{{{k}}}`"));
         }
-        re = re.replace(&esc, if *k == "row" { "([A-Za-z0-9_.:-]+)" } else { "([0-9][0-9,]*)" });
+        re = re.replace(
+            &esc,
+            if *k == "row" {
+                "([A-Za-z0-9_.:-]+)"
+            } else {
+                "([0-9][0-9,]*)"
+            },
+        );
     }
     Ok(regex::Regex::new(&re)?)
 }
@@ -130,10 +139,28 @@ fn template(t: &str, keys: &[&str]) -> Result<regex::Regex> {
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
     let forbid = compile(&p.forbid)?;
-    let tagged = p.require_tag.as_ref().map_or_else(|| Ok(Vec::new()), |t| compile(&t.patterns))?;
-    let tag = p.require_tag.as_ref().map(|t| template(&t.tag, &["row"])).transpose()?;
-    let totals = p.ledger.as_ref().and_then(|l| l.totals.as_ref()).map(|t| template(t, &["lines", "non_test"])).transpose()?;
-    Ok(Box::new(Rule { p, forbid, tagged, tag, totals }))
+    let tagged = p
+        .require_tag
+        .as_ref()
+        .map_or_else(|| Ok(Vec::new()), |t| compile(&t.patterns))?;
+    let tag = p
+        .require_tag
+        .as_ref()
+        .map(|t| template(&t.tag, &["row"]))
+        .transpose()?;
+    let totals = p
+        .ledger
+        .as_ref()
+        .and_then(|l| l.totals.as_ref())
+        .map(|t| template(t, &["lines", "non_test"]))
+        .transpose()?;
+    Ok(Box::new(Rule {
+        p,
+        forbid,
+        tagged,
+        tag,
+        totals,
+    }))
 }
 
 fn ledger_rows(text: &str) -> BTreeSet<String> {
@@ -150,11 +177,19 @@ impl AstRule for Rule {
     }
 
     fn scope(&self) -> Scope {
-        if self.p.loc.is_some() || self.p.ledger.is_some() || self.p.require_tag.is_some() { Scope::Workspace } else { Scope::File }
+        if self.p.loc.is_some() || self.p.ledger.is_some() || self.p.require_tag.is_some() {
+            Scope::Workspace
+        } else {
+            Scope::File
+        }
     }
 
     fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let reason = self.p.reason.as_deref().unwrap_or("outside the trusted code");
+        let reason = self
+            .p
+            .reason
+            .as_deref()
+            .unwrap_or("outside the trusted code");
         for pat in &self.forbid {
             for i in pat.find_all(&f.tokens) {
                 let t = &f.tokens[i];
@@ -164,22 +199,49 @@ impl AstRule for Rule {
                 );
             }
         }
-        let (Some(cfg), Some(tag)) = (&self.p.require_tag, &self.tag) else { return };
-        let rows = ctx.read(&cfg.ledger).map(|t| ledger_rows(&t)).unwrap_or_default();
+        let (Some(cfg), Some(tag)) = (&self.p.require_tag, &self.tag) else {
+            return;
+        };
+        let rows = ctx
+            .read(&cfg.ledger)
+            .map(|t| ledger_rows(&t))
+            .unwrap_or_default();
         for pat in &self.tagged {
             for i in pat.find_all(&f.tokens) {
                 let t = &f.tokens[i];
                 let from = t.line.saturating_sub(cfg.window).max(1);
                 let window: Vec<&str> = (from..=t.line).map(|l| f.line_text(l)).collect();
-                let name = window.iter().rev().find_map(|l| tag.captures_iter(l).last().map(|c| c[1].to_string()));
+                let name = window
+                    .iter()
+                    .rev()
+                    .find_map(|l| tag.captures_iter(l).last().map(|c| c[1].to_string()));
                 match name {
                     None => out.push(
-                        Diagnostic::at(&f.path, t.line, t.col, format!("`{}` without a `{}` tag in the {} lines above it", pat.text, cfg.tag, cfg.window))
-                            .help(format!("name the ledger row ({}) this trust rests on in a comment above it", cfg.ledger)),
+                        Diagnostic::at(
+                            &f.path,
+                            t.line,
+                            t.col,
+                            format!(
+                                "`{}` without a `{}` tag in the {} lines above it",
+                                pat.text, cfg.tag, cfg.window
+                            ),
+                        )
+                        .help(format!(
+                            "name the ledger row ({}) this trust rests on in a comment above it",
+                            cfg.ledger
+                        )),
                     ),
                     Some(n) if !rows.contains(&n) => out.push(
-                        Diagnostic::at(&f.path, t.line, t.col, format!("`{}` tagged with row `{n}`, which {} does not list", pat.text, cfg.ledger))
-                            .help("add the row to the ledger (a reviewed trust change) or fix the tag"),
+                        Diagnostic::at(
+                            &f.path,
+                            t.line,
+                            t.col,
+                            format!(
+                                "`{}` tagged with row `{n}`, which {} does not list",
+                                pat.text, cfg.ledger
+                            ),
+                        )
+                        .help("add the row to the ledger (a reviewed trust change) or fix the tag"),
                     ),
                     Some(_) => {}
                 }
@@ -195,33 +257,58 @@ impl AstRule for Rule {
             e.0 += u64::from(f.lines);
             e.1 += u64::from(f.non_test_lines);
         }
-        let (total, prod) = per_crate.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let (total, prod) = per_crate
+            .values()
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         if let Some(loc) = &self.p.loc {
             if let Some(m) = loc.max_non_test
                 && prod > m
             {
-                out.push(Diagnostic::workspace(format!("the trusted code has {prod} non-test lines (cap {m})"))
-                    .help("shrink the trusted code: move logic into verified crates"));
+                out.push(
+                    Diagnostic::workspace(format!(
+                        "the trusted code has {prod} non-test lines (cap {m})"
+                    ))
+                    .help("shrink the trusted code: move logic into verified crates"),
+                );
             }
             if let Some(m) = loc.max_total
                 && total > m
             {
-                out.push(Diagnostic::workspace(format!("the trusted code has {total} lines, tests included (cap {m})"))
-                    .help("shrink the trusted code: move logic into verified crates"));
+                out.push(
+                    Diagnostic::workspace(format!(
+                        "the trusted code has {total} lines, tests included (cap {m})"
+                    ))
+                    .help("shrink the trusted code: move logic into verified crates"),
+                );
             }
         }
         let Some(l) = &self.p.ledger else { return };
         let Some(text) = ctx.read(&l.file) else {
-            out.push(Diagnostic::workspace(format!("{} does not exist", l.file)).help("write the ledger of trusted crates"));
+            out.push(
+                Diagnostic::workspace(format!("{} does not exist", l.file))
+                    .help("write the ledger of trusted crates"),
+            );
             return;
         };
         let ts = tables(&text);
-        let cols = [l.crate_column.as_str(), l.lines_column.as_str(), l.non_test_column.as_str()];
+        let cols = [
+            l.crate_column.as_str(),
+            l.lines_column.as_str(),
+            l.non_test_column.as_str(),
+        ];
         let Some(t) = table_with(&ts, &cols) else {
-            out.push(Diagnostic::workspace(format!("{} has no table with columns {}", l.file, cols.join(", "))));
+            out.push(Diagnostic::workspace(format!(
+                "{} has no table with columns {}",
+                l.file,
+                cols.join(", ")
+            )));
             return;
         };
-        let (ci, li, ni) = (t.column(cols[0]).unwrap_or(0), t.column(cols[1]).unwrap_or(0), t.column(cols[2]).unwrap_or(0));
+        let (ci, li, ni) = (
+            t.column(cols[0]).unwrap_or(0),
+            t.column(cols[1]).unwrap_or(0),
+            t.column(cols[2]).unwrap_or(0),
+        );
         let mut rows: BTreeMap<String, (u32, Option<u64>, Option<u64>)> = BTreeMap::new();
         for (line, cells) in &t.rows {
             let get = |i: usize| cells.get(i).map_or("", String::as_str);
@@ -247,16 +334,27 @@ impl AstRule for Rule {
         }
         for (name, (line, ..)) in &rows {
             if !per_crate.contains_key(name.as_str()) {
-                out.push(Diagnostic::workspace(format!("{}:{line}: has a row for {name}, which is not an included crate", l.file))
-                    .help("delete the row, or include the crate"));
+                out.push(
+                    Diagnostic::workspace(format!(
+                        "{}:{line}: has a row for {name}, which is not an included crate",
+                        l.file
+                    ))
+                    .help("delete the row, or include the crate"),
+                );
             }
         }
         if let (Some(re), Some(tpl)) = (&self.totals, &l.totals) {
             match re.captures(&text) {
-                None => out.push(Diagnostic::workspace(format!("{} has no totals sentence \"{tpl}\"", l.file)).help(fix)),
-                Some(c) if (count(&c[1]), count(&c[2])) != (Some(total), Some(prod)) => out.push(
-                    Diagnostic::workspace(format!("{} totals say {} lines, {} non-test; the source has {total}, {prod}", l.file, &c[1], &c[2]))
+                None => out.push(
+                    Diagnostic::workspace(format!("{} has no totals sentence \"{tpl}\"", l.file))
                         .help(fix),
+                ),
+                Some(c) if (count(&c[1]), count(&c[2])) != (Some(total), Some(prod)) => out.push(
+                    Diagnostic::workspace(format!(
+                        "{} totals say {} lines, {} non-test; the source has {total}, {prod}",
+                        l.file, &c[1], &c[2]
+                    ))
+                    .help(fix),
                 ),
                 Some(_) => {}
             }
@@ -272,17 +370,31 @@ mod tests {
     fn forbid_outside_allowlist() {
         let files = [
             ("tcb/ffi/src/lib.rs", "pub fn f() { unsafe { g() } }"),
-            ("engine/src/lib.rs", "pub fn f() { unsafe { g() } } // unsafe\nconst S: &str = \"unsafe\";"),
+            (
+                "engine/src/lib.rs",
+                "pub fn f() { unsafe { g() } } // unsafe\nconst S: &str = \"unsafe\";",
+            ),
         ];
-        let d = check_snippet("tcb_boundary", "forbid = [\"unsafe\"]\nexclude = [\"tcb/**\"]", &files).unwrap();
+        let d = check_snippet(
+            "tcb_boundary",
+            "forbid = [\"unsafe\"]\nexclude = [\"tcb/**\"]",
+            &files,
+        )
+        .unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(d[0].file.as_deref(), Some("engine/src/lib.rs"));
     }
 
     #[test]
     fn assume_and_admit_spellings() {
-        let src = "verus! { proof fn p() { assume(false); admit(); } fn admit_all(x: u8) { admit(x); } }";
-        let d = check_snippet("tcb_boundary", "forbid = [\"assume(\", \"admit()\"]", &[("e/src/lib.rs", src)]).unwrap();
+        let src =
+            "verus! { proof fn p() { assume(false); admit(); } fn admit_all(x: u8) { admit(x); } }";
+        let d = check_snippet(
+            "tcb_boundary",
+            "forbid = [\"assume(\", \"admit()\"]",
+            &[("e/src/lib.rs", src)],
+        )
+        .unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
     }
 
@@ -293,7 +405,17 @@ mod tests {
         let bad = "// Trust row `nope`\n#[verifier::external_body]\nfn mint() {}\n";
         let none = "#[verifier::external_body]\nfn mint() {}\n";
         let cfg = "require_tag = { patterns = [\"external_body\", \"Tracked::assume_new\"], tag = \"Trust row `{row}`\", ledger = \"TRUSTED.md\" }";
-        let d = check_snippet("tcb_boundary", cfg, &[("TRUSTED.md", ledger), ("a/src/lib.rs", ok), ("b/src/lib.rs", bad), ("c/src/lib.rs", none)]).unwrap();
+        let d = check_snippet(
+            "tcb_boundary",
+            cfg,
+            &[
+                ("TRUSTED.md", ledger),
+                ("a/src/lib.rs", ok),
+                ("b/src/lib.rs", bad),
+                ("c/src/lib.rs", none),
+            ],
+        )
+        .unwrap();
         let files: Vec<_> = d.iter().map(|d| d.file.as_deref().unwrap_or("")).collect();
         assert_eq!(files, ["b/src/lib.rs", "c/src/lib.rs"], "{d:#?}");
     }
@@ -303,18 +425,40 @@ mod tests {
         let lib = "pub fn f() {}\n#[cfg(test)]\nmod tests {\n}\n";
         let ok = "| Crate | Lines | Non-test lines |\n| --- | --- | --- |\n| `tcb/a` | 4 | 1 |\n\nTotals: 4 lines, 1 non-test.\n";
         let cfg = "tests = true\nloc = { max_non_test = 1, max_total = 4 }\nledger = { file = \"T.md\", totals = \"Totals: {lines} lines, {non_test} non-test\" }";
-        let d = check_snippet("tcb_boundary", cfg, &[("T.md", ok), ("tcb/a/src/lib.rs", lib)]).unwrap();
+        let d = check_snippet(
+            "tcb_boundary",
+            cfg,
+            &[("T.md", ok), ("tcb/a/src/lib.rs", lib)],
+        )
+        .unwrap();
         assert!(d.is_empty(), "{d:#?}");
-        let drift = ok.replace("| 4 | 1 |", "| 5 | 1 |").replace("4 lines", "9 lines");
-        let d = check_snippet("tcb_boundary", cfg, &[("T.md", &drift), ("tcb/a/src/lib.rs", lib)]).unwrap();
+        let drift = ok
+            .replace("| 4 | 1 |", "| 5 | 1 |")
+            .replace("4 lines", "9 lines");
+        let d = check_snippet(
+            "tcb_boundary",
+            cfg,
+            &[("T.md", &drift), ("tcb/a/src/lib.rs", lib)],
+        )
+        .unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
         let tight = cfg.replace("max_total = 4", "max_total = 3");
-        let d = check_snippet("tcb_boundary", &tight, &[("T.md", ok), ("tcb/a/src/lib.rs", lib)]).unwrap();
+        let d = check_snippet(
+            "tcb_boundary",
+            &tight,
+            &[("T.md", ok), ("tcb/a/src/lib.rs", lib)],
+        )
+        .unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("4 lines, tests included (cap 3)"));
         let stale = format!("{ok}| `tcb/gone` | 1 | 1 |\n");
         let stale = stale.replace("\n\nTotals", "\n| `tcb/gone` | 1 | 1 |\n\nTotals");
-        let d = check_snippet("tcb_boundary", cfg, &[("T.md", &stale), ("tcb/a/src/lib.rs", lib)]).unwrap();
+        let d = check_snippet(
+            "tcb_boundary",
+            cfg,
+            &[("T.md", &stale), ("tcb/a/src/lib.rs", lib)],
+        )
+        .unwrap();
         assert!(d.iter().any(|d| d.message.contains("tcb/gone")), "{d:#?}");
     }
 }

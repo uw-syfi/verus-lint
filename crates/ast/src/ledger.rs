@@ -20,7 +20,11 @@ impl MdTable {
 }
 
 fn cells(line: &str) -> Vec<String> {
-    line.trim().trim_matches('|').split('|').map(|c| c.trim().to_string()).collect()
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .collect()
 }
 
 /// Every table in `text`.
@@ -37,11 +41,17 @@ pub fn tables(text: &str) -> Vec<MdTable> {
         let c = cells(line);
         match &mut cur {
             None => {
-                cur = Some(MdTable { header: c, rows: Vec::new() });
+                cur = Some(MdTable {
+                    header: c,
+                    rows: Vec::new(),
+                });
                 saw_sep = false;
             }
             Some(t) => {
-                if !saw_sep && c.iter().all(|x| !x.is_empty() && x.chars().all(|ch| matches!(ch, '-' | ':' | ' '))) {
+                if !saw_sep
+                    && c.iter()
+                        .all(|x| !x.is_empty() && x.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+                {
                     saw_sep = true;
                 } else {
                     t.rows.push((u32::try_from(i + 1).unwrap_or(u32::MAX), c));
@@ -56,13 +66,19 @@ pub fn tables(text: &str) -> Vec<MdTable> {
 /// The backticked spans of a cell: ``"`a` and `b`"`` gives `["a", "b"]`.
 #[must_use]
 pub fn backticked(cell: &str) -> Vec<String> {
-    cell.split('`').skip(1).step_by(2).map(String::from).collect()
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect()
 }
 
 /// The first table whose header has every named column.
 #[must_use]
 pub fn table_with<'a>(tables: &'a [MdTable], columns: &[&str]) -> Option<&'a MdTable> {
-    tables.iter().find(|t| columns.iter().all(|c| t.column(c).is_some()))
+    tables
+        .iter()
+        .find(|t| columns.iter().all(|c| t.column(c).is_some()))
 }
 
 /// Parse a count cell such as `2,193`.

@@ -1,6 +1,10 @@
 //! The `ast` command line: `verus-lint ast` and the standalone `verus-lint-ast`.
 
-#![allow(clippy::print_stdout, clippy::print_stderr, reason = "the CLI's output is its stdout and stderr")]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the CLI's output is its stdout and stderr"
+)]
 
 use crate::config::AstConfig;
 use crate::registry::RuleRegistry;
@@ -64,12 +68,22 @@ pub fn main_with(registry: &RuleRegistry) -> ExitCode {
 
 fn resolve(a: &AstArgs) -> Result<(AstConfig, PathBuf)> {
     let base = a.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
-    let cfg_path = a.config.clone().unwrap_or_else(|| base.join("verus-lint.toml"));
-    let cfg = if cfg_path.exists() || a.config.is_some() { AstConfig::load(&cfg_path)? } else { AstConfig::default() };
+    let cfg_path = a
+        .config
+        .clone()
+        .unwrap_or_else(|| base.join("verus-lint.toml"));
+    let cfg = if cfg_path.exists() || a.config.is_some() {
+        AstConfig::load(&cfg_path)?
+    } else {
+        AstConfig::default()
+    };
     let root = match (&a.workspace, &cfg.root) {
         (Some(w), _) => w.clone(),
         (None, Some(r)) => cfg_path.parent().unwrap_or_else(|| Path::new(".")).join(r),
-        (None, None) => cfg_path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        (None, None) => cfg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
     };
     Ok((cfg, root))
 }
@@ -89,7 +103,8 @@ pub fn run_args(a: &AstArgs, registry: &RuleRegistry) -> ExitCode {
 fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
     let t0 = Instant::now();
     let (cfg, root) = resolve(a)?;
-    let ws = Workspace::load(&root, &cfg.test_files, &cfg.skip_dirs).with_context(|| format!("loading {}", root.display()))?;
+    let ws = Workspace::load(&root, &cfg.test_files, &cfg.skip_dirs)
+        .with_context(|| format!("loading {}", root.display()))?;
     if a.list_rules {
         println!("rules:");
         for (id, summary) in registry.list() {
@@ -98,12 +113,26 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
         println!("instances:");
         for inst in instances(&ws, &cfg, registry, &[])? {
             let n = inst.in_scope.iter().filter(|b| **b).count();
-            println!("  {:<26} {} ({}, scope {}, {n} files)", inst.id, inst.rule.id(), inst.level.word(), inst.rule.scope().as_str());
+            println!(
+                "  {:<26} {} ({}, scope {}, {n} files)",
+                inst.id,
+                inst.rule.id(),
+                inst.level.word(),
+                inst.rule.scope().as_str()
+            );
         }
         return Ok(ExitCode::SUCCESS);
     }
     let t_parse = t0.elapsed();
-    let report = run(&ws, &cfg, registry, &RunOptions { rules: a.rules.clone(), changed: a.changed.clone() })?;
+    let report = run(
+        &ws,
+        &cfg,
+        registry,
+        &RunOptions {
+            rules: a.rules.clone(),
+            changed: a.changed.clone(),
+        },
+    )?;
     match a.format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&report.diagnostics)?),
         Format::Text => {
@@ -122,5 +151,9 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
         t_parse.as_millis(),
         t0.elapsed().as_millis()
     );
-    Ok(if denied > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+    Ok(if denied > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }

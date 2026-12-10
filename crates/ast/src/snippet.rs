@@ -26,7 +26,11 @@ use anyhow::{Context, Result};
 ///
 /// # Errors
 /// An unknown rule, or parameters the rule refuses.
-pub fn check_snippet(rule: &str, instance: &str, files: &[(&str, &str)]) -> Result<Vec<Diagnostic>> {
+pub fn check_snippet(
+    rule: &str,
+    instance: &str,
+    files: &[(&str, &str)],
+) -> Result<Vec<Diagnostic>> {
     check_snippet_with(&RuleRegistry::with_builtins(), rule, instance, files)
 }
 

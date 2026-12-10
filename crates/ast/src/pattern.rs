@@ -47,13 +47,21 @@ impl Pattern {
                 chars.next();
             }
         }
-        (!parts.is_empty()).then(|| Self { text: text.to_string(), parts })
+        (!parts.is_empty()).then(|| Self {
+            text: text.to_string(),
+            parts,
+        })
     }
 
     fn part_matches(p: &Part, t: &Tok) -> bool {
         match p {
             Part::Ident(s) => t.is_ident(s),
-            Part::Punct(c) => matches!(t.kind, TokKind::Punct { .. } | TokKind::Open | TokKind::Close) && t.text.starts_with(*c),
+            Part::Punct(c) => {
+                matches!(
+                    t.kind,
+                    TokKind::Punct { .. } | TokKind::Open | TokKind::Close
+                ) && t.text.starts_with(*c)
+            }
         }
     }
 
@@ -66,7 +74,10 @@ impl Pattern {
         }
         (0..=toks.len() - n)
             .filter(|&i| {
-                self.parts.iter().zip(&toks[i..i + n]).all(|(p, t)| Self::part_matches(p, t))
+                self.parts
+                    .iter()
+                    .zip(&toks[i..i + n])
+                    .all(|(p, t)| Self::part_matches(p, t))
                     && !(i > 0 && toks[i - 1].is_ident("fn"))
             })
             .collect()
@@ -87,11 +98,32 @@ mod tests {
     fn spellings() {
         assert_eq!(hits("assume(", "fn f() { assume(x); let assume = 1; }"), 1);
         assert_eq!(hits("admit()", "fn f() { admit(); admit(x); }"), 1);
-        assert_eq!(hits("Tracked::assume_new", "let t = Tracked::assume_new(); let g = Ghost::assume_new();"), 1);
+        assert_eq!(
+            hits(
+                "Tracked::assume_new",
+                "let t = Tracked::assume_new(); let g = Ghost::assume_new();"
+            ),
+            1
+        );
         assert_eq!(hits("println!", "fn f() { println!(\"println!\"); }"), 1);
-        assert_eq!(hits("choose|", "spec fn f() -> int { choose|x: int| x > 0 }"), 1);
+        assert_eq!(
+            hits("choose|", "spec fn f() -> int { choose|x: int| x > 0 }"),
+            1
+        );
         assert_eq!(hits("Seq<u8>", "fn f(b: Seq<u8>, c: Seq<u64>) {}"), 1);
-        assert_eq!(hits("mint_once", "fn mint_once() {} fn g() { RankSlot::mint_once(); }"), 1);
-        assert_eq!(hits("unsafe", "// unsafe\n/// unsafe\nfn f() { let s = \"unsafe\"; }"), 0);
+        assert_eq!(
+            hits(
+                "mint_once",
+                "fn mint_once() {} fn g() { RankSlot::mint_once(); }"
+            ),
+            1
+        );
+        assert_eq!(
+            hits(
+                "unsafe",
+                "// unsafe\n/// unsafe\nfn f() { let s = \"unsafe\"; }"
+            ),
+            0
+        );
     }
 }

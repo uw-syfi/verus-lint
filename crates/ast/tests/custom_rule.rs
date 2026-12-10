@@ -39,13 +39,18 @@ impl AstRule for Ledger {
 fn registry() -> RuleRegistry {
     let mut r = RuleRegistry::with_builtins();
     r.register("no_todo", "no todo! macros", |_| Ok(Box::new(NoTodo)));
-    r.register("ledger_exists", "a ledger file exists", |_| Ok(Box::new(Ledger)));
+    r.register("ledger_exists", "a ledger file exists", |_| {
+        Ok(Box::new(Ledger))
+    });
     r
 }
 
 #[test]
 fn project_rule_is_scoped_by_the_runner() {
-    let files = [("a/src/lib.rs", "fn f() { todo!() }"), ("b/src/lib.rs", "fn g() { todo!() }")];
+    let files = [
+        ("a/src/lib.rs", "fn f() { todo!() }"),
+        ("b/src/lib.rs", "fn g() { todo!() }"),
+    ];
     let d = check(&registry(), "no_todo", "exclude = [\"b/**\"]", &files).unwrap();
     assert_eq!(d.len(), 1, "{d:#?}");
     assert_eq!(d[0].rule, "no_todo");
@@ -56,6 +61,12 @@ fn project_rule_is_scoped_by_the_runner() {
 fn project_workspace_rule() {
     let d = check(&registry(), "ledger_exists", "", &[("a/src/lib.rs", "")]).unwrap();
     assert_eq!(d.len(), 1);
-    let d = check(&registry(), "ledger_exists", "level = \"warn\"", &[("a/src/lib.rs", ""), ("LEDGER.md", "x")]).unwrap();
+    let d = check(
+        &registry(),
+        "ledger_exists",
+        "level = \"warn\"",
+        &[("a/src/lib.rs", ""), ("LEDGER.md", "x")],
+    )
+    .unwrap();
     assert!(d.is_empty());
 }

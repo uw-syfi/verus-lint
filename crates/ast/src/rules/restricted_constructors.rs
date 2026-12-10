@@ -31,7 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Rule id.
 pub const ID: &str = "restricted_constructors";
 /// One-line summary.
-pub const SUMMARY: &str = "capability constructors called only from allowlisted files; no renames that hide them";
+pub const SUMMARY: &str =
+    "capability constructors called only from allowlisted files; no renames that hide them";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,34 +76,56 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     if p.constructors.is_empty() {
         bail!("rule `{ID}`: `constructors` is empty");
     }
-    let homes = p.constructors.iter().map(|c| globset(&c.home)).collect::<Result<_>>()?;
+    let homes = p
+        .constructors
+        .iter()
+        .map(|c| globset(&c.home))
+        .collect::<Result<_>>()?;
     Ok(Box::new(Rule { p, homes }))
 }
 
 /// Callers per constructor name from the ledger, plus findings about the ledger itself.
-fn ledger_sites(cfg: &LedgerCfg, text: &str, names: &[&str]) -> (BTreeMap<String, BTreeSet<String>>, Vec<Diagnostic>) {
+fn ledger_sites(
+    cfg: &LedgerCfg,
+    text: &str,
+    names: &[&str],
+) -> (BTreeMap<String, BTreeSet<String>>, Vec<Diagnostic>) {
     let mut sites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut errs = Vec::new();
     let ts = tables(text);
     let Some(t) = table_with(&ts, &[&cfg.key_column, &cfg.sites_column]) else {
-        errs.push(Diagnostic::workspace(format!("{} has no table with columns {}, {}", cfg.file, cfg.key_column, cfg.sites_column)));
+        errs.push(Diagnostic::workspace(format!(
+            "{} has no table with columns {}, {}",
+            cfg.file, cfg.key_column, cfg.sites_column
+        )));
         return (sites, errs);
     };
-    let (k, s) = (t.column(&cfg.key_column).unwrap_or(0), t.column(&cfg.sites_column).unwrap_or(0));
+    let (k, s) = (
+        t.column(&cfg.key_column).unwrap_or(0),
+        t.column(&cfg.sites_column).unwrap_or(0),
+    );
     for (line, cells) in &t.rows {
-        let Some(key) = cells.get(k).and_then(|c| backticked(c).into_iter().next()) else { continue };
+        let Some(key) = cells.get(k).and_then(|c| backticked(c).into_iter().next()) else {
+            continue;
+        };
         let cell = cells.get(s).map_or("", String::as_str);
         let files = backticked(cell);
         if files.is_empty() && cell != "none" {
-            errs.push(Diagnostic::workspace(format!("{}:{line}: `{key}` lists no call sites (backticked files, or `none`)", cfg.file)));
+            errs.push(Diagnostic::workspace(format!(
+                "{}:{line}: `{key}` lists no call sites (backticked files, or `none`)",
+                cfg.file
+            )));
         }
         sites.entry(key).or_default().extend(files);
     }
     for n in names {
         if !sites.contains_key(*n) {
             errs.push(
-                Diagnostic::workspace(format!("{} has no row for constructor `{n}` in its {} column", cfg.file, cfg.key_column))
-                    .help("every restricted constructor is inventoried with its authorized call sites"),
+                Diagnostic::workspace(format!(
+                    "{} has no row for constructor `{n}` in its {} column",
+                    cfg.file, cfg.key_column
+                ))
+                .help("every restricted constructor is inventoried with its authorized call sites"),
             );
         }
     }
@@ -192,26 +215,42 @@ impl AstRule for Rule {
     }
 
     fn scope(&self) -> Scope {
-        if self.p.ledger.is_some() { Scope::Workspace } else { Scope::File }
+        if self.p.ledger.is_some() {
+            Scope::Workspace
+        } else {
+            Scope::File
+        }
     }
 
     fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let names: Vec<&str> = self.p.constructors.iter().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = self
+            .p
+            .constructors
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         let sites = self
             .p
             .ledger
             .as_ref()
             .and_then(|l| ctx.read(&l.file).map(|t| ledger_sites(l, &t, &names).0))
             .unwrap_or_default();
-        let source = self.p.ledger.as_ref().map_or_else(|| "the rule's `allow` list".to_string(), |l| format!("{} ({})", l.file, l.sites_column));
+        let source = self.p.ledger.as_ref().map_or_else(
+            || "the rule's `allow` list".to_string(),
+            |l| format!("{} ({})", l.file, l.sites_column),
+        );
         for (c, home) in self.p.constructors.iter().zip(&self.homes) {
-            let allowed = c.allow.iter().any(|a| a == &f.path) || sites.get(&c.name).is_some_and(|s| s.contains(&f.path));
+            let allowed = c.allow.iter().any(|a| a == &f.path)
+                || sites.get(&c.name).is_some_and(|s| s.contains(&f.path));
             if !allowed {
                 for (i, t) in f.tokens.iter().enumerate() {
                     if !t.is_ident(&c.function) || (i > 0 && f.tokens[i - 1].is_ident("fn")) {
                         continue;
                     }
-                    let hit = c.ty.as_ref().is_none_or(|ty| type_before(&f.tokens, i).as_deref() == Some(ty.as_str()));
+                    let hit = c
+                        .ty
+                        .as_ref()
+                        .is_none_or(|ty| type_before(&f.tokens, i).as_deref() == Some(ty.as_str()));
                     if hit {
                         out.push(
                             Diagnostic::at(&f.path, t.line, t.col, format!("`{}` called outside its authorized call sites", c.name))
@@ -226,12 +265,24 @@ impl AstRule for Rule {
             let hidden = c.ty.as_deref().unwrap_or(&c.function);
             for r in f.use_renames.iter().filter(|r| r.name == hidden) {
                 out.push(
-                    Diagnostic::at(&f.path, r.line, r.col, format!("`{hidden}` renamed to `{}`; a rename hides `{}` calls from this rule", r.rename, c.name))
-                        .help(format!("use `{hidden}` by its own name")),
+                    Diagnostic::at(
+                        &f.path,
+                        r.line,
+                        r.col,
+                        format!(
+                            "`{hidden}` renamed to `{}`; a rename hides `{}` calls from this rule",
+                            r.rename, c.name
+                        ),
+                    )
+                    .help(format!("use `{hidden}` by its own name")),
                 );
             }
             if c.ty.is_some() {
-                for a in f.type_aliases.iter().filter(|a| a.target_idents.iter().any(|x| x == hidden)) {
+                for a in f
+                    .type_aliases
+                    .iter()
+                    .filter(|a| a.target_idents.iter().any(|x| x == hidden))
+                {
                     out.push(
                         Diagnostic::at(&f.path, a.line, a.col, format!("`type {}` aliases `{hidden}`; an alias hides `{}` calls from this rule", a.name, c.name))
                             .help(format!("use `{hidden}` by its own name")),
@@ -243,7 +294,12 @@ impl AstRule for Rule {
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let Some(l) = &self.p.ledger else { return };
-        let names: Vec<&str> = self.p.constructors.iter().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = self
+            .p
+            .constructors
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         match ctx.read(&l.file) {
             Some(t) => out.extend(ledger_sites(l, &t, &names).1),
             None => out.push(Diagnostic::workspace(format!("{} does not exist", l.file))),
@@ -271,7 +327,14 @@ mod tests {
         check_snippet("restricted_constructors", CFG, &all)
             .unwrap()
             .iter()
-            .map(|d| format!("{}:{} {}", d.file.as_deref().unwrap_or("-"), d.line, d.message))
+            .map(|d| {
+                format!(
+                    "{}:{} {}",
+                    d.file.as_deref().unwrap_or("-"),
+                    d.line,
+                    d.message
+                )
+            })
             .collect()
     }
 
@@ -280,7 +343,10 @@ mod tests {
         let d = run(&[
             ("eng/src/boot.rs", "fn b() { RankSlot::mint_once(); }"),
             ("dev/src/host.rs", "fn h() { HostSlot::mint(); }"),
-            ("mem/src/lib.rs", "impl HostSlot { fn mint() {} } fn mint_once() {}"),
+            (
+                "mem/src/lib.rs",
+                "impl HostSlot { fn mint() {} } fn mint_once() {}",
+            ),
         ]);
         assert!(d.is_empty(), "{d:#?}");
     }
@@ -303,7 +369,10 @@ mod tests {
     #[test]
     fn renames_outside_home() {
         let d = run(&[
-            ("eng/src/a.rs", "use mem::{HostSlot as H};\ntype K = Box<HostSlot>;\n"),
+            (
+                "eng/src/a.rs",
+                "use mem::{HostSlot as H};\ntype K = Box<HostSlot>;\n",
+            ),
             ("mem/src/b.rs", "use crate::HostSlot as H;\n"),
         ]);
         assert_eq!(d.len(), 2, "{d:#?}");
@@ -314,16 +383,34 @@ mod tests {
     fn tests_and_comments_exempt() {
         let d = run(&[
             ("eng/src/tests.rs", "fn t() { HostSlot::mint(); }"),
-            ("eng/src/lib.rs", "// HostSlot::mint()\nconst S: &str = \"HostSlot::mint\";\n#[cfg(test)]\nmod tests { fn t() { HostSlot::mint(); } }\n"),
+            (
+                "eng/src/lib.rs",
+                "// HostSlot::mint()\nconst S: &str = \"HostSlot::mint\";\n#[cfg(test)]\nmod tests { fn t() { HostSlot::mint(); } }\n",
+            ),
         ]);
         assert!(d.is_empty(), "{d:#?}");
     }
 
     #[test]
     fn ledger_rows_required() {
-        let d = check_snippet("restricted_constructors", CFG, &[("T.md", "| Function | Authorized call sites |\n|---|---|\n| `HostSlot::mint` | |\n")]).unwrap();
+        let d = check_snippet(
+            "restricted_constructors",
+            CFG,
+            &[(
+                "T.md",
+                "| Function | Authorized call sites |\n|---|---|\n| `HostSlot::mint` | |\n",
+            )],
+        )
+        .unwrap();
         let m: Vec<_> = d.iter().map(|d| d.message.clone()).collect();
-        assert!(m.iter().any(|x| x.contains("lists no call sites")), "{m:#?}");
-        assert!(m.iter().any(|x| x.contains("no row for constructor `RankSlot::mint_once`")), "{m:#?}");
+        assert!(
+            m.iter().any(|x| x.contains("lists no call sites")),
+            "{m:#?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("no row for constructor `RankSlot::mint_once`")),
+            "{m:#?}"
+        );
     }
 }

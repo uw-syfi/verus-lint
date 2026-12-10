@@ -80,7 +80,12 @@ impl RuleRegistry {
 
     /// Register a rule under `id` with a one-line summary. A later registration of the same id
     /// replaces the earlier one.
-    pub fn register(&mut self, id: &'static str, summary: &'static str, factory: Factory) -> &mut Self {
+    pub fn register(
+        &mut self,
+        id: &'static str,
+        summary: &'static str,
+        factory: Factory,
+    ) -> &mut Self {
         self.kinds.insert(id, (factory, summary));
         self
     }
