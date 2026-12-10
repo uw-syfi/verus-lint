@@ -33,6 +33,9 @@ struct Params {
 
 struct Rule(Params);
 
+/// One definition: crate, file, keyword, line, column.
+type Site<'a> = (&'a str, &'a str, &'static str, u32, u32);
+
 /// Build the rule.
 ///
 /// # Errors
@@ -51,8 +54,7 @@ impl AstRule for Rule {
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        // name -> [(crate, file, kind, line, col)]
-        let mut defs: BTreeMap<&str, Vec<(&str, &str, &'static str, u32, u32)>> = BTreeMap::new();
+        let mut defs: BTreeMap<&str, Vec<Site<'_>>> = BTreeMap::new();
         for f in ctx.files() {
             let Some(c) = ctx.crate_of(f) else { continue };
             for t in f
