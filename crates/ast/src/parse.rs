@@ -98,6 +98,159 @@ pub struct FnInfo {
     pub body_is_true: bool,
     /// The function has a body (a trait method declaration does not).
     pub has_body: bool,
+    /// Declared `pub` (a trait method, or a method of a trait impl, counts as public too).
+    pub public: bool,
+    /// The last identifier of the enclosing `impl`'s self type (`Foo` in `impl<T> Trait for a::Foo<T>`).
+    pub impl_self: Option<String>,
+    /// The last identifier of the trait an enclosing `impl` implements.
+    pub impl_trait: Option<String>,
+    /// Declared inside a `trait` body.
+    pub in_trait: bool,
+    /// Attribute paths on the function, normalized: `#[verifier::external_body]` and
+    /// `#[verifier(external_body)]` are both `verifier::external_body`.
+    pub attrs: Vec<String>,
+    /// Parameters other than `self`, in order.
+    pub params: Vec<Param>,
+    /// The tokens of the `ensures` clause (empty without one).
+    pub ensures: Vec<Tok>,
+    /// Position `(line, col)` of the parameter list's closing parenthesis.
+    pub params_end: (u32, u32),
+    /// Positions of the body's braces (`None` without a body).
+    pub body_span: Option<((u32, u32), (u32, u32))>,
+}
+
+/// One function parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    /// The bound name, if the pattern is a plain identifier (`n` in `n: u64`, `mut n: u64`).
+    pub name: Option<String>,
+    /// The type, tokens joined without spaces.
+    pub ty: String,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// The function enclosing a construct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnCtx {
+    /// Name.
+    pub name: String,
+    /// Mode.
+    pub mode: FnMode,
+    /// The enclosing `impl`'s self type (last identifier).
+    pub impl_self: Option<String>,
+}
+
+/// A struct pattern that ignores fields: `Foo { a, .. }` (`tuple: false`) or `Foo(..)` / `Foo(a, ..)`
+/// (`tuple: true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestPattern {
+    /// The struct or variant path, segments joined by `::`.
+    pub path: String,
+    /// A tuple-struct pattern.
+    pub tuple: bool,
+    /// Binds or matches at least one field (`Foo { a, .. }`), unlike `Foo { .. }`.
+    pub binds: bool,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// One `match` arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one arm"
+)]
+pub struct ArmInfo {
+    /// The whole pattern is `_` (a catch-all).
+    pub wildcard: bool,
+    /// The whole pattern is a bare binding (`other =>`), also a catch-all.
+    pub binding: bool,
+    /// Has an `if` guard.
+    pub guarded: bool,
+    /// The body is a literal (`true`, `0`).
+    pub body_is_lit: bool,
+    /// Field-ignoring struct patterns anywhere in the arm's pattern.
+    pub rests: Vec<RestPattern>,
+    /// For a catch-all arm: the body's tokens joined without spaces, at most 120 characters.
+    pub body: String,
+    /// The enclosing function.
+    pub func: Option<FnCtx>,
+    /// Line of the pattern.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// What a closure's body is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosureBody {
+    /// A single identifier (`|x| x`).
+    Ident(String),
+    /// A literal, as spelled (`|_| true`, `|_| 0`).
+    Lit(String),
+    /// Anything else.
+    Other,
+}
+
+/// A closure that is not the operand of a quantifier (`forall|x| ..`, `exists`, `choose`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureInfo {
+    /// Each parameter's pattern, tokens joined without spaces and the type dropped (`x`, `_`).
+    pub params: Vec<String>,
+    /// The body.
+    pub body: ClosureBody,
+    /// The enclosing function.
+    pub func: Option<FnCtx>,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// A `reveal(..)`, `reveal_with_fuel(..)` or `hide(..)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealInfo {
+    /// The revealed path, segments joined by `::`.
+    pub path: String,
+    /// A `hide`.
+    pub hide: bool,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// One path a `use` item imports, groups expanded: `use a::{b::C, d::*};` gives `a::b::C` and `a::d::*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsePath {
+    /// Segments joined by `::` (a leading `::` dropped); a glob ends in `::*`.
+    pub path: String,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// A named struct field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldInfo {
+    /// The struct.
+    pub strukt: String,
+    /// The field.
+    pub name: String,
+    /// The type, tokens joined without spaces.
+    pub ty: String,
+    /// Both the struct and the field are `pub`.
+    pub public: bool,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
 }
 
 /// A `use` binding that renames: `use a::b::Thing as Other;`.
@@ -209,6 +362,16 @@ pub struct ParsedFile {
     pub reveals: Vec<(u32, u32)>,
     /// Lines and columns of `broadcast use` items.
     pub broadcast_uses: Vec<(u32, u32)>,
+    /// `reveal`/`hide` targets.
+    pub reveal_targets: Vec<RevealInfo>,
+    /// `match` arms.
+    pub arms: Vec<ArmInfo>,
+    /// Closures (quantifier bodies excluded).
+    pub closures: Vec<ClosureInfo>,
+    /// Paths imported by `use` items.
+    pub use_paths: Vec<UsePath>,
+    /// Named struct fields.
+    pub fields: Vec<FieldInfo>,
     /// The parse error, if `verus_syn` rejected the file (`line:col: message`).
     pub parse_error: Option<String>,
 }
@@ -366,6 +529,132 @@ fn path_string(p: &verus_syn::Path) -> String {
         .join("::")
 }
 
+fn last_ident_of_type(ty: &verus_syn::Type) -> Option<String> {
+    match ty {
+        verus_syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        verus_syn::Type::Reference(r) => last_ident_of_type(&r.elem),
+        verus_syn::Type::Paren(p) => last_ident_of_type(&p.elem),
+        verus_syn::Type::Group(g) => last_ident_of_type(&g.elem),
+        _ => None,
+    }
+}
+
+/// Normalized attribute names: `verifier::x` for both `#[verifier::x]` and `#[verifier(x, y)]`.
+fn attr_names(a: &verus_syn::Attribute) -> Vec<String> {
+    let path = path_string(a.path());
+    match &a.meta {
+        verus_syn::Meta::List(l) if path == "verifier" => {
+            let mut idents = Vec::new();
+            idents_in(l.tokens.clone(), &mut idents);
+            idents
+                .into_iter()
+                .take(1)
+                .map(|i| format!("verifier::{i}"))
+                .collect()
+        }
+        _ => vec![path],
+    }
+}
+
+const fn is_pub(v: &verus_syn::Visibility) -> bool {
+    matches!(v, verus_syn::Visibility::Public(_))
+}
+
+/// Position of a pattern's first identifier, cheaply (no re-tokenizing).
+fn pat_pos(p: &verus_syn::Pat) -> Option<(u32, u32)> {
+    match p {
+        verus_syn::Pat::Ident(i) => Some(pos(i.ident.span())),
+        verus_syn::Pat::Wild(w) => Some(pos(w.underscore_token.span)),
+        verus_syn::Pat::Struct(s) => s.path.segments.first().map(|x| pos(x.ident.span())),
+        verus_syn::Pat::TupleStruct(s) => s.path.segments.first().map(|x| pos(x.ident.span())),
+        verus_syn::Pat::Path(s) => s.path.segments.first().map(|x| pos(x.ident.span())),
+        verus_syn::Pat::Tuple(t) => Some(pos(t.paren_token.span.open())),
+        verus_syn::Pat::Reference(r) => Some(pos(r.and_token.span)),
+        verus_syn::Pat::Type(t) => pat_pos(&t.pat),
+        verus_syn::Pat::Or(o) => o.cases.first().and_then(pat_pos),
+        verus_syn::Pat::Paren(p) => pat_pos(&p.pat),
+        verus_syn::Pat::Slice(s) => Some(pos(s.bracket_token.span.open())),
+        verus_syn::Pat::Lit(l) => Some(pos(l.lit.span())),
+        _ => None,
+    }
+}
+
+/// Field-ignoring struct patterns inside a pattern.
+struct RestFinder(Vec<RestPattern>);
+
+impl<'ast> Visit<'ast> for RestFinder {
+    fn visit_pat_struct(&mut self, i: &'ast verus_syn::PatStruct) {
+        if let (Some(_), Some(first)) = (&i.rest, i.path.segments.first()) {
+            let (line, col) = pos(first.ident.span());
+            self.0.push(RestPattern {
+                path: path_string(&i.path),
+                tuple: false,
+                binds: !i.fields.is_empty(),
+                line,
+                col,
+            });
+        }
+        visit::visit_pat_struct(self, i);
+    }
+
+    fn visit_pat_tuple_struct(&mut self, i: &'ast verus_syn::PatTupleStruct) {
+        if i.elems.iter().any(|e| matches!(e, verus_syn::Pat::Rest(_)))
+            && let Some(first) = i.path.segments.first()
+        {
+            let (line, col) = pos(first.ident.span());
+            self.0.push(RestPattern {
+                path: path_string(&i.path),
+                tuple: true,
+                binds: i
+                    .elems
+                    .iter()
+                    .any(|e| !matches!(e, verus_syn::Pat::Rest(_))),
+                line,
+                col,
+            });
+        }
+        visit::visit_pat_tuple_struct(self, i);
+    }
+}
+
+fn use_paths(tree: &verus_syn::UseTree, prefix: &str, out: &mut Vec<UsePath>) {
+    let join = |seg: &str| {
+        if prefix.is_empty() {
+            seg.to_string()
+        } else {
+            format!("{prefix}::{seg}")
+        }
+    };
+    match tree {
+        verus_syn::UseTree::Path(p) => use_paths(&p.tree, &join(&p.ident.to_string()), out),
+        verus_syn::UseTree::Name(n) => {
+            let (line, col) = pos(n.ident.span());
+            out.push(UsePath {
+                path: join(&n.ident.to_string()),
+                line,
+                col,
+            });
+        }
+        verus_syn::UseTree::Rename(r) => {
+            let (line, col) = pos(r.ident.span());
+            out.push(UsePath {
+                path: join(&r.ident.to_string()),
+                line,
+                col,
+            });
+        }
+        verus_syn::UseTree::Glob(g) => {
+            let (line, col) = pos(g.star_token.span);
+            out.push(UsePath {
+                path: join("*"),
+                line,
+                col,
+            });
+        }
+        verus_syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_paths(t, prefix, out)),
+    }
+}
+
 fn is_cfg_test(attrs: &[verus_syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("cfg")
@@ -394,6 +683,13 @@ struct Collector {
     in_verus: bool,
     out: ParsedFile,
     error: Option<String>,
+    /// Enclosing `impl` (self type, trait).
+    impl_ctx: Option<(Option<String>, Option<String>)>,
+    in_trait: bool,
+    /// Enclosing function.
+    func: Option<FnCtx>,
+    /// The next closure is a quantifier body.
+    quantifier: bool,
 }
 
 impl Collector {
@@ -403,6 +699,8 @@ impl Collector {
         end: Span,
         sig: &verus_syn::Signature,
         block: Option<&verus_syn::Block>,
+        attrs: &[verus_syn::Attribute],
+        public: bool,
     ) {
         let (mode, explicit) = match &sig.mode {
             verus_syn::FnMode::Spec(_) | verus_syn::FnMode::SpecChecked(_) => (FnMode::Spec, true),
@@ -437,7 +735,48 @@ impl Collector {
             signature.push_str("->");
             signature.push_str(&output);
         }
+        let params = sig
+            .inputs
+            .iter()
+            .filter_map(|a| match &a.kind {
+                verus_syn::FnArgKind::Typed(t) => {
+                    let (line, col) = pat_pos(&t.pat).unwrap_or_else(|| pos(sig.ident.span()));
+                    Some(Param {
+                        name: match &*t.pat {
+                            verus_syn::Pat::Ident(i) if i.subpat.is_none() => {
+                                Some(i.ident.to_string())
+                            }
+                            _ => None,
+                        },
+                        ty: compact(quote_tokens(&*t.ty)),
+                        line,
+                        col,
+                    })
+                }
+                verus_syn::FnArgKind::Receiver(_) => None,
+            })
+            .collect();
+        let mut ensures = Vec::new();
+        if let Some(e) = &sig.spec.ensures {
+            flatten(quote_tokens(&e.exprs), &mut ensures);
+        }
+        let (impl_self, impl_trait) = self.impl_ctx.clone().unwrap_or((None, None));
+        let in_trait_impl = impl_trait.is_some();
         self.out.fns.push(FnInfo {
+            public: public || self.in_trait || in_trait_impl,
+            impl_self,
+            impl_trait,
+            in_trait: self.in_trait,
+            attrs: attrs.iter().flat_map(attr_names).collect(),
+            params,
+            ensures,
+            params_end: pos(sig.paren_token.span.close()),
+            body_span: block.map(|b| {
+                (
+                    pos(b.brace_token.span.open()),
+                    pos(b.brace_token.span.close()),
+                )
+            }),
             name: sig.ident.to_string(),
             mode,
             explicit_mode: explicit,
@@ -450,6 +789,21 @@ impl Collector {
             body_is_true,
             has_body: block.is_some(),
         });
+    }
+
+    /// Enter a function body: returns the outer context to restore.
+    fn enter_fn(&mut self, sig: &verus_syn::Signature) -> Option<FnCtx> {
+        let mode = match &sig.mode {
+            verus_syn::FnMode::Spec(_) | verus_syn::FnMode::SpecChecked(_) => FnMode::Spec,
+            verus_syn::FnMode::Proof(_) | verus_syn::FnMode::ProofAxiom(_) => FnMode::Proof,
+            verus_syn::FnMode::Exec(_) | verus_syn::FnMode::Default => FnMode::Exec,
+        };
+        let ctx = FnCtx {
+            name: sig.ident.to_string(),
+            mode,
+            impl_self: self.impl_ctx.as_ref().and_then(|c| c.0.clone()),
+        };
+        self.func.replace(ctx)
     }
 
     fn verus_body(&mut self, body: TokenStream) {
@@ -514,15 +868,19 @@ impl<'ast> Visit<'ast> for Collector {
         } else {
             Some(&*i.block)
         };
-        self.record_fn(end, &i.sig, body);
+        self.record_fn(end, &i.sig, body, &i.attrs, is_pub(&i.vis));
+        let saved = self.enter_fn(&i.sig);
         visit::visit_item_fn(self, i);
+        self.func = saved;
     }
 
     fn visit_impl_item_fn(&mut self, i: &'ast verus_syn::ImplItemFn) {
         let end = i.block.brace_token.span.close();
         self.test_item(&i.attrs, || end);
-        self.record_fn(end, &i.sig, Some(&i.block));
+        self.record_fn(end, &i.sig, Some(&i.block), &i.attrs, is_pub(&i.vis));
+        let saved = self.enter_fn(&i.sig);
         visit::visit_impl_item_fn(self, i);
+        self.func = saved;
     }
 
     fn visit_trait_item_fn(&mut self, i: &'ast verus_syn::TraitItemFn) {
@@ -532,13 +890,129 @@ impl<'ast> Visit<'ast> for Collector {
             .map(|b| b.brace_token.span.close())
             .or_else(|| i.semi_token.map(|t| t.span))
             .unwrap_or_else(|| i.sig.ident.span());
-        self.record_fn(end, &i.sig, i.default.as_ref());
+        self.record_fn(end, &i.sig, i.default.as_ref(), &i.attrs, true);
+        let saved = self.enter_fn(&i.sig);
         visit::visit_trait_item_fn(self, i);
+        self.func = saved;
     }
 
     fn visit_item_impl(&mut self, i: &'ast verus_syn::ItemImpl) {
         self.test_item(&i.attrs, || i.brace_token.span.close());
+        let ctx = (
+            last_ident_of_type(&i.self_ty),
+            i.trait_
+                .as_ref()
+                .and_then(|t| t.1.segments.last().map(|s| s.ident.to_string())),
+        );
+        let saved = self.impl_ctx.replace(ctx);
+        let saved_trait = std::mem::replace(&mut self.in_trait, false);
         visit::visit_item_impl(self, i);
+        self.impl_ctx = saved;
+        self.in_trait = saved_trait;
+    }
+
+    fn visit_item_trait(&mut self, i: &'ast verus_syn::ItemTrait) {
+        let saved = self.impl_ctx.take();
+        let saved_trait = std::mem::replace(&mut self.in_trait, true);
+        visit::visit_item_trait(self, i);
+        self.impl_ctx = saved;
+        self.in_trait = saved_trait;
+    }
+
+    fn visit_item_struct(&mut self, i: &'ast verus_syn::ItemStruct) {
+        let public = is_pub(&i.vis);
+        if let verus_syn::Fields::Named(n) = &i.fields {
+            for f in &n.named {
+                if let Some(id) = &f.ident {
+                    let (line, col) = pos(id.span());
+                    self.out.fields.push(FieldInfo {
+                        strukt: i.ident.to_string(),
+                        name: id.to_string(),
+                        ty: compact(quote_tokens(&f.ty)),
+                        public: public && is_pub(&f.vis),
+                        line,
+                        col,
+                    });
+                }
+            }
+        }
+        visit::visit_item_struct(self, i);
+    }
+
+    fn visit_arm(&mut self, a: &'ast verus_syn::Arm) {
+        let mut rf = RestFinder(Vec::new());
+        rf.visit_pat(&a.pat);
+        let wildcard = matches!(a.pat, verus_syn::Pat::Wild(_));
+        let binding = matches!(&a.pat, verus_syn::Pat::Ident(i) if i.subpat.is_none()
+            && i.ident.to_string().starts_with(|c: char| c.is_lowercase() || c == '_'));
+        let (line, col) = pat_pos(&a.pat).unwrap_or_else(|| pos(a.fat_arrow_token.spans[0]));
+        let body = if wildcard || binding {
+            let mut b = compact(quote_tokens(&*a.body));
+            if b.len() > 120 {
+                let mut cut = 120;
+                while !b.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                b.truncate(cut);
+            }
+            b
+        } else {
+            String::new()
+        };
+        self.out.arms.push(ArmInfo {
+            wildcard,
+            binding,
+            guarded: a.guard.is_some(),
+            body_is_lit: matches!(&*a.body, verus_syn::Expr::Lit(_)),
+            rests: rf.0,
+            body,
+            func: self.func.clone(),
+            line,
+            col,
+        });
+        visit::visit_arm(self, a);
+    }
+
+    fn visit_expr_unary(&mut self, e: &'ast verus_syn::ExprUnary) {
+        if matches!(
+            e.op,
+            verus_syn::UnOp::Forall(_) | verus_syn::UnOp::Exists(_) | verus_syn::UnOp::Choose(_)
+        ) {
+            self.quantifier = true;
+        }
+        visit::visit_expr_unary(self, e);
+        self.quantifier = false;
+    }
+
+    fn visit_expr_closure(&mut self, c: &'ast verus_syn::ExprClosure) {
+        if std::mem::replace(&mut self.quantifier, false) {
+            visit::visit_expr_closure(self, c);
+            return;
+        }
+        let params = c
+            .inputs
+            .iter()
+            .map(|a| match &a.pat {
+                verus_syn::Pat::Type(t) => compact(quote_tokens(&*t.pat)),
+                p => compact(quote_tokens(p)),
+            })
+            .collect();
+        let body = match &*c.body {
+            verus_syn::Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                ClosureBody::Ident(p.path.segments[0].ident.to_string())
+            }
+            verus_syn::Expr::Lit(l) => ClosureBody::Lit(compact(quote_tokens(&l.lit))),
+            _ => ClosureBody::Other,
+        };
+        let (line, col) = pos(c.or1_token.span);
+        self.out.closures.push(ClosureInfo {
+            params,
+            body,
+            func: self.func.clone(),
+            line,
+            col,
+        });
+        visit::visit_expr_closure(self, c);
     }
 
     fn visit_item_mod(&mut self, i: &'ast verus_syn::ItemMod) {
@@ -564,6 +1038,7 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_item_use(&mut self, i: &'ast verus_syn::ItemUse) {
         self.test_item(&i.attrs, || i.semi_token.span);
         use_renames(&i.tree, &mut self.out.use_renames);
+        use_paths(&i.tree, "", &mut self.out.use_paths);
         visit::visit_item_use(self, i);
     }
 
@@ -607,6 +1082,18 @@ impl<'ast> Visit<'ast> for Collector {
 
     fn visit_reveal_hide(&mut self, i: &'ast verus_syn::RevealHide) {
         self.out.reveals.push(pos(i.paren_token.span.open()));
+        let (line, col) = i
+            .path
+            .path
+            .segments
+            .first()
+            .map_or_else(|| pos(i.paren_token.span.open()), |s| pos(s.ident.span()));
+        self.out.reveal_targets.push(RevealInfo {
+            path: path_string(&i.path.path),
+            hide: i.hide_token.is_some(),
+            line,
+            col,
+        });
         visit::visit_reveal_hide(self, i);
     }
 
@@ -713,6 +1200,9 @@ impl ParsedFile {
         out.mods.sort_by_key(|m| m.line);
         out.attrs.sort_by_key(|a| a.line);
         out.macros.sort_by_key(|m| m.line);
+        out.arms.sort_by_key(|a| (a.line, a.col));
+        out.closures.sort_by_key(|c| (c.line, c.col));
+        out.reveal_targets.sort_by_key(|r| (r.line, r.col));
         out.non_test_lines = if is_test_file {
             0
         } else {
@@ -735,6 +1225,20 @@ impl ParsedFile {
             .lines()
             .nth((n as usize).saturating_sub(1))
             .unwrap_or("")
+    }
+
+    /// Index of the first token at or after `(line, col)`.
+    #[must_use]
+    pub fn token_index(&self, at: (u32, u32)) -> usize {
+        self.tokens.partition_point(|t| (t.line, t.col) < at)
+    }
+
+    /// Tokens strictly between two positions (a body's braces, say).
+    #[must_use]
+    pub fn tokens_between(&self, from: (u32, u32), to: (u32, u32)) -> &[Tok] {
+        let a = self.tokens.partition_point(|t| (t.line, t.col) <= from);
+        let b = self.tokens.partition_point(|t| (t.line, t.col) < to).max(a);
+        &self.tokens[a..b]
     }
 
     /// The file name (last path segment).

@@ -50,6 +50,45 @@ pub struct Instance {
     pub tests: bool,
     /// Per file of the workspace: in the instance's scope.
     pub in_scope: Vec<bool>,
+    /// Honors allow comments.
+    pub overridable: bool,
+}
+
+/// The allow comment covering `line` of `f` for instance `id` or rule `kind`: `Some(reason)`,
+/// where the reason may be empty. The comment sits on the line itself or in the run of
+/// comment and attribute lines just above it.
+fn allow_comment(f: &crate::parse::ParsedFile, line: u32, id: &str, kind: &str) -> Option<String> {
+    let parse = |text: &str| -> Option<String> {
+        let at = text.find("verus-lint:")?;
+        let rest = text[at + "verus-lint:".len()..]
+            .trim_start()
+            .strip_prefix("allow(")?;
+        let (names, reason) = rest.split_once(')')?;
+        names
+            .split(',')
+            .any(|n| n.trim() == id || n.trim() == kind)
+            .then(|| {
+                reason
+                    .trim_start_matches([':', ' ', '-'])
+                    .trim()
+                    .to_string()
+            })
+    };
+    if let Some(r) = parse(f.line_text(line)) {
+        return Some(r);
+    }
+    let mut l = line;
+    while l > 1 {
+        l -= 1;
+        let t = f.line_text(l).trim_start();
+        if !(t.starts_with("//") || t.starts_with("#[")) {
+            break;
+        }
+        if let Some(r) = parse(t) {
+            return Some(r);
+        }
+    }
+    None
 }
 
 /// Build the enabled instances of `cfg` over `ws`.
@@ -98,6 +137,7 @@ pub fn instances(
             level,
             tests: icfg.tests,
             in_scope,
+            overridable: icfg.overridable,
         });
     }
     if let Some(missing) = only.iter().find(|o| {
@@ -176,11 +216,23 @@ pub fn run(
                 })
                 .collect();
             inst.rule.check_workspace(&ctx, &mut out);
-            out.retain(|d| {
+            let kind = inst.rule.id();
+            out.retain_mut(|d| {
                 let file = d
                     .file
                     .as_deref()
                     .and_then(|p| index.get(p).map(|&i| &ws.files[i]));
+                if inst.overridable
+                    && let Some(f) = file
+                    && d.line > 0
+                    && let Some(reason) = allow_comment(f, d.line, &inst.id, kind)
+                {
+                    if !reason.is_empty() {
+                        return false;
+                    }
+                    d.message
+                        .push_str(" (the allow comment above gives no reason)");
+                }
                 if !inst.tests && file.is_some_and(|f| d.line > 0 && f.is_test_line(d.line)) {
                     return false;
                 }
