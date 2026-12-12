@@ -294,7 +294,8 @@ mod tests {
         );
         assert_eq!(l.rows_with(&["Row", "Sites"]).len(), 2);
         assert_eq!(l.rows_with(&["Crate"])[0].cell("Premise"), "p");
-        assert!(l.misfiled().is_empty());
+        let d = l.misfiled();
+        assert!(d.is_empty(), "{d:#?}");
         // Negative controls: a row in another row's file, and a file with no row of its own.
         let l = Ledger::new(
             "T.d",
@@ -313,6 +314,7 @@ mod tests {
         // A file ledger's rows are its first-column names.
         let l = Ledger::new("T.md", false, vec![("T.md".into(), a.into())]);
         assert_eq!(l.row_names().into_iter().collect::<Vec<_>>(), ["a"]);
-        assert!(l.misfiled().is_empty());
+        let d = l.misfiled();
+        assert!(d.is_empty(), "{d:#?}");
     }
 }
