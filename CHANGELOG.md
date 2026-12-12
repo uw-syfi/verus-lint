@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+- Directory ledgers. A ledger path (`tcb_boundary`'s `ledger.file` and
+  `require_tag.ledger`, `restricted_constructors`' `ledger.file`) may name a
+  directory: each `.md` file under it, at any depth, holds one row, named by
+  its path relative to the directory without `.md` (`TRUSTED.d/core/tcb.md`
+  holds row `core/tcb`). A `require_tag` row exists when its file does. The
+  `tcb_boundary` `ledger` check reports a body row filed under another row's
+  name and a file that holds no row of its own, so two changes to different
+  rows never edit the same file. Rows come from every table with the named
+  columns, in every file (a single-file ledger included, where before only
+  the first such table was read).
+- `tcb_boundary` `ledger.counts = false`: the ledger lists every included
+  crate without line counts (`totals` then is refused); the `loc` caps still
+  apply, and a cap finding's help prints the per-crate counts.
+- `Workspace::ledger` / `WorkspaceCtx::ledger` read a file or directory
+  ledger once per run (`ledger::Ledger`).
+
 ## 0.5.2
 
 - New built-in rule `ghost_trait_impl` (workspace scope): an impl of a trait

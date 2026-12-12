@@ -11,7 +11,14 @@
 //!   whitespace and comments (`//`, `///`, `//!` and `/* */`, nested or not), so documenting
 //!   trusted code costs no budget. The ledger's counts use the same mode.
 //! * `ledger`: a markdown table listing every included crate with its line counts, plus a
-//!   totals sentence, kept equal to the source.
+//!   totals sentence, kept equal to the source. With `counts = false` the table only has to list
+//!   every included crate (and nothing else); the `loc` caps still bound the code, and a cap
+//!   finding prints the per-crate counts.
+//!
+//! A ledger path (`ledger.file`, `require_tag.ledger`) names a file or a directory. In a directory
+//! ledger each `.md` file holds one row, named by its path relative to the directory without
+//! `.md`: a tag's row exists when its file does, and a body row filed under another row's name is
+//! a finding of the `ledger` check (see [`crate::ledger`]).
 //!
 //! ```toml
 //! [ast.rules.tcb-unsafe]
@@ -27,17 +34,23 @@
 //! tests = true
 //! loc = { max_non_test = 2000, max_total = 2200 }   # add count = "code" to skip comments and blanks
 //! ledger = { file = "tcb/TRUSTED.md", totals = "Totals: {lines} lines, {non_test} non-test" }
+//!
+//! [ast.rules.tcb-rows]                               # one file per row, no committed counts
+//! kind = "tcb_boundary"
+//! include = ["tcb/**"]
+//! loc = { max_total = 2200 }
+//! ledger = { file = "tcb/TRUSTED.d", counts = false }  # tcb/TRUSTED.d/tcb/ffi.md lists `tcb/ffi`
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::ledger::{backticked, count, table_with, tables};
+use crate::ledger::{backticked, count};
 use crate::parse::ParsedFile;
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Rule id.
 pub const ID: &str = "tcb_boundary";
@@ -229,6 +242,14 @@ struct LedgerCfg {
     non_test_column: String,
     /// A sentence with `{lines}` and `{non_test}` that states the totals.
     totals: Option<String>,
+    /// Whether rows carry line counts the rule checks (default). With `counts = false` the ledger
+    /// only has to list every included crate; the `loc` caps still bound the code.
+    #[serde(default = "yes")]
+    counts: bool,
+}
+
+const fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,6 +312,14 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .as_ref()
         .map(|t| template(&t.tag, &["row"]))
         .transpose()?;
+    if let Some(l) = &p.ledger
+        && !l.counts
+        && l.totals.is_some()
+    {
+        return Err(anyhow!(
+            "rule `{ID}`: `ledger.totals` needs `counts = true`"
+        ));
+    }
     let totals = p
         .ledger
         .as_ref()
@@ -304,14 +333,6 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         tag,
         totals,
     }))
-}
-
-fn ledger_rows(text: &str) -> BTreeSet<String> {
-    tables(text)
-        .iter()
-        .flat_map(|t| t.rows.iter())
-        .filter_map(|(_, cells)| backticked(cells.first()?).into_iter().next())
-        .collect()
 }
 
 impl AstRule for Rule {
@@ -346,8 +367,8 @@ impl AstRule for Rule {
             return;
         };
         let rows = ctx
-            .read(&cfg.ledger)
-            .map(|t| ledger_rows(&t))
+            .ledger(&cfg.ledger)
+            .map(|l| l.row_names())
             .unwrap_or_default();
         for pat in &self.tagged {
             for i in pat.find_all(&f.tokens) {
@@ -384,7 +405,11 @@ impl AstRule for Rule {
                                 pat.text, cfg.ledger
                             ),
                         )
-                        .help("add the row to the ledger (a reviewed trust change) or fix the tag"),
+                        .help(format!(
+                            "add the row to {} (a reviewed trust change; in a directory ledger, the file {}/{n}.md) or fix the tag",
+                            cfg.ledger,
+                            cfg.ledger.trim_end_matches('/')
+                        )),
                     ),
                     Some(_) => {}
                 }
@@ -405,6 +430,14 @@ impl AstRule for Rule {
         let (total, prod) = per_crate
             .values()
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let breakdown = per_crate
+            .iter()
+            .map(|(d, (a, p))| format!("{d}: {a} lines, {p} non-test"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let shrink = format!(
+            "shrink the trusted code: move logic into verified crates (per crate: {breakdown})"
+        );
         if let Some(loc) = &self.p.loc {
             if let Some(m) = loc.max_non_test
                 && prod > m
@@ -413,7 +446,7 @@ impl AstRule for Rule {
                     Diagnostic::workspace(format!(
                         "the trusted code has {prod} non-test lines (cap {m})"
                     ))
-                    .help("shrink the trusted code: move logic into verified crates"),
+                    .help(shrink.clone()),
                 );
             }
             if let Some(m) = loc.max_total
@@ -423,7 +456,7 @@ impl AstRule for Rule {
                     Diagnostic::workspace(format!(
                         "the trusted code has {total} lines, tests included (cap {m})"
                     ))
-                    .help("shrink the trusted code: move logic into verified crates"),
+                    .help(shrink),
                 );
             }
         }
@@ -442,47 +475,51 @@ impl Rule {
         (total, prod): (u64, u64),
         out: &mut Vec<Diagnostic>,
     ) {
-        let Some(text) = ctx.read(&l.file) else {
+        let Some(ledger) = ctx.ledger(&l.file) else {
             out.push(
                 Diagnostic::workspace(format!("{} does not exist", l.file))
                     .help("write the ledger of trusted crates"),
             );
             return;
         };
-        let ts = tables(&text);
-        let cols = [
-            l.crate_column.as_str(),
-            l.lines_column.as_str(),
-            l.non_test_column.as_str(),
-        ];
-        let Some(t) = table_with(&ts, &cols) else {
+        out.extend(ledger.misfiled());
+        let mut cols = vec![l.crate_column.as_str()];
+        if l.counts {
+            cols.extend([l.lines_column.as_str(), l.non_test_column.as_str()]);
+        }
+        if !ledger.has_table_with(&cols) {
             out.push(Diagnostic::workspace(format!(
                 "{} has no table with columns {}",
                 l.file,
                 cols.join(", ")
             )));
             return;
-        };
-        let (ci, li, ni) = (
-            t.column(cols[0]).unwrap_or(0),
-            t.column(cols[1]).unwrap_or(0),
-            t.column(cols[2]).unwrap_or(0),
-        );
-        let mut rows: BTreeMap<String, (u32, Option<u64>, Option<u64>)> = BTreeMap::new();
-        for (line, cells) in &t.rows {
-            let get = |i: usize| cells.get(i).map_or("", String::as_str);
-            if let Some(name) = backticked(get(ci)).into_iter().next() {
-                rows.insert(name, (*line, count(get(li)), count(get(ni))));
+        }
+        let mut rows: BTreeMap<String, (String, Option<u64>, Option<u64>)> = BTreeMap::new();
+        for r in ledger.rows_with(&cols) {
+            if let Some(name) = backticked(r.cell(&l.crate_column)).into_iter().next() {
+                rows.insert(
+                    name,
+                    (
+                        r.at(),
+                        count(r.cell(&l.lines_column)),
+                        count(r.cell(&l.non_test_column)),
+                    ),
+                );
             }
         }
-        let fix = format!("update {} to the source's counts", l.file);
+        let fix = if l.counts {
+            format!("update {} to the source's counts", l.file)
+        } else {
+            format!("add the crate's row to {}", l.file)
+        };
         for (dir, (t_all, t_prod)) in per_crate {
             match rows.get(*dir) {
-                None => out.push(Diagnostic::workspace(format!("{dir} has no row (`{dir}` | lines | non-test lines |) in {}", l.file)).help(fix.clone())),
-                Some((line, a, p)) if (*a, *p) != (Some(*t_all), Some(*t_prod)) => out.push(
+                None if l.counts => out.push(Diagnostic::workspace(format!("{dir} has no row (`{dir}` | lines | non-test lines |) in {}", l.file)).help(fix.clone())),
+                None => out.push(Diagnostic::workspace(format!("{dir} has no row (`{dir}` in column {}) in {}", l.crate_column, l.file)).help(fix.clone())),
+                Some((at, a, p)) if l.counts && (*a, *p) != (Some(*t_all), Some(*t_prod)) => out.push(
                     Diagnostic::workspace(format!(
-                        "{}:{line}: says {dir} has {} lines, {} non-test; the source has {t_all}, {t_prod}",
-                        l.file,
+                        "{at}: says {dir} has {} lines, {} non-test; the source has {t_all}, {t_prod}",
                         a.map_or_else(|| "?".into(), |v| v.to_string()),
                         p.map_or_else(|| "?".into(), |v| v.to_string())
                     ))
@@ -491,18 +528,23 @@ impl Rule {
                 Some(_) => {}
             }
         }
-        for (name, (line, ..)) in &rows {
+        for (name, (at, ..)) in &rows {
             if !per_crate.contains_key(name.as_str()) {
                 out.push(
                     Diagnostic::workspace(format!(
-                        "{}:{line}: has a row for {name}, which is not an included crate",
-                        l.file
+                        "{at}: has a row for {name}, which is not an included crate"
                     ))
                     .help("delete the row, or include the crate"),
                 );
             }
         }
         if let (Some(re), Some(tpl)) = (&self.totals, &l.totals) {
+            let text: String = ledger
+                .files
+                .iter()
+                .filter_map(|f| ctx.read(&f.path))
+                .collect::<Vec<_>>()
+                .join("\n");
             match re.captures(&text) {
                 None => out.push(
                     Diagnostic::workspace(format!("{} has no totals sentence \"{tpl}\"", l.file))
@@ -688,6 +730,98 @@ mod tests {
             "tcb_boundary",
             "loc = { max_total = 1, count = \"words\" }",
             &[("a/src/lib.rs", "")],
+        );
+        assert!(e.is_err());
+    }
+
+    #[test]
+    fn directory_ledger_rows_are_files() {
+        let file_of = |n: &str| format!("| Row | File |\n| --- | --- |\n| `{n}` | x |\n");
+        let ok = "// Trust row `alloc`\n#[verifier::external_body]\nfn mint() {}\n";
+        let cfg = "require_tag = { patterns = [\"external_body\"], tag = \"Trust row `{row}`\", ledger = \"T.d\" }";
+        let (alloc, other) = (file_of("alloc"), file_of("other"));
+        let d = check_snippet(
+            "tcb_boundary",
+            cfg,
+            &[
+                ("T.d/alloc.md", &alloc),
+                ("T.d/other.md", &other),
+                ("a/src/lib.rs", ok),
+            ],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // Negative control: the row's file is gone, so the tag names no row.
+        let d = check_snippet(
+            "tcb_boundary",
+            cfg,
+            &[("T.d/other.md", &other), ("a/src/lib.rs", ok)],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("row `alloc`"), "{d:#?}");
+        assert!(
+            d[0].help.as_deref().unwrap_or("").contains("T.d/alloc.md"),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn directory_inventory_without_counts() {
+        let lib = "pub fn f() {}\npub fn g() {}\n";
+        let row = "| Crate | Premise |\n| --- | --- |\n| `tcb/a` | p |\n";
+        let cfg = "loc = { max_total = 2 }\nledger = { file = \"T.d\", counts = false }";
+        let run =
+            |cfg: &str, files: &[(&str, &str)]| check_snippet("tcb_boundary", cfg, files).unwrap();
+        let d = run(cfg, &[("T.d/tcb/a.md", row), ("tcb/a/src/lib.rs", lib)]);
+        assert!(d.is_empty(), "{d:#?}");
+        // A stale count table is not needed and not read.
+        let stale = "| Crate | Lines | Non-test lines | Premise |\n| --- | --- | --- | --- |\n| `tcb/a` | 99 | 99 | p |\n";
+        let d = run(cfg, &[("T.d/tcb/a.md", stale), ("tcb/a/src/lib.rs", lib)]);
+        assert!(d.is_empty(), "{d:#?}");
+        // Negative controls: over the cap; a crate with no row; a row in another row's file.
+        let d = run(
+            &cfg.replace("max_total = 2", "max_total = 1"),
+            &[("T.d/tcb/a.md", row), ("tcb/a/src/lib.rs", lib)],
+        );
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message.contains("2 lines, tests included (cap 1)"),
+            "{d:#?}"
+        );
+        assert!(
+            d[0].help
+                .as_deref()
+                .unwrap_or("")
+                .contains("tcb/a: 2 lines, 2 non-test"),
+            "{d:#?}"
+        );
+        let d = run(
+            cfg,
+            &[
+                ("T.d/tcb/a.md", row),
+                ("tcb/a/src/lib.rs", lib),
+                ("tcb/b/src/lib.rs", ""),
+            ],
+        );
+        assert!(
+            d.iter().any(|d| d.message.contains("tcb/b has no row")),
+            "{d:#?}"
+        );
+        let d = run(cfg, &[("T.d/tcb/x.md", row), ("tcb/a/src/lib.rs", lib)]);
+        assert!(
+            d.iter()
+                .any(|d| d.message.contains("in the file of row `tcb/x`")),
+            "{d:#?}"
+        );
+        // Totals need counts.
+        let e = check_snippet(
+            "tcb_boundary",
+            &cfg.replace(
+                "counts = false",
+                "counts = false, totals = \"T: {lines} {non_test}\"",
+            ),
+            &[("tcb/a/src/lib.rs", lib)],
         );
         assert!(e.is_err());
     }
