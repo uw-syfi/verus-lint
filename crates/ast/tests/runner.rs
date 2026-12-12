@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::Path;
-use verus_lint_ast::{AstConfig, Level, RuleRegistry, RunOptions, Workspace, run};
+use verus_lint_ast::{AstConfig, Diagnostic, Level, RuleRegistry, RunOptions, Workspace, run};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
@@ -195,4 +195,88 @@ fn item_docs_and_magic_literals_from_config() {
         .map(|d| format!("{}:{}", d.rule, d.line))
         .collect();
     assert_eq!(got, ["const-docs:3", "magic:4"], "{:#?}", d.diagnostics);
+}
+
+/// A workspace where `lib/dirty` prints, `lib/clean` does not, and `lib/mixed` has one printing
+/// file and one clean file; the config (on disk, so findings name its lines) excludes all three
+/// plus a path that matches no file.
+fn unused_exclude_fixture(flag: bool, split: bool) -> (tempfile::TempDir, AstConfig) {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "Cargo.toml", "[workspace]\nmembers = [\"lib/*\"]\n");
+    for name in ["dirty", "clean", "mixed"] {
+        write(
+            r,
+            &format!("lib/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        );
+    }
+    write(r, "lib/dirty/src/lib.rs", "fn f() { println!(\"x\"); }\n");
+    write(r, "lib/clean/src/lib.rs", "fn f() {}\n");
+    write(r, "lib/mixed/src/lib.rs", "mod a;\nfn f() {}\n");
+    write(r, "lib/mixed/src/a.rs", "fn g() { println!(\"y\"); }\n");
+    let rule = format!(
+        "[ast.rules.no-print]\nkind = \"crate_hygiene\"\nforbid_macros = [\"println\"]\n\
+         report_unused_exclude = {flag}\nexclude = [\n  \"lib/dirty/**\",\n  \"lib/clean/src/lib.rs\",\n  \
+         \"lib/mixed/**\",\n  \"lib/gone/**\",\n]\n"
+    );
+    if split {
+        write(
+            r,
+            "verus-lint.toml",
+            "include = [\"verus-lint.d\"]\n\n[ast]\n",
+        );
+        write(r, "verus-lint.d/no-print.toml", &rule);
+    } else {
+        write(r, "verus-lint.toml", &rule);
+    }
+    let cfg = AstConfig::load(&r.join("verus-lint.toml")).unwrap();
+    (t, cfg)
+}
+
+fn unused_exclude_run(flag: bool, split: bool, changed: Option<Vec<String>>) -> Vec<String> {
+    let (t, cfg) = unused_exclude_fixture(flag, split);
+    let ws = Workspace::load(t.path(), &cfg.test_files, &cfg.skip_dirs).unwrap();
+    let opts = RunOptions {
+        rules: vec![],
+        changed,
+    };
+    let r = run(&ws, &cfg, &RuleRegistry::with_builtins(), &opts).unwrap();
+    r.diagnostics.iter().map(Diagnostic::render).collect()
+}
+
+#[test]
+fn unused_exclude_entries_are_reported() {
+    // The literal path names a clean file and the last glob matches no file: both are stale.
+    // `lib/dirty/**` keeps out a finding, and `lib/mixed/**` counts because one of its files does.
+    let d = unused_exclude_run(true, false, None);
+    let want = [
+        "error[no-print]: verus-lint.toml:7:1: exclude entry `lib/clean/src/lib.rs` keeps out no finding of `no-print`\n  \
+         help: delete the entry: the files it names are clean (report_unused_exclude)",
+        "error[no-print]: verus-lint.toml:9:1: exclude entry `lib/gone/**` keeps out no finding of `no-print`\n  \
+         help: delete the entry: the files it names are clean (report_unused_exclude)",
+    ];
+    assert_eq!(d, want, "{d:#?}");
+}
+
+#[test]
+fn unused_exclude_names_the_included_file() {
+    let d = unused_exclude_run(true, true, None);
+    assert_eq!(d.len(), 2, "{d:#?}");
+    assert!(
+        d[0].starts_with(
+            "error[no-print]: verus-lint.d/no-print.toml:7:1: exclude entry `lib/clean/src/lib.rs`"
+        ),
+        "{d:#?}"
+    );
+}
+
+#[test]
+fn unused_exclude_is_off_by_default_and_on_changed_runs() {
+    assert_eq!(unused_exclude_run(false, false, None), Vec::<String>::new());
+    let changed = Some(vec!["lib/clean/src/lib.rs".into()]);
+    assert_eq!(
+        unused_exclude_run(true, false, changed),
+        Vec::<String>::new()
+    );
 }

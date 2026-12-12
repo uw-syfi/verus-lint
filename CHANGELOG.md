@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.1
+
+- New per-instance key `report_unused_exclude = true`: report each `exclude`
+  entry that keeps out no finding, so an allowlist can only shrink. The
+  instance also runs with `exclude` ignored; an entry is used when a finding
+  (after allow comments and the test-code policy) lands in a file it matches,
+  and a glob is used when it keeps out a finding in at least one file. Each
+  unused entry is one finding at the entry's line in the config file (the
+  included file when the config is split), at the instance's level. Skipped
+  on `--changed` runs, which see only some files.
+- `AstConfig::path`: the main config file, set by `AstConfig::load`.
+
 ## 0.5.0
 
 - Two new built-in rules:
