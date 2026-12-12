@@ -40,6 +40,40 @@ Rule instances live in the `[ast]` section of `verus-lint.toml`. An instance nam
 set what is test code and which directories are not walked; `root` sets the workspace root
 relative to the config file.
 
+### Splitting the config across files
+
+Rule instances can live in other files, for example one file per instance, so parallel
+changes to different instances never edit the same file. A top-level `include` in the main
+config (before any `[table]` header) lists paths relative to the config file's directory.
+Each path is a directory, whose `*.toml` files are all read in name order (not recursively;
+other files are skipped), or a single file:
+
+```toml
+# verus-lint.toml
+include = ["verus-lint.d"]
+
+[ast]
+test_files = ["**/tests/**"]
+```
+
+```toml
+# verus-lint.d/no-exec-in-spec.toml
+[ast.rules.no-exec-in-spec]
+kind = "no_exec_layers"
+include = ["spec/**"]
+```
+
+- An included file holds only `[ast.rules.<id>]` tables; any other key (including another
+  `include`) is an error that names the file.
+- An instance id defined in two files, or in the main file and an included file, is an error
+  (exit status 2) naming both files:
+  ``rule instance `<id>` is defined twice: in <first file> and in <second file>``.
+- A missing include path is an error.
+- With an `include`, every error about an instance names the file it is defined in, e.g.
+  `verus-lint.d/bad.toml: [ast.rules.bad]: unknown rule ...`.
+- The merged instances behave exactly as if they were in one file: `--rule` and `--changed`
+  work the same. Without `include`, nothing changes.
+
 ## Built-in rules
 
 Opinionated defaults, configured per project; none names a project path or identifier.
@@ -48,7 +82,7 @@ Opinionated defaults, configured per project; none names a project path or ident
 | --- | --- | --- |
 | `no_exec_layers` | file | No executable function (`exec fn`, or `fn` with no mode) in the included files (`explicit_only` to count only `exec fn`) |
 | `spec_readability` | file | `proof fn` only in `proof_files` (`lemmas.rs`, `proofs.rs`); no `rlimit`, `reveal`/`hide` or `broadcast use` in definition files (`#[trigger]` is fine); `spec fn` at most `max_spec_fn_lines` (50) lines |
-| `tcb_boundary` | file / workspace | `forbid` token patterns (`unsafe`, `external_body`, `assume(`, `admit()`) outside the allowlisted trusted code; `require_tag` a ledger-row tag above each trusted mint; `loc` caps over the included files; `ledger` table of crates and line counts kept equal to the source |
+| `tcb_boundary` | file / workspace | `forbid` token patterns (`unsafe`, `external_body`, `assume(`, `admit()`) outside the allowlisted trusted code; `require_tag` a ledger-row tag above each trusted mint; `loc` caps over the included files (`count = "code"` skips comment and blank lines); `ledger` table of crates and line counts kept equal to the source |
 | `restricted_constructors` | file / workspace | Capability constructors called only from allowlisted files, from an `allow` list or a markdown ledger column; every spelling of `Type::f`; a rename of the type outside its `home` is refused |
 | `quarantined_syntax` | file | Token `patterns` (`choose|`, `nonlinear_arith`) and `spec_signature_types` (`Seq<u8>`) only in allowlisted layers |
 | `forbid_path_in_external_body_ensures` | file | The `ensures` of a trusted function (`attributes`, default `verifier::external_body`) names none of the `forbid` identifiers or paths: trusted code states its effect, never a top-level claim |

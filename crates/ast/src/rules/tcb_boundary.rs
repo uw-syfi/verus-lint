@@ -6,7 +6,10 @@
 //!   appear; the trusted crates are what the instance excludes.
 //! * `require_tag`: each match of these patterns needs a tag naming a ledger row within `window`
 //!   lines above it (a trusted mint documents which trust premise it rests on).
-//! * `loc`: caps on the lines of all included files together (non-test and total).
+//! * `loc`: caps on the lines of all included files together (non-test and total). By default
+//!   every line counts. With `count = "code"`, a line counts only if it holds something besides
+//!   whitespace and comments (`//`, `///`, `//!` and `/* */`, nested or not), so documenting
+//!   trusted code costs no budget. The ledger's counts use the same mode.
 //! * `ledger`: a markdown table listing every included crate with its line counts, plus a
 //!   totals sentence, kept equal to the source.
 //!
@@ -22,7 +25,7 @@
 //! kind = "tcb_boundary"
 //! include = ["tcb/**"]
 //! tests = true
-//! loc = { max_non_test = 2000, max_total = 2200 }
+//! loc = { max_non_test = 2000, max_total = 2200 }   # add count = "code" to skip comments and blanks
 //! ledger = { file = "tcb/TRUSTED.md", totals = "Totals: {lines} lines, {non_test} non-test" }
 //! ```
 
@@ -62,6 +65,146 @@ const fn default_window() -> u32 {
 struct LocCfg {
     max_non_test: Option<u64>,
     max_total: Option<u64>,
+    #[serde(default)]
+    count: LocCount,
+}
+
+/// Which lines `loc` (and the ledger) count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LocCount {
+    /// Every line, as editors number them.
+    #[default]
+    All,
+    /// Lines with something besides whitespace and comments.
+    Code,
+}
+
+/// Per line of `src`: holds something besides whitespace and comments. Line and block comments
+/// (nested, as in Rust) are skipped; string, raw string and char literals are code, so a `//`
+/// inside one does not start a comment.
+fn code_lines(src: &str) -> Vec<bool> {
+    let b = src.as_bytes();
+    let mut lines = vec![false];
+    let mut i = 0;
+    let mut depth = 0usize; // block comment nesting
+    let mark = |lines: &mut Vec<bool>| {
+        if let Some(l) = lines.last_mut() {
+            *l = true;
+        }
+    };
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        if c == b'\n' {
+            lines.push(false);
+            i += 1;
+        } else if depth > 0 {
+            match (c, next) {
+                (b'*', Some(b'/')) => {
+                    depth -= 1;
+                    i += 2;
+                }
+                (b'/', Some(b'*')) => {
+                    depth += 1;
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        } else if c == b'/' && next == Some(b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && next == Some(b'*') {
+            depth = 1;
+            i += 2;
+        } else if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'"' || (c == b'r' && matches!(next, Some(b'"' | b'#'))) {
+            // A string or raw string literal: every non-blank line it spans is code.
+            let mut hashes = 0;
+            if c == b'r' {
+                i += 1;
+                while b.get(i) == Some(&b'#') {
+                    hashes += 1;
+                    i += 1;
+                }
+                if b.get(i) != Some(&b'"') {
+                    // `r#ident` or an identifier starting with `r`.
+                    mark(&mut lines);
+                    continue;
+                }
+            }
+            mark(&mut lines);
+            i += 1;
+            while i < b.len() {
+                match b[i] {
+                    b'\\' if c == b'"' => i += 2,
+                    b'"' if b[i + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|&&h| h == b'#')
+                        .count()
+                        == hashes =>
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    b'\n' => {
+                        lines.push(false);
+                        i += 1;
+                    }
+                    w if w.is_ascii_whitespace() => i += 1,
+                    _ => {
+                        mark(&mut lines);
+                        i += 1;
+                    }
+                }
+            }
+        } else if c == b'\'' {
+            // A char literal (`'x'`, `'\n'`) is skipped whole; a lifetime is one quote.
+            mark(&mut lines);
+            if next == Some(b'\\') {
+                i += 2;
+                while i < b.len() && b[i] != b'\'' && b[i] != b'\n' {
+                    i += 1;
+                }
+                i += 1;
+            } else if let Some(len) = src[i + 1..].chars().next().map(char::len_utf8)
+                && b.get(i + 1 + len) == Some(&b'\'')
+            {
+                i += len + 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            mark(&mut lines);
+            i += 1;
+        }
+    }
+    if src.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+/// `(lines, non-test lines)` of `f` under `mode`.
+fn file_counts(f: &ParsedFile, mode: LocCount) -> (u64, u64) {
+    match mode {
+        LocCount::All => (u64::from(f.lines), u64::from(f.non_test_lines)),
+        LocCount::Code => {
+            let code = code_lines(f.source.strip_prefix('\u{feff}').unwrap_or(&f.source));
+            let mut all = 0;
+            let mut prod = 0;
+            for (n, _) in (1u32..).zip(&code).filter(|(_, c)| **c) {
+                all += 1;
+                if !f.is_test_line(n) {
+                    prod += 1;
+                }
+            }
+            (all, prod)
+        }
+    }
 }
 
 fn col_crate() -> String {
@@ -250,12 +393,14 @@ impl AstRule for Rule {
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let mode = self.p.loc.as_ref().map_or(LocCount::All, |l| l.count);
         let mut per_crate: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
         for f in ctx.files() {
             let dir = ctx.crate_of(f).map_or("", |c| c.dir.as_str());
             let e = per_crate.entry(dir).or_default();
-            e.0 += u64::from(f.lines);
-            e.1 += u64::from(f.non_test_lines);
+            let (all, prod) = file_counts(f, mode);
+            e.0 += all;
+            e.1 += prod;
         }
         let (total, prod) = per_crate
             .values()
@@ -474,5 +619,76 @@ mod tests {
         )
         .unwrap();
         assert!(d.iter().any(|d| d.message.contains("tcb/gone")), "{d:#?}");
+    }
+
+    #[test]
+    fn code_lines_skip_comments_and_blanks() {
+        let src = "//! crate doc\n\n/// item doc\npub fn f() { // trailing\n    /* a\n       /* nested */\n    still comment */ let s = \"// not a comment\";\n    let r = r#\"\n\n\"#;\n    let c = '/'; let l: &'static str = \"\";\n}\n";
+        let got: Vec<bool> = super::code_lines(src);
+        assert_eq!(
+            got,
+            [
+                false, false, false, true, false, false, true, true, false, true, true, true
+            ],
+            "{src}"
+        );
+    }
+
+    #[test]
+    fn loc_count_code_ignores_docs() {
+        let lib = "/// Doc.\npub fn f() {}\n\n// note\n#[cfg(test)]\nmod tests {\n    /* t */\n}\n";
+        let base = "tests = true\nloc = { max_non_test = 1, max_total = 3 COUNT}";
+        let run = |cfg: &str, src: &str| {
+            check_snippet("tcb_boundary", cfg, &[("tcb/a/src/lib.rs", src)]).unwrap()
+        };
+        let code = base.replace("COUNT", ", count = \"code\" ");
+        let all = base.replace("COUNT", "");
+        // Code lines: `pub fn f`, `#[cfg(test)]`, `mod tests {`, `}`: 4 total, 1 non-test.
+        let d = run(&code.replace("max_total = 3", "max_total = 4"), lib);
+        assert!(d.is_empty(), "{d:#?}");
+        let d = run(&code, lib);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message.contains("4 lines, tests included (cap 3)"),
+            "{d:#?}"
+        );
+        // The default counts all 8 lines, 4 of them non-test.
+        let d = run(&all, lib);
+        assert_eq!(d.len(), 2, "{d:#?}");
+        assert!(
+            d.iter()
+                .any(|d| d.message.contains("4 non-test lines (cap 1)")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|d| d.message.contains("8 lines, tests included")),
+            "{d:#?}"
+        );
+        // Negative control: more doc lines change nothing under "code", and do by default.
+        let documented = format!(
+            "//! Crate doc.\n//!\n/* block\n   doc */\n{}",
+            lib.replace("/// Doc.\n", "/// Doc.\n///\n/// More.\n\n")
+        );
+        let tight = code.replace("max_total = 3", "max_total = 4");
+        let d = run(&tight, &documented);
+        assert!(d.is_empty(), "{d:#?}");
+        let loose_all = all
+            .replace("max_non_test = 1", "max_non_test = 4")
+            .replace("max_total = 3", "max_total = 8");
+        let d = run(&loose_all, lib);
+        assert!(d.is_empty(), "{d:#?}");
+        let d = run(&loose_all, &documented);
+        assert!(!d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn loc_count_rejects_unknown_mode() {
+        let e = check_snippet(
+            "tcb_boundary",
+            "loc = { max_total = 1, count = \"words\" }",
+            &[("a/src/lib.rs", "")],
+        );
+        assert!(e.is_err());
     }
 }

@@ -106,7 +106,8 @@ pub fn instances(
         let kind = icfg.kind.clone().unwrap_or_else(|| id.clone());
         let factory = registry.get(&kind).ok_or_else(|| {
             anyhow!(
-                "[ast.rules.{id}]: unknown rule `{kind}` (registered: {})",
+                "{}: unknown rule `{kind}` (registered: {})",
+                icfg.location(id),
                 registry
                     .list()
                     .map(|(k, _)| k)
@@ -114,14 +115,16 @@ pub fn instances(
                     .join(", ")
             )
         })?;
-        let rule = factory(&icfg.params).map_err(|e| anyhow!("[ast.rules.{id}]: {e}"))?;
+        let rule = factory(&icfg.params).map_err(|e| anyhow!("{}: {e}", icfg.location(id)))?;
         let level = icfg.level.unwrap_or_else(|| rule.default_level());
         if level == Level::Allow || !(only.is_empty() || only.iter().any(|o| o == id || o == &kind))
         {
             continue;
         }
-        let inc = globset(&icfg.include).map_err(|e| anyhow!("[ast.rules.{id}] include: {e}"))?;
-        let exc = globset(&icfg.exclude).map_err(|e| anyhow!("[ast.rules.{id}] exclude: {e}"))?;
+        let inc =
+            globset(&icfg.include).map_err(|e| anyhow!("{} include: {e}", icfg.location(id)))?;
+        let exc =
+            globset(&icfg.exclude).map_err(|e| anyhow!("{} exclude: {e}", icfg.location(id)))?;
         let in_scope = ws
             .files
             .iter()
