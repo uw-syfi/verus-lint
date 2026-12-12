@@ -1,6 +1,6 @@
 [package]
 name = "verus-lint-ast"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "Fast source-level lints for Verus codebases: one verus_syn parse, configurable built-in and project rules"

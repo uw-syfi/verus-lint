@@ -1,0 +1,352 @@
+//! `no_magic_literal`: a large number in code gets a name.
+//!
+//! An integer or float literal whose absolute value is at least `min` is refused unless it sits
+//! where a bare number is the clearest spelling: inside a `const` or `static` item (its type and
+//! initializer, where the number gets its name), inside an attribute (`#[verifier::rlimit(20)]`),
+//! as the right operand of `<<`, `>>`, `<<=` or `>>=`, as an argument of a configured method
+//! (`rotate_right(18)`), or inside an invocation of a configured macro (a table whose syntax
+//! already names each value). Literals inside other macro bodies (`seq![..]`, `assert!(..)`,
+//! `verus! { .. }`) are judged: the rule reads the token stream, not only parsed expressions. A
+//! leading `-` does not change the absolute value, and a negative index or a range bound such as
+//! `-16..=16` is judged like any other use. String, character and byte literals are not numbers.
+//! Test code follows the instance's `tests` setting, and `overridable = true` honors a
+//! `// verus-lint: allow(<id>): <reason>` line, as for every rule.
+//!
+//! * `min`: smallest absolute value judged (default 16).
+//! * `methods`: methods whose arguments are exempt (`rotate_left`, `rotate_right`).
+//! * `exempt_macros`: macros whose bodies are exempt (last path segment, without `!`).
+//!
+//! ```toml
+//! [ast.rules.magic-numbers]
+//! kind = "no_magic_literal"
+//! min = 16
+//! methods = ["rotate_left", "rotate_right"]
+//! exempt_macros = ["bind_kernel", "kernel_signature"]
+//! ```
+
+use crate::diag::Diagnostic;
+use crate::parse::{ExemptReason, ParsedFile, Tok, TokKind};
+use crate::registry::{AstRule, params};
+use crate::workspace::WorkspaceCtx;
+use anyhow::Result;
+use serde::Deserialize;
+
+/// Rule id.
+pub const ID: &str = "no_magic_literal";
+/// One-line summary.
+pub const SUMMARY: &str = "numeric literals at or above `min` outside const/static items, attributes, shift amounts and configured methods and macros";
+
+/// The default `min`: one past the largest single hexadecimal digit.
+const DEFAULT_MIN: u64 = 16;
+
+const fn default_min() -> u64 {
+    DEFAULT_MIN
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    #[serde(default = "default_min")]
+    min: u64,
+    #[serde(default)]
+    methods: Vec<String>,
+    #[serde(default)]
+    exempt_macros: Vec<String>,
+}
+
+struct Rule {
+    p: Params,
+}
+
+/// Build the rule.
+///
+/// # Errors
+/// Unknown or malformed parameters.
+pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
+    Ok(Box::new(Rule { p: params(ID, t)? }))
+}
+
+const INT_SUFFIXES: [&str; 12] = [
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+];
+
+/// The absolute value of a numeric literal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Magnitude {
+    /// An integer; `None` when it does not fit in `u128`.
+    Int(Option<u128>),
+    /// A float.
+    Float(f64),
+}
+
+impl Magnitude {
+    /// Is the value at least `min`?
+    fn at_least(self, min: u64) -> bool {
+        match self {
+            Self::Int(v) => v.is_none_or(|v| v >= u128::from(min)),
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a threshold compared with a float literal's value"
+            )]
+            Self::Float(v) => v >= min as f64,
+        }
+    }
+}
+
+/// The absolute value of numeric literal spelling `text` (`4_096u32`, `0x1F`, `1.5e3f64`), or
+/// `None` when the literal is not a number (a string, a character, a byte).
+fn magnitude(text: &str) -> Option<Magnitude> {
+    if !text.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let t: String = text.chars().filter(|&c| c != '_').collect();
+    let radix = match t.get(..2) {
+        Some("0x") => 16,
+        Some("0o") => 8,
+        Some("0b") => 2,
+        _ => 10,
+    };
+    if radix != 10 {
+        // A suffix starts at `u` or `i`, neither of which is a digit in these bases.
+        let body = &t[2..];
+        let digits = body.find(['u', 'i']).map_or(body, |i| &body[..i]);
+        return Some(Magnitude::Int(u128::from_str_radix(digits, radix).ok()));
+    }
+    let body = INT_SUFFIXES
+        .iter()
+        .chain(&["f32", "f64"])
+        .find_map(|s| t.strip_suffix(s))
+        .unwrap_or(&t);
+    if body.contains(['.', 'e', 'E']) {
+        return body.parse::<f64>().ok().map(|v| Magnitude::Float(v.abs()));
+    }
+    Some(Magnitude::Int(body.parse::<u128>().ok()))
+}
+
+/// Is token `i` the operand right after a shift operator (`<<`, `>>`, `<<=`, `>>=`)? This
+/// catches shifts inside macro bodies, which have no parsed expression.
+fn after_shift(tokens: &[Tok], i: usize) -> bool {
+    let joined_pair = |a: usize| {
+        let (x, y) = (&tokens[a], &tokens[a + 1]);
+        matches!(x.kind, TokKind::Punct { joint: true })
+            && (x.text == "<" || x.text == ">")
+            && y.text == x.text
+            && matches!(y.kind, TokKind::Punct { .. })
+    };
+    match i {
+        0 | 1 => false,
+        _ if joined_pair(i - 2) => true,
+        _ => i >= 3 && tokens[i - 1].is_punct("=") && joined_pair(i - 3),
+    }
+}
+
+impl Rule {
+    fn exempt(&self, f: &ParsedFile, at: (u32, u32)) -> bool {
+        f.literal_exempt
+            .iter()
+            .filter(|s| s.contains(at))
+            .any(|s| match &s.why {
+                ExemptReason::ConstItem
+                | ExemptReason::StaticItem
+                | ExemptReason::Attribute
+                | ExemptReason::ShiftOperand => true,
+                ExemptReason::MethodArgs(m) => self.p.methods.contains(m),
+                ExemptReason::MacroBody(m) => self.p.exempt_macros.contains(m),
+            })
+    }
+}
+
+impl AstRule for Rule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        for (i, t) in f.tokens.iter().enumerate() {
+            if t.kind != TokKind::Literal {
+                continue;
+            }
+            let Some(v) = magnitude(&t.text) else {
+                continue;
+            };
+            if !v.at_least(self.p.min)
+                || after_shift(&f.tokens, i)
+                || self.exempt(f, (t.line, t.col))
+            {
+                continue;
+            }
+            out.push(
+                Diagnostic::at(&f.path, t.line, t.col, format!("magic number `{}`", t.text)).help(
+                    "name it: a documented `const` (or the type's own constant, such as `u32::MAX`) says what the value means",
+                ),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Magnitude::{Float, Int};
+    use super::magnitude;
+    use crate::check_snippet;
+
+    fn lits(instance: &str, src: &str) -> Vec<(u32, u32)> {
+        check_snippet("no_magic_literal", instance, &[("lib/a/src/lib.rs", src)])
+            .unwrap()
+            .iter()
+            .map(|d| (d.line, d.col))
+            .collect()
+    }
+
+    fn lines(instance: &str, src: &str) -> Vec<u32> {
+        lits(instance, src).into_iter().map(|(l, _)| l).collect()
+    }
+
+    #[test]
+    fn literal_spellings() {
+        assert_eq!(magnitude("16"), Some(Int(Some(16))));
+        assert_eq!(magnitude("4_096u32"), Some(Int(Some(4096))));
+        assert_eq!(magnitude("0x1F"), Some(Int(Some(31))));
+        assert_eq!(magnitude("0xFFu8"), Some(Int(Some(255))));
+        assert_eq!(magnitude("0b1_0000"), Some(Int(Some(16))));
+        assert_eq!(magnitude("0o20"), Some(Int(Some(16))));
+        assert_eq!(magnitude("1.5e3f64"), Some(Float(1500.0)));
+        assert_eq!(magnitude("2.5"), Some(Float(2.5)));
+        assert_eq!(magnitude("1e400"), Some(Float(f64::INFINITY)));
+        assert_eq!(
+            magnitude("340282366920938463463374607431768211456"),
+            Some(Int(None))
+        );
+        assert_eq!(magnitude("\"4096\""), None);
+        assert_eq!(magnitude("'a'"), None);
+        assert_eq!(magnitude("b'H'"), None);
+        assert_eq!(magnitude("b\"HTTP\""), None);
+    }
+
+    #[test]
+    fn bare_literal_is_refused() {
+        let src = "fn f(x: u64) -> u64 {\n    x * 4096 + 15 + 16\n}\n";
+        assert_eq!(lits("", src), [(2, 9), (2, 21)]);
+    }
+
+    #[test]
+    fn min_is_configurable() {
+        assert_eq!(lines("min = 4096", "fn f() -> u64 { 4095 + 4096 }\n"), [1]);
+    }
+
+    #[test]
+    fn floats_and_suffixes_are_judged() {
+        assert_eq!(
+            lines(
+                "",
+                "fn f() -> f64 { 0.5 + 16.0 + 1e3 }\nfn g() -> u8 { 0xFFu8 }\n"
+            ),
+            [1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn const_and_static_items_are_exempt() {
+        let src = "const PAGE: usize = 4096;\nstatic TABLE: [u8; 32] = [0; 32];\n\
+                   struct S;\nimpl S {\n    const W: u32 = 64;\n}\ntrait T {\n    const D: u32 = 100;\n}\n\
+                   verus! {\n    spec const K: nat = 1000;\n}\n";
+        assert!(lines("", src).is_empty());
+    }
+
+    #[test]
+    fn array_length_outside_a_const_is_judged() {
+        assert_eq!(lines("", "fn f() -> [u8; 32] {\n    [0; 32]\n}\n"), [1, 2]);
+    }
+
+    #[test]
+    fn attributes_are_exempt() {
+        assert!(
+            lines(
+                "",
+                "#[verifier::rlimit(20)]\n#[repr(align(64))]\nfn f() {}\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn shift_amounts_are_exempt() {
+        let src = "fn f(mut x: u64) -> u64 {\n    x <<= 20;\n    x >>= 32;\n    (x << 48) | (x >> (64 - 1))\n}\n";
+        assert!(lines("", src).is_empty());
+    }
+
+    #[test]
+    fn shifted_literal_is_judged() {
+        assert_eq!(lines("", "fn f(n: u32) -> u64 { 4096 << n }\n"), [1]);
+    }
+
+    #[test]
+    fn configured_methods_are_exempt() {
+        let src = "fn f(x: u32) -> u32 {\n    x.rotate_right(18) ^ x.wrapping_mul(31)\n}\n";
+        assert_eq!(lines("", src), [2, 2]);
+        assert_eq!(lines(r#"methods = ["rotate_right"]"#, src), [2]);
+    }
+
+    #[test]
+    fn configured_macros_are_exempt_and_others_judged() {
+        let src = "fn f() {\n    bind_kernel!(n == 4608, rows [1, 4096]);\n    let s = seq![72, 84, 84, 80];\n}\n";
+        assert_eq!(
+            lines(r#"exempt_macros = ["bind_kernel"]"#, src),
+            [3, 3, 3, 3]
+        );
+        assert_eq!(lines("", src).len(), 6);
+    }
+
+    #[test]
+    fn shift_inside_a_macro_body_is_exempt() {
+        assert!(lines("", "fn f(x: u64) { assert!(x >> 32 == 0); }\n").is_empty());
+    }
+
+    #[test]
+    fn negative_values_are_judged() {
+        let src = "fn f(a: &[i32], i: i64) -> bool {\n    a[-16] == 0 && (-16..=16).contains(&i) && i != -15\n}\n";
+        assert_eq!(lits("", src), [(2, 8), (2, 22), (2, 27)]);
+    }
+
+    #[test]
+    fn strings_chars_and_bytes_are_not_numbers() {
+        assert!(lines("", "fn f() -> (&'static str, char, u8, &'static [u8]) { (\"4096\", 'x', b'H', b\"HTTP\") }\n").is_empty());
+    }
+
+    #[test]
+    fn verus_bodies_are_judged() {
+        assert_eq!(
+            lines("", "verus! {\n    spec fn page() -> nat { 4096 }\n}\n"),
+            [2]
+        );
+    }
+
+    #[test]
+    fn test_code_is_not_judged() {
+        let src = "#[cfg(test)]\nmod tests {\n    fn t() -> u64 { 4096 }\n}\n";
+        assert!(lines("", src).is_empty());
+        assert_eq!(lines("tests = true", src), [3]);
+    }
+
+    #[test]
+    fn allow_with_a_reason_suppresses_when_overridable() {
+        let src = "fn f() -> u64 {\n    // verus-lint: allow(no_magic_literal): HTTP status code\n    404\n}\n\
+                   fn g() -> u64 {\n    // verus-lint: allow(no_magic_literal):\n    500\n}\n";
+        assert_eq!(lines("", src), [3, 7]);
+        let d = check_snippet(
+            "no_magic_literal",
+            "overridable = true",
+            &[("lib/a/src/lib.rs", src)],
+        )
+        .unwrap();
+        assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), [7], "{d:#?}");
+        assert!(d[0].message.contains("gives no reason"), "{d:#?}");
+    }
+
+    #[test]
+    fn bad_params_are_errors() {
+        let src = [("lib/a/src/lib.rs", "")];
+        assert!(check_snippet("no_magic_literal", "min = -1", &src).is_err());
+        assert!(check_snippet("no_magic_literal", "max = 3", &src).is_err());
+    }
+}
