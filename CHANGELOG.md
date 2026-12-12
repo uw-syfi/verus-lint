@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.3
+
+- `verus-lint ast` config can be split across files: a top-level
+  `include = ["verus-lint.d"]` (paths relative to the config file; a directory
+  means every `*.toml` in it, in name order) adds the `[ast.rules.<id>]` tables
+  of those files. An included file may hold nothing else. An instance id
+  defined in two files is refused (exit 2) naming both files, and with an
+  `include` every error about an instance names its file. Configs without
+  `include` behave exactly as before.
+
 ## 0.4.2
 
 - `forbid_type_pattern` gains `names`: judge only parameters and fields with

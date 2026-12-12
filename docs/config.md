@@ -154,6 +154,11 @@ commands ignore it. Its keys and every built-in rule's parameters are in
 [crates/ast/README.md](../crates/ast/README.md) and in each rule's module
 documentation (`crates/ast/src/rules/`).
 
+A top-level `include = ["dir-or-file", ...]` (paths relative to the config
+file) adds `[ast.rules.<id>]` tables from other files; see "Splitting the
+config across files" in [crates/ast/README.md](../crates/ast/README.md). The
+other commands ignore `include`.
+
 ## Command-line settings that have no config key
 
 `--workspace`, `--config`, `--out` (database and log directory, default

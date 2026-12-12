@@ -40,6 +40,40 @@ Rule instances live in the `[ast]` section of `verus-lint.toml`. An instance nam
 set what is test code and which directories are not walked; `root` sets the workspace root
 relative to the config file.
 
+### Splitting the config across files
+
+Rule instances can live in other files, for example one file per instance, so parallel
+changes to different instances never edit the same file. A top-level `include` in the main
+config (before any `[table]` header) lists paths relative to the config file's directory.
+Each path is a directory, whose `*.toml` files are all read in name order (not recursively;
+other files are skipped), or a single file:
+
+```toml
+# verus-lint.toml
+include = ["verus-lint.d"]
+
+[ast]
+test_files = ["**/tests/**"]
+```
+
+```toml
+# verus-lint.d/no-exec-in-spec.toml
+[ast.rules.no-exec-in-spec]
+kind = "no_exec_layers"
+include = ["spec/**"]
+```
+
+- An included file holds only `[ast.rules.<id>]` tables; any other key (including another
+  `include`) is an error that names the file.
+- An instance id defined in two files, or in the main file and an included file, is an error
+  (exit status 2) naming both files:
+  ``rule instance `<id>` is defined twice: in <first file> and in <second file>``.
+- A missing include path is an error.
+- With an `include`, every error about an instance names the file it is defined in, e.g.
+  `verus-lint.d/bad.toml: [ast.rules.bad]: unknown rule ...`.
+- The merged instances behave exactly as if they were in one file: `--rule` and `--changed`
+  work the same. Without `include`, nothing changes.
+
 ## Built-in rules
 
 Opinionated defaults, configured per project; none names a project path or identifier.
