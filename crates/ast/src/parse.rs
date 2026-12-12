@@ -8,6 +8,7 @@
 //! and line counts and records the parse error; token rules still see it.
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
+use verus_syn::spanned::Spanned;
 use verus_syn::visit::{self, Visit};
 
 /// What a token is.
@@ -367,6 +368,116 @@ pub struct MacroCall {
     pub col: u32,
 }
 
+/// What a documentable item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    /// `const` (free, associated or trait).
+    Const,
+    /// `static`.
+    Static,
+    /// `fn` (free, method or trait method).
+    Fn,
+    /// `struct`.
+    Struct,
+    /// `enum`.
+    Enum,
+    /// `type` alias.
+    Type,
+    /// `trait`.
+    Trait,
+    /// `mod`.
+    Mod,
+}
+
+impl ItemKind {
+    /// Every kind, in keyword order of the table above.
+    pub const ALL: [Self; 8] = [
+        Self::Const,
+        Self::Static,
+        Self::Fn,
+        Self::Struct,
+        Self::Enum,
+        Self::Type,
+        Self::Trait,
+        Self::Mod,
+    ];
+
+    /// The keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Const => "const",
+            Self::Static => "static",
+            Self::Fn => "fn",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Type => "type",
+            Self::Trait => "trait",
+            Self::Mod => "mod",
+        }
+    }
+
+    /// The kind whose keyword is `s`.
+    #[must_use]
+    pub fn from_keyword(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.keyword() == s)
+    }
+}
+
+/// A documentable item and its doc comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemDoc {
+    /// Which kind of item.
+    pub kind: ItemKind,
+    /// The name (`_` for `const _: () = ..`).
+    pub name: String,
+    /// Declared `pub` (not `pub(crate)` or private).
+    pub public: bool,
+    /// The values of its `#[doc = ".."]` attributes (its `///` lines) joined by newlines; `None`
+    /// when it has none. `#[doc(hidden)]` and other doc attributes that carry no text are not text.
+    pub doc: Option<String>,
+    /// Line of the name.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// Why a numeric literal in a [`LiteralExempt`] span is not a magic number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExemptReason {
+    /// Inside a `const` item: its type (array lengths) and initializer.
+    ConstItem,
+    /// Inside a `static` item: its type and initializer.
+    StaticItem,
+    /// Inside an attribute (`#[verifier::rlimit(20)]`).
+    Attribute,
+    /// The right operand of `<<`, `>>`, `<<=` or `>>=`.
+    ShiftOperand,
+    /// The arguments of a call to the named method.
+    MethodArgs(String),
+    /// The body of an invocation of the named macro.
+    MacroBody(String),
+}
+
+/// A source span, both ends inclusive, in which numeric literals carry an [`ExemptReason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiteralExempt {
+    /// First position `(line, col)`.
+    pub from: (u32, u32),
+    /// Last position `(line, col)`.
+    pub to: (u32, u32),
+    /// Why literals here are exempt.
+    pub why: ExemptReason,
+}
+
+impl LiteralExempt {
+    /// Does the span hold position `at`?
+    #[must_use]
+    pub fn contains(&self, at: (u32, u32)) -> bool {
+        self.from <= at && at <= self.to
+    }
+}
+
 /// Facts of one parsed source file. Immutable after [`ParsedFile::parse`].
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFile {
@@ -414,6 +525,10 @@ pub struct ParsedFile {
     pub fields: Vec<FieldInfo>,
     /// Item-level `struct`, `enum` and `type` definitions.
     pub types: Vec<TypeDef>,
+    /// Documentable items (consts, statics, functions, types, traits, modules) with their docs.
+    pub items: Vec<ItemDoc>,
+    /// Spans in which numeric literals are exempt from magic-number rules, each with its reason.
+    pub literal_exempt: Vec<LiteralExempt>,
     /// The parse error, if `verus_syn` rejected the file (`line:col: message`).
     pub parse_error: Option<String>,
 }
@@ -436,6 +551,48 @@ fn pos(span: Span) -> (u32, u32) {
 
 fn end_line(span: Span) -> u32 {
     u32::try_from(span.end().line).unwrap_or(u32::MAX)
+}
+
+/// Position `(line, col)` of a span's last character, 1-based like [`pos`].
+fn last_pos(span: Span) -> (u32, u32) {
+    let e = span.end();
+    (
+        u32::try_from(e.line).unwrap_or(u32::MAX),
+        u32::try_from(e.column.max(1)).unwrap_or(u32::MAX),
+    )
+}
+
+/// The text of an item's `#[doc = ".."]` attributes, joined by newlines.
+fn doc_text(attrs: &[verus_syn::Attribute]) -> Option<String> {
+    let lines: Vec<String> = attrs
+        .iter()
+        .filter(|a| a.path().is_ident("doc"))
+        .filter_map(|a| match &a.meta {
+            verus_syn::Meta::NameValue(nv) => match &nv.value {
+                verus_syn::Expr::Lit(verus_syn::ExprLit {
+                    lit: verus_syn::Lit::Str(s),
+                    ..
+                }) => Some(s.value()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// The open and close positions of a macro's delimiters.
+fn macro_delims(m: &verus_syn::Macro) -> ((u32, u32), (u32, u32)) {
+    let d = match &m.delimiter {
+        verus_syn::MacroDelimiter::Paren(p) => p.span,
+        verus_syn::MacroDelimiter::Brace(b) => b.span,
+        verus_syn::MacroDelimiter::Bracket(b) => b.span,
+    };
+    (pos(d.open()), last_pos(d.close()))
 }
 
 /// Is this bracket group the body of a doc attribute (`#[doc = ".."]`, a lexed doc comment)?
@@ -864,6 +1021,34 @@ impl Collector {
         }
     }
 
+    /// Record a documentable item.
+    fn record_item(
+        &mut self,
+        kind: ItemKind,
+        ident: &proc_macro2::Ident,
+        attrs: &[verus_syn::Attribute],
+        public: bool,
+    ) {
+        let (line, col) = pos(ident.span());
+        self.out.items.push(ItemDoc {
+            kind,
+            name: ident.to_string(),
+            public,
+            doc: doc_text(attrs),
+            line,
+            col,
+        });
+    }
+
+    /// Record a `const` or `static` item's exempt span: from its keyword to its last token.
+    fn exempt_item(&mut self, why: ExemptReason, keyword: Span, end: Span) {
+        self.out.literal_exempt.push(LiteralExempt {
+            from: pos(keyword),
+            to: last_pos(end),
+            why,
+        });
+    }
+
     /// Record a `#[cfg(test)]` item from its first attribute to `end` (its last token).
     fn test_item(&mut self, attrs: &[verus_syn::Attribute], end: impl FnOnce() -> Span) {
         if is_cfg_test(attrs)
@@ -911,6 +1096,7 @@ impl<'ast> Visit<'ast> for Collector {
             Some(&*i.block)
         };
         self.record_fn(end, &i.sig, body, &i.attrs, is_pub(&i.vis));
+        self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, is_pub(&i.vis));
         let saved = self.enter_fn(&i.sig);
         visit::visit_item_fn(self, i);
         self.func = saved;
@@ -920,6 +1106,7 @@ impl<'ast> Visit<'ast> for Collector {
         let end = i.block.brace_token.span.close();
         self.test_item(&i.attrs, || end);
         self.record_fn(end, &i.sig, Some(&i.block), &i.attrs, is_pub(&i.vis));
+        self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, is_pub(&i.vis));
         let saved = self.enter_fn(&i.sig);
         visit::visit_impl_item_fn(self, i);
         self.func = saved;
@@ -933,6 +1120,7 @@ impl<'ast> Visit<'ast> for Collector {
             .or_else(|| i.semi_token.map(|t| t.span))
             .unwrap_or_else(|| i.sig.ident.span());
         self.record_fn(end, &i.sig, i.default.as_ref(), &i.attrs, true);
+        self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, true);
         let saved = self.enter_fn(&i.sig);
         visit::visit_trait_item_fn(self, i);
         self.func = saved;
@@ -954,6 +1142,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_trait(&mut self, i: &'ast verus_syn::ItemTrait) {
+        self.record_item(ItemKind::Trait, &i.ident, &i.attrs, is_pub(&i.vis));
         let saved = self.impl_ctx.take();
         let saved_trait = std::mem::replace(&mut self.in_trait, true);
         visit::visit_item_trait(self, i);
@@ -972,6 +1161,7 @@ impl<'ast> Visit<'ast> for Collector {
             }
             _ => None,
         };
+        self.record_item(ItemKind::Struct, &i.ident, &i.attrs, public);
         let (line, col) = pos(i.ident.span());
         self.out.types.push(TypeDef {
             kind: TypeKind::Struct,
@@ -1082,6 +1272,7 @@ impl<'ast> Visit<'ast> for Collector {
                 |c| c.0.span.close(),
             )
         });
+        self.record_item(ItemKind::Mod, &i.ident, &i.attrs, is_pub(&i.vis));
         let (line, col) = pos(i.mod_token.span);
         self.out.mods.push(ModDecl {
             name: i.ident.to_string(),
@@ -1103,6 +1294,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_enum(&mut self, i: &'ast verus_syn::ItemEnum) {
+        self.record_item(ItemKind::Enum, &i.ident, &i.attrs, is_pub(&i.vis));
         let (line, col) = pos(i.ident.span());
         self.out.types.push(TypeDef {
             kind: TypeKind::Enum,
@@ -1116,6 +1308,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_type(&mut self, i: &'ast verus_syn::ItemType) {
+        self.record_item(ItemKind::Type, &i.ident, &i.attrs, is_pub(&i.vis));
         let (line, col) = pos(i.ident.span());
         self.out.types.push(TypeDef {
             kind: TypeKind::Alias,
@@ -1136,6 +1329,79 @@ impl<'ast> Visit<'ast> for Collector {
         visit::visit_item_type(self, i);
     }
 
+    fn visit_item_const(&mut self, i: &'ast verus_syn::ItemConst) {
+        let end = i
+            .semi_token
+            .map(|t| t.span)
+            .or_else(|| i.block.as_ref().map(|b| b.brace_token.span.close()))
+            .unwrap_or_else(|| i.ident.span());
+        self.test_item(&i.attrs, || end);
+        self.record_item(ItemKind::Const, &i.ident, &i.attrs, is_pub(&i.vis));
+        self.exempt_item(ExemptReason::ConstItem, i.const_token.span, end);
+        visit::visit_item_const(self, i);
+    }
+
+    fn visit_impl_item_const(&mut self, i: &'ast verus_syn::ImplItemConst) {
+        let end = i
+            .semi_token
+            .map(|t| t.span)
+            .or_else(|| i.block.as_ref().map(|b| b.brace_token.span.close()))
+            .unwrap_or_else(|| i.ident.span());
+        self.test_item(&i.attrs, || end);
+        self.record_item(ItemKind::Const, &i.ident, &i.attrs, is_pub(&i.vis));
+        self.exempt_item(ExemptReason::ConstItem, i.const_token.span, end);
+        visit::visit_impl_item_const(self, i);
+    }
+
+    fn visit_trait_item_const(&mut self, i: &'ast verus_syn::TraitItemConst) {
+        self.record_item(ItemKind::Const, &i.ident, &i.attrs, true);
+        self.exempt_item(
+            ExemptReason::ConstItem,
+            i.const_token.span,
+            i.semi_token.span,
+        );
+        visit::visit_trait_item_const(self, i);
+    }
+
+    fn visit_item_static(&mut self, i: &'ast verus_syn::ItemStatic) {
+        let end = i
+            .semi_token
+            .map(|t| t.span)
+            .or_else(|| i.block.as_ref().map(|b| b.brace_token.span.close()))
+            .unwrap_or_else(|| i.ident.span());
+        self.test_item(&i.attrs, || end);
+        self.record_item(ItemKind::Static, &i.ident, &i.attrs, is_pub(&i.vis));
+        self.exempt_item(ExemptReason::StaticItem, i.static_token.span, end);
+        visit::visit_item_static(self, i);
+    }
+
+    fn visit_expr_binary(&mut self, e: &'ast verus_syn::ExprBinary) {
+        if matches!(
+            e.op,
+            verus_syn::BinOp::Shl(_)
+                | verus_syn::BinOp::Shr(_)
+                | verus_syn::BinOp::ShlAssign(_)
+                | verus_syn::BinOp::ShrAssign(_)
+        ) {
+            let span = e.right.span();
+            self.out.literal_exempt.push(LiteralExempt {
+                from: pos(span),
+                to: last_pos(span),
+                why: ExemptReason::ShiftOperand,
+            });
+        }
+        visit::visit_expr_binary(self, e);
+    }
+
+    fn visit_expr_method_call(&mut self, e: &'ast verus_syn::ExprMethodCall) {
+        self.out.literal_exempt.push(LiteralExempt {
+            from: pos(e.paren_token.span.open()),
+            to: last_pos(e.paren_token.span.close()),
+            why: ExemptReason::MethodArgs(e.method.to_string()),
+        });
+        visit::visit_expr_method_call(self, e);
+    }
+
     fn visit_attribute(&mut self, a: &'ast verus_syn::Attribute) {
         let (line, col) = pos(a.pound_token.span);
         let mut arg_idents = Vec::new();
@@ -1150,6 +1416,11 @@ impl<'ast> Visit<'ast> for Collector {
             }
             verus_syn::Meta::Path(_) => String::new(),
         };
+        self.out.literal_exempt.push(LiteralExempt {
+            from: (line, col),
+            to: last_pos(a.bracket_token.span.close()),
+            why: ExemptReason::Attribute,
+        });
         self.out.attrs.push(AttrInfo {
             path: path_string(a.path()),
             arg_idents,
@@ -1201,6 +1472,12 @@ impl<'ast> Visit<'ast> for Collector {
             name: name.clone(),
             line,
             col,
+        });
+        let (from, to) = macro_delims(m);
+        self.out.literal_exempt.push(LiteralExempt {
+            from,
+            to,
+            why: ExemptReason::MacroBody(name.clone()),
         });
         if name == "verus" {
             // A top-level body was taken out before parsing (empty here) and is parsed by
@@ -1284,6 +1561,7 @@ impl ParsedFile {
         out.arms.sort_by_key(|a| (a.line, a.col));
         out.closures.sort_by_key(|c| (c.line, c.col));
         out.reveal_targets.sort_by_key(|r| (r.line, r.col));
+        out.items.sort_by_key(|i| (i.line, i.col));
         out.non_test_lines = if is_test_file {
             0
         } else {
