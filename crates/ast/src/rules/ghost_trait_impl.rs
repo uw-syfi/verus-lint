@@ -33,10 +33,9 @@
 
 use crate::diag::Diagnostic;
 use crate::parse::{ParsedFile, TraitImplInfo};
-use crate::registry::{AstRule, Scope, params};
+use crate::registry::{AstRule, Scope};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Rule id.
@@ -45,18 +44,16 @@ pub const ID: &str = "ghost_trait_impl";
 pub const SUMMARY: &str =
     "an impl of a trait with ghost items is in a verified crate and supplies them";
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Params {}
-
 struct Rule;
 
-/// Build the rule.
+/// Build the rule. It takes no parameters.
 ///
 /// # Errors
-/// Unknown or malformed parameters.
+/// Any parameter.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    let _: Params = params(ID, t)?;
+    if let Some(k) = t.keys().next() {
+        anyhow::bail!("rule `{ID}`: unknown parameter `{k}` (the rule takes none)");
+    }
     Ok(Box::new(Rule))
 }
 
@@ -449,6 +446,13 @@ mod tests {
             ),
         ];
         assert_eq!(lines(&files), Vec::<(String, u32)>::new());
+    }
+
+    #[test]
+    fn parameters_are_refused() {
+        let files = [TRAIT_CRATE, TRAIT_SRC];
+        let e = check_snippet("ghost_trait_impl", "allow = []", &files).unwrap_err();
+        assert!(e.to_string().contains("unknown parameter `allow`"), "{e}");
     }
 
     #[test]
