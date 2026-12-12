@@ -11,7 +11,9 @@
 //! The rule indexes every trait with ghost items and no default for them in a verified crate,
 //! then judges each `impl Trait for Type` in the in-scope files whose crate is that crate or
 //! depends on it (directly or transitively, through `[dependencies]` and
-//! `[target.*.dependencies]`; a trait is matched by its last path identifier):
+//! `[target.*.dependencies]`; a trait is matched by its last path identifier, and an impl path
+//! that is a bare name, or starts with `crate::`, `self::` or `super::`, names the crate's own
+//! trait when the crate declares one of that name):
 //!
 //! * in a crate that is not verified, the impl is refused: its crate compiles as plain Rust, so
 //!   none of the ghost items can be supplied, `verus!` erases them too;
@@ -199,6 +201,13 @@ fn finding(
     Diagnostic::at(&f.path, imp.line, imp.col, msg).help(help)
 }
 
+/// Does the impl's trait path start with another crate's name (`dep::Trait`), not `crate::`,
+/// `self::` or `super::` or a bare name? A bare name may be shadowed by the crate's own trait.
+fn names_other_crate(path: &str) -> bool {
+    path.split_once("::")
+        .is_some_and(|(first, _)| !matches!(first, "crate" | "self" | "super" | ""))
+}
+
 impl AstRule for Rule {
     fn id(&self) -> &'static str {
         ID
@@ -228,6 +237,18 @@ impl AstRule for Rule {
                     .push((ci, &f.path, t.line, &t.ghost_required));
             }
         }
+        // Every trait name each crate declares: an unqualified impl path names the crate's own trait.
+        let mut local: BTreeSet<(usize, &str)> = BTreeSet::new();
+        for f in &ctx.ws.files {
+            if let Some(ci) = f.crate_index {
+                local.extend(
+                    f.traits
+                        .iter()
+                        .filter(|t| !f.is_test_line(t.line))
+                        .map(|t| (ci, t.name.as_str())),
+                );
+            }
+        }
         // `cargo verus build` compiles no test code: skip modules a parent gates on `cfg(test)`.
         let test_modules = ctx.ws.cfg_test_module_files();
         for f in ctx.files() {
@@ -239,8 +260,10 @@ impl AstRule for Rule {
                 let Some(traits) = ghost.get(imp.trait_name.as_str()) else {
                     continue;
                 };
+                let own_only = local.contains(&(ci, imp.trait_name.as_str()))
+                    && !names_other_crate(&imp.trait_path);
                 let found = traits.iter().find_map(|&(tc, tf, tl, req)| {
-                    if !reach[ci].contains(&tc) {
+                    if !reach[ci].contains(&tc) || (own_only && tc != ci) {
                         return None;
                     }
                     let missing: Vec<&str> = req
@@ -302,7 +325,8 @@ mod tests {
                 "u/src/lib.rs",
                 "use t::Dev;\nstruct D;\nimpl t::Dev for D {\n    fn run(&mut self) -> u64 { 0 }\n}\n\
                  impl t::Plain for D { fn run(&self) {} }\n\
-                 impl t::CfgGhost for D { fn plain_only(&self) {} }\n",
+                 impl t::CfgGhost for D { fn plain_only(&self) {} }\n\
+                 trait Dev {}\nimpl t::Dev for u8 { fn run(&mut self) -> u64 { 0 } }\n",
             ),
         ];
         let d = check_snippet("ghost_trait_impl", "", &files).unwrap();
@@ -314,7 +338,8 @@ mod tests {
             got,
             [
                 ("u/src/lib.rs".to_string(), 3),
-                ("u/src/lib.rs".to_string(), 7)
+                ("u/src/lib.rs".to_string(), 7),
+                ("u/src/lib.rs".to_string(), 9)
             ],
             "{d:#?}"
         );
@@ -385,6 +410,16 @@ mod tests {
                 "v/src/lib.rs",
                 "verus! {\nstruct D;\nimpl t::Dev for D {\n    spec fn code(&self) -> int { 0 }\n    fn run(&mut self) -> (r: u64) { 0 }\n}\n}\n\
                  impl t::CfgGhost for D {\n    #[cfg(verus_keep_ghost)]\n    fn ghost_only(&self) {}\n    fn plain_only(&self) {}\n}\n",
+            ),
+            // A crate that depends on `t` but implements its own `Dev` (a bare or `crate::` path).
+            (
+                "s/Cargo.toml",
+                "[package]\nname = \"s\"\n[dependencies]\nt = { path = \"../t\" }\n",
+            ),
+            (
+                "s/src/lib.rs",
+                "pub trait Dev { fn run(&mut self) -> u64; }\nstruct D;\nimpl Dev for D { fn run(&mut self) -> u64 { 0 } }\n\
+                 impl crate::Dev for u8 { fn run(&mut self) -> u64 { 0 } }\n",
             ),
             // A crate that does not depend on `t`: its `Dev` is another trait.
             ("w/Cargo.toml", "[package]\nname = \"w\"\n"),
