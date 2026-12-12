@@ -4,6 +4,9 @@
 //! * `patterns`: types, where `_` stands for any one type argument (`ISet<int>`, `Map<int, _>`).
 //! * `public_only`: only public functions and fields (default true).
 //! * `fields`: also judge named struct fields (default true).
+//! * `names`: judge only parameters and fields with one of these names (default: every one). A name may start
+//!   or end with `*` to match any prefix or suffix (`*_id`). Use it for a raw type that is wrong only in some roles,
+//!   such as an integer that names an id (`slot: usize`) while an integer length stays fine.
 //! * `help`: what to use instead.
 //!
 //! ```toml
@@ -11,6 +14,13 @@
 //! kind = "forbid_type_pattern"
 //! patterns = ["Map<int, _>"]
 //! help = "use the address newtype"
+//!
+//! [ast.rules.raw-id-param]
+//! kind = "forbid_type_pattern"
+//! patterns = ["u32", "u64", "usize"]
+//! names = ["slot", "group", "*_id"]
+//! fields = false
+//! help = "use the id newtype"
 //! ```
 
 use crate::diag::Diagnostic;
@@ -37,6 +47,8 @@ struct Params {
     public_only: bool,
     #[serde(default = "yes")]
     fields: bool,
+    #[serde(default)]
+    names: Vec<String>,
     help: Option<String>,
 }
 
@@ -60,6 +72,25 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .map(|s| s.split_whitespace().collect())
         .collect();
     Ok(Box::new(Rule { p, pats }))
+}
+
+/// Does `name` match name pattern `pat` (exact, or `*` at either end standing for any prefix or suffix)?
+#[must_use]
+pub fn name_matches(name: &str, pat: &str) -> bool {
+    match (pat.strip_prefix('*'), pat.strip_suffix('*')) {
+        (Some(rest), _) if rest.ends_with('*') => name.contains(&rest[..rest.len() - 1]),
+        (Some(suffix), _) => name.ends_with(suffix),
+        (None, Some(prefix)) => name.starts_with(prefix),
+        (None, None) => name == pat,
+    }
+}
+
+impl Rule {
+    /// Is a parameter or field named `name` (`None`: not a plain identifier) judged?
+    fn judges(&self, name: Option<&str>) -> bool {
+        self.p.names.is_empty()
+            || name.is_some_and(|n| self.p.names.iter().any(|p| name_matches(n, p)))
+    }
 }
 
 /// Does compact type text `ty` contain compact pattern `pat`, `_` matching one balanced type?
@@ -130,7 +161,11 @@ impl AstRule for Rule {
             }
         };
         for func in f.fns.iter().filter(|x| !self.p.public_only || x.public) {
-            for p in &func.params {
+            for p in func
+                .params
+                .iter()
+                .filter(|p| self.judges(p.name.as_deref()))
+            {
                 hit(
                     p.line,
                     p.col,
@@ -138,7 +173,7 @@ impl AstRule for Rule {
                     format!("the signature of `{}`", func.name),
                 );
             }
-            if !func.output.is_empty() {
+            if !func.output.is_empty() && self.p.names.is_empty() {
                 hit(
                     func.line,
                     func.col,
@@ -148,7 +183,11 @@ impl AstRule for Rule {
             }
         }
         if self.p.fields {
-            for fl in f.fields.iter().filter(|x| !self.p.public_only || x.public) {
+            for fl in f
+                .fields
+                .iter()
+                .filter(|x| (!self.p.public_only || x.public) && self.judges(Some(&x.name)))
+            {
                 hit(
                     fl.line,
                     fl.col,
@@ -162,7 +201,7 @@ impl AstRule for Rule {
 
 #[cfg(test)]
 mod tests {
-    use super::type_matches;
+    use super::{name_matches, type_matches};
     use crate::check_snippet;
 
     #[test]
@@ -173,6 +212,41 @@ mod tests {
         assert!(!type_matches("Map<nat,bool>", "Map<int,_>"));
         assert!(!type_matches("MyMap<int,bool>", "Map<int,_>"));
         assert!(!type_matches("ISet<integer>", "ISet<int>"));
+    }
+
+    #[test]
+    fn names() {
+        assert!(name_matches("slot", "slot"));
+        assert!(!name_matches("slots", "slot"));
+        assert!(name_matches("seg_id", "*_id"));
+        assert!(!name_matches("id_of", "*_id"));
+        assert!(name_matches("slot_ix", "slot*"));
+        assert!(name_matches("my_slot_ix", "*slot*"));
+    }
+
+    #[test]
+    fn names_select_the_judged_parameters_and_fields() {
+        let src = "verus! {\n\
+            pub fn begin(slot: usize, len: usize, req_id: u64) {}\n\
+            pub fn ok(slot: SlotIx, n: usize) -> usize { n }\n\
+            pub struct S {\n  pub group: u32,\n  pub count: u32,\n}\n}\n";
+        let d = check_snippet(
+            "forbid_type_pattern",
+            "patterns = [\"u32\", \"u64\", \"usize\"]\nnames = [\"slot\", \"group\", \"*_id\"]",
+            &[("src/lib.rs", src)],
+        )
+        .unwrap();
+        let got: Vec<_> = d.iter().map(|d| (d.line, d.message.clone())).collect();
+        assert_eq!(got.len(), 3, "{d:#?}");
+        assert!(
+            got[0].1.contains("`usize` in the signature of `begin`"),
+            "{d:#?}"
+        );
+        assert!(
+            got[1].1.contains("`u64` in the signature of `begin`"),
+            "{d:#?}"
+        );
+        assert!(got[2].1.contains("field `S::group`"), "{d:#?}");
     }
 
     #[test]

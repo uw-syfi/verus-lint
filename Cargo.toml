@@ -1,6 +1,6 @@
 [package]
 name = "verus-lint"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 description = "Lint and analysis for Verus codebases, from Verus VIR logs and verification reports"
@@ -19,7 +19,7 @@ duckdb = { version = "1.10506.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 toml = "1.1.6"
-verus-lint-ast = { version = "0.4.1", path = "crates/ast" }
+verus-lint-ast = { version = "0.4.2", path = "crates/ast" }
 
 [lints]
 workspace = true
