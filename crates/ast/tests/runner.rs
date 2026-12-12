@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::Path;
-use verus_lint_ast::{AstConfig, Level, RuleRegistry, RunOptions, Workspace, run};
+use verus_lint_ast::{AstConfig, Diagnostic, Level, RuleRegistry, RunOptions, Workspace, run};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
@@ -242,7 +242,7 @@ fn unused_exclude_run(flag: bool, split: bool, changed: Option<Vec<String>>) -> 
         changed,
     };
     let r = run(&ws, &cfg, &RuleRegistry::with_builtins(), &opts).unwrap();
-    r.diagnostics.iter().map(|d| d.render()).collect()
+    r.diagnostics.iter().map(Diagnostic::render).collect()
 }
 
 #[test]
