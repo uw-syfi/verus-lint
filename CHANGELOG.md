@@ -14,7 +14,8 @@
   The rule matches an impl to a trait by the trait's last path identifier,
   only when the impl's crate is the trait's crate or reaches it through
   `[dependencies]` or `[target.*.dependencies]` (renames and
-  `workspace = true` resolved). Files declared by a parent's
+  `workspace = true` resolved); a bare or `crate::` impl path names the
+  crate's own trait when it declares one of that name. Files declared by a parent's
   `#[cfg(test)] mod name;` are skipped.
 - Parsed facts gain trait definitions with their ghost items
   (`ParsedFile::traits`, `TraitInfo`) and trait impls with the items they
