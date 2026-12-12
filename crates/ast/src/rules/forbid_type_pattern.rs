@@ -224,6 +224,31 @@ mod tests {
         assert!(name_matches("my_slot_ix", "*slot*"));
     }
 
+    /// A file reached only through `#[cfg(test)] mod name;` is test code: skipped like a
+    /// `test_files` match. Negative control: the same shape in a non-test file of the same
+    /// crate still fires.
+    #[test]
+    fn out_of_line_cfg_test_module_is_test_code() {
+        let lib = "#[cfg(test)]\nmod live_tests;\nmod live;\n";
+        let live = "pub fn run() -> Vec<Vec<f32>> { Vec::new() }\n";
+        let tests = "pub fn run() -> Vec<Vec<f32>> { Vec::new() }\n";
+        let d = check_snippet(
+            "forbid_type_pattern",
+            "patterns = [\"Vec<Vec<_>>\"]",
+            &[
+                ("src/lib.rs", lib),
+                ("src/live.rs", live),
+                ("src/live_tests.rs", tests),
+            ],
+        )
+        .unwrap();
+        let files: Vec<_> = d
+            .iter()
+            .map(|d| d.file.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(files, vec!["src/live.rs".to_string()], "{d:#?}");
+    }
+
     #[test]
     fn names_select_the_judged_parameters_and_fields() {
         let src = "verus! {\n\
