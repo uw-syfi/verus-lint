@@ -284,6 +284,9 @@ impl AstRule for Rule {
 
 #[cfg(test)]
 mod tests {
+    /// No finding.
+    const NONE: [u32; 0] = [];
+
     use super::Magnitude::{Float, Int};
     use super::magnitude;
     use crate::check_snippet;
@@ -428,7 +431,7 @@ exempt_macros = ["bind_kernel"]"#;
         let src = "const PAGE: usize = 4096;\nstatic TABLE: [u8; 32] = [0; 32];\n\
                    struct S;\nimpl S {\n    const W: u32 = 64;\n}\ntrait T {\n    const D: u32 = 100;\n}\n\
                    verus! {\n    spec const K: nat = 1000;\n}\n";
-        assert!(lines("", src).is_empty());
+        assert_eq!(lines("", src), NONE);
     }
 
     #[test]
@@ -438,19 +441,19 @@ exempt_macros = ["bind_kernel"]"#;
 
     #[test]
     fn attributes_are_exempt() {
-        assert!(
+        assert_eq!(
             lines(
                 "",
                 "#[verifier::rlimit(20)]\n#[repr(align(64))]\nfn f() {}\n"
-            )
-            .is_empty()
+            ),
+            NONE
         );
     }
 
     #[test]
     fn shift_amounts_are_exempt() {
         let src = "fn f(mut x: u64) -> u64 {\n    x <<= 20;\n    x >>= 32;\n    (x << 48) | (x >> (64 - 1))\n}\n";
-        assert!(lines("", src).is_empty());
+        assert_eq!(lines("", src), NONE);
     }
 
     #[test]
@@ -477,7 +480,7 @@ exempt_macros = ["bind_kernel"]"#;
 
     #[test]
     fn shift_inside_a_macro_body_is_exempt() {
-        assert!(lines("", "fn f(x: u64) { assert!(x >> 32 == 0); }\n").is_empty());
+        assert_eq!(lines("", "fn f(x: u64) { assert!(x >> 32 == 0); }\n"), NONE);
     }
 
     #[test]
@@ -488,7 +491,13 @@ exempt_macros = ["bind_kernel"]"#;
 
     #[test]
     fn strings_chars_and_bytes_are_not_numbers() {
-        assert!(lines("", "fn f() -> (&'static str, char, u8, &'static [u8]) { (\"4096\", 'x', b'H', b\"HTTP\") }\n").is_empty());
+        assert_eq!(
+            lines(
+                "",
+                "fn f() -> (&'static str, char, u8, &'static [u8]) { (\"4096\", 'x', b'H', b\"HTTP\") }\n"
+            ),
+            NONE
+        );
     }
 
     #[test]
@@ -502,7 +511,7 @@ exempt_macros = ["bind_kernel"]"#;
     #[test]
     fn cfg_test_associated_types_are_not_judged() {
         let src = "trait V {\n    #[cfg(test)]\n    type A: Bound<[u8; 64]>;\n}\nstruct S;\nimpl V for S {\n    #[cfg(test)]\n    type A = [u8; 64];\n}\n";
-        assert!(lines("", src).is_empty(), "{:?}", lines("", src));
+        assert_eq!(lines("", src), NONE, "{:?}", lines("", src));
         assert_eq!(lines("tests = true", src), [3, 8]);
     }
 
@@ -511,14 +520,14 @@ exempt_macros = ["bind_kernel"]"#;
         let src = "#[cfg(test)]\nstruct S([u8; 64]);\n#[cfg(test)]\nenum E { A = 100 }\n#[cfg(test)]\ntype T = [u8; 32];\n\
                    #[cfg(test)]\ntrait Tr { fn f() -> u64 { 4096 } }\ntrait U {\n    #[cfg(test)]\n    fn g() -> u64 { 4096 }\n}\n\
                    #[cfg(test)]\nverus! {\n    spec fn h() -> nat { 4096 }\n}\n#[cfg(test)]\nmacro_rules! m { () => { 4096 } }\n";
-        assert!(lines("", src).is_empty(), "{:?}", lines("", src));
+        assert_eq!(lines("", src), NONE, "{:?}", lines("", src));
         assert_eq!(lines("tests = true", src).len(), 7);
     }
 
     #[test]
     fn test_code_is_not_judged() {
         let src = "#[cfg(test)]\nmod tests {\n    fn t() -> u64 { 4096 }\n}\n";
-        assert!(lines("", src).is_empty());
+        assert_eq!(lines("", src), NONE);
         assert_eq!(lines("tests = true", src), [3]);
     }
 

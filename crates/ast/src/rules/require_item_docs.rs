@@ -139,6 +139,9 @@ impl AstRule for Rule {
 
 #[cfg(test)]
 mod tests {
+    /// No finding.
+    const NONE: [u32; 0] = [];
+
     use crate::check_snippet;
 
     const CONSTS: &str = r#"items = ["const", "static"]"#;
@@ -168,12 +171,12 @@ mod tests {
     #[test]
     fn non_ascii_names_and_docs_are_compared_by_letters() {
         assert_eq!(lines(CONSTS, "/// Ölpreis.\nconst ÖLPREIS: u8 = 1;\n"), [2]);
-        assert!(
+        assert_eq!(
             lines(
                 CONSTS,
                 "/// Ölpreis je Liter, in Cent.\nconst ÖLPREIS: u8 = 1;\n"
-            )
-            .is_empty()
+            ),
+            NONE
         );
     }
 
@@ -202,12 +205,12 @@ public_only = true"#;
 
     #[test]
     fn doc_with_more_than_the_name_passes() {
-        assert!(
+        assert_eq!(
             lines(
                 CONSTS,
                 "/// Max pages per sequence.\nconst MAX_PAGES: u64 = 4096;\n"
-            )
-            .is_empty()
+            ),
+            NONE
         );
     }
 
@@ -232,13 +235,16 @@ public_only = true"#;
     #[test]
     fn doc_hidden_is_no_text() {
         assert_eq!(lines(CONSTS, "#[doc(hidden)]\npub const A: u8 = 1;\n"), [2]);
-        assert!(lines(CONSTS, "#[doc = \"The answer.\"]\npub const A: u8 = 1;\n").is_empty());
+        assert_eq!(
+            lines(CONSTS, "#[doc = \"The answer.\"]\npub const A: u8 = 1;\n"),
+            NONE
+        );
     }
 
     #[test]
     fn unlisted_kinds_are_not_judged() {
         let src = "fn f() {}\nstruct S;\n/// Width of a row, in words.\nconst W: u8 = 1;\n";
-        assert!(lines(CONSTS, src).is_empty());
+        assert_eq!(lines(CONSTS, src), NONE);
         assert_eq!(lines(r#"items = ["fn", "struct"]"#, src), [1, 2]);
     }
 
@@ -247,7 +253,7 @@ public_only = true"#;
         let src = "#[cfg(test)]\nmod tests {\n    const K: u8 = 1;\n}\n#[cfg(test)]\nconst L: u8 = 2;\n\
                    #[cfg(test)]\nverus! {\n    spec const M: nat = 3;\n}\n#[cfg(test)]\nstruct S;\n\
                    trait T {\n    #[cfg(test)]\n    const N: u8 = 4;\n}\n";
-        assert!(lines(r#"items = ["const", "static", "struct"]"#, src).is_empty());
+        assert_eq!(lines(r#"items = ["const", "static", "struct"]"#, src), NONE);
     }
 
     #[test]
