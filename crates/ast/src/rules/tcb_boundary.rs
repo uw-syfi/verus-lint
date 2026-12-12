@@ -825,4 +825,40 @@ mod tests {
         );
         assert!(e.is_err());
     }
+
+    #[test]
+    fn directory_ledger_tags_in_out_of_line_test_modules() {
+        // A file compiled only under `#[cfg(test)] mod x;` is test code (0.5.3); with `tests = true`
+        // its tags still resolve against the directory ledger's row files.
+        let lib = "#[cfg(test)]\nmod x;\npub fn f() {}\n";
+        let tagged =
+            |r: &str| format!("// Trust row `{r}`\n#[verifier::external_body]\nfn mint() {{}}\n");
+        let alloc_row = "| Row | File |\n| --- | --- |\n| `alloc` | x |\n";
+        let cfg = "tests = true\nrequire_tag = { patterns = [\"external_body\"], tag = \"Trust row `{row}`\", ledger = \"T.d\" }";
+        let run = |cfg: &str, x: &str| {
+            check_snippet(
+                "tcb_boundary",
+                cfg,
+                &[
+                    ("T.d/alloc.md", alloc_row),
+                    ("a/src/lib.rs", lib),
+                    ("a/src/x.rs", x),
+                ],
+            )
+            .unwrap()
+        };
+        let d = run(cfg, &tagged("alloc"));
+        assert!(d.is_empty(), "{d:#?}");
+        // Negative control: a row with no file is refused inside the test module too.
+        let d = run(cfg, &tagged("nope"));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].file.as_deref(), Some("a/src/x.rs"), "{d:#?}");
+        assert!(
+            d[0].help.as_deref().unwrap_or("").contains("T.d/nope.md"),
+            "{d:#?}"
+        );
+        // Without `tests = true` the test module is not judged at all.
+        let d = run(&cfg.replace("tests = true\n", ""), &tagged("nope"));
+        assert!(d.is_empty(), "{d:#?}");
+    }
 }

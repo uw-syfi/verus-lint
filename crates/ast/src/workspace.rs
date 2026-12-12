@@ -182,14 +182,16 @@ impl Workspace {
                 crates[ci].files.push(i);
             }
         }
-        Ok(Self {
+        let mut ws = Self {
             root,
             crates,
             files,
             virtual_files: BTreeMap::new(),
             test_files: tests,
             ledgers: Mutex::default(),
-        })
+        };
+        ws.mark_cfg_test_module_files();
+        Ok(ws)
     }
 
     /// Build an in-memory workspace from `(path, contents)` pairs. `.rs` files are parsed; a
@@ -266,14 +268,33 @@ impl Workspace {
             }
             parsed.push(f);
         }
-        Ok(Self {
+        let mut ws = Self {
             root: PathBuf::new(),
             crates,
             files: parsed,
             virtual_files,
             test_files: tests,
             ledgers: Mutex::default(),
-        })
+        };
+        ws.mark_cfg_test_module_files();
+        Ok(ws)
+    }
+
+    /// A file compiled only under `#[cfg(test)] mod name;` is test code as a whole, exactly like a
+    /// `test_files` match: every rule that skips test code skips it, and its lines are not counted
+    /// as non-test lines.
+    fn mark_cfg_test_module_files(&mut self) {
+        let tests: BTreeSet<String> = self
+            .cfg_test_module_files()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for f in &mut self.files {
+            if tests.contains(&f.path) {
+                f.is_test_file = true;
+                f.non_test_lines = 0;
+            }
+        }
     }
 
     /// Files compiled only for tests because a parent file declares them with
