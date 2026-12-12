@@ -11,6 +11,7 @@
 //! exclude = []                         # files it never sees
 //! tests = false                        # also judge test code (default false)
 //! overridable = false                  # honor `// verus-lint: allow(<id>): <reason>` (default false)
+//! report_unused_exclude = false        # report each `exclude` entry that keeps out no finding (default false)
 //! # any other key is the rule's own parameter
 //! ```
 //!
@@ -78,6 +79,13 @@ pub struct RuleInstanceCfg {
     /// `// verus-lint: allow(<instance id or rule>): <reason>`. Default: no override.
     #[serde(default)]
     pub overridable: bool,
+    /// Report each `exclude` entry that keeps out no finding: an allowlist that only shrinks.
+    /// An entry counts as used when the instance, run with `exclude` ignored, reports at least one
+    /// finding (after allow comments and the test-code policy) in a file the entry matches; a glob
+    /// is used when it keeps out a finding in at least one file. Skipped on `--changed` runs, which
+    /// see only some files. Default: off.
+    #[serde(default)]
+    pub report_unused_exclude: bool,
     /// The file this table came from, set by [`AstConfig::load`] when the config has an
     /// `include`; `None` otherwise. Errors about the instance name it.
     #[serde(skip)]
@@ -111,6 +119,9 @@ pub struct AstConfig {
     /// Rule instances by id.
     #[serde(default)]
     pub rules: BTreeMap<String, RuleInstanceCfg>,
+    /// The main config file, set by [`Self::load`]; `None` for a config parsed from text.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
 }
 
 impl Default for AstConfig {
@@ -120,11 +131,18 @@ impl Default for AstConfig {
             test_files: default_test_files(),
             skip_dirs: Vec::new(),
             rules: BTreeMap::new(),
+            path: None,
         }
     }
 }
 
 impl RuleInstanceCfg {
+    /// The config file this table is in: its `source`, else the main config `main`.
+    #[must_use]
+    pub fn file<'a>(&'a self, main: Option<&'a Path>) -> Option<&'a Path> {
+        self.source.as_deref().or(main)
+    }
+
     /// `[ast.rules.<id>]`, preceded by the file it came from when that is known.
     #[must_use]
     pub fn location(&self, id: &str) -> String {
@@ -249,6 +267,7 @@ impl AstConfig {
             .with_context(|| format!("in {}", path.display()))?;
         let include = include_list(&mut doc).with_context(|| format!("in {}", path.display()))?;
         let mut cfg = Self::from_doc(doc).with_context(|| format!("in {}", path.display()))?;
+        cfg.path = Some(path.to_path_buf());
         if include.is_empty() {
             return Ok(cfg);
         }
