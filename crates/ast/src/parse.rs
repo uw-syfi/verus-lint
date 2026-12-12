@@ -424,6 +424,42 @@ impl ItemKind {
     }
 }
 
+/// One `trait` definition and the items an impl must supply only in a Verus build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitInfo {
+    /// The trait's name.
+    pub name: String,
+    /// Inside a `verus! { }` body.
+    pub in_verus: bool,
+    /// Ghost items without a default: `spec fn` and `proof fn` declarations, and any item
+    /// gated on `cfg(verus_keep_ghost)` (not under `not`). Plain Rust compiles none of them,
+    /// so an impl must supply them only when Verus compiles the trait.
+    pub ghost_required: Vec<String>,
+    /// Line of the trait's name.
+    pub line: u32,
+    /// Column of the trait's name.
+    pub col: u32,
+}
+
+/// One `impl Trait for Type` block (negative impls excluded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitImplInfo {
+    /// The last identifier of the trait path (`Device` in `impl a::Device for X`).
+    pub trait_name: String,
+    /// The trait path as written, tokens joined without spaces (`a::Device<T>`).
+    pub trait_path: String,
+    /// The last identifier of the self type.
+    pub self_type: Option<String>,
+    /// Inside a `verus! { }` body.
+    pub in_verus: bool,
+    /// Names of the functions, constants and types the impl defines.
+    pub items: Vec<String>,
+    /// Line of the `impl` keyword.
+    pub line: u32,
+    /// Column of the `impl` keyword.
+    pub col: u32,
+}
+
 /// A documentable item and its doc comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemDoc {
@@ -527,6 +563,10 @@ pub struct ParsedFile {
     pub types: Vec<TypeDef>,
     /// Documentable items (consts, statics, functions, types, traits, modules) with their docs.
     pub items: Vec<ItemDoc>,
+    /// Trait definitions.
+    pub traits: Vec<TraitInfo>,
+    /// Trait impls.
+    pub trait_impls: Vec<TraitImplInfo>,
     /// Spans in which numeric literals are exempt from magic-number rules, each with its reason.
     pub literal_exempt: Vec<LiteralExempt>,
     /// The parse error, if `verus_syn` rejected the file (`line:col: message`).
@@ -864,6 +904,45 @@ fn is_cfg_test(attrs: &[verus_syn::Attribute]) -> bool {
     })
 }
 
+/// A `#[cfg(..)]` naming `verus_keep_ghost` and no `not`: the item exists only when Verus
+/// compiles the crate.
+fn is_cfg_ghost(attrs: &[verus_syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg")
+            && matches!(&a.meta, verus_syn::Meta::List(l) if {
+                let mut idents = Vec::new();
+                idents_in(l.tokens.clone(), &mut idents);
+                idents.iter().any(|i| i == "verus_keep_ghost") && !idents.iter().any(|i| i == "not")
+            })
+    })
+}
+
+/// The ghost items of a trait an impl must supply ([`TraitInfo::ghost_required`]).
+fn ghost_required(items: &[verus_syn::TraitItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            verus_syn::TraitItem::Fn(f) if f.default.is_none() => {
+                let ghost_mode = matches!(
+                    f.sig.mode,
+                    verus_syn::FnMode::Spec(_)
+                        | verus_syn::FnMode::SpecChecked(_)
+                        | verus_syn::FnMode::Proof(_)
+                        | verus_syn::FnMode::ProofAxiom(_)
+                );
+                (ghost_mode || is_cfg_ghost(&f.attrs)).then(|| f.sig.ident.to_string())
+            }
+            verus_syn::TraitItem::Type(t) if t.default.is_none() && is_cfg_ghost(&t.attrs) => {
+                Some(t.ident.to_string())
+            }
+            verus_syn::TraitItem::Const(c) if c.default.is_none() && is_cfg_ghost(&c.attrs) => {
+                Some(c.ident.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn path_attr(attrs: &[verus_syn::Attribute]) -> Option<String> {
     attrs.iter().find_map(|a| match &a.meta {
         verus_syn::Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
@@ -1141,6 +1220,29 @@ impl<'ast> Visit<'ast> for Collector {
                 .as_ref()
                 .and_then(|t| t.1.segments.last().map(|s| s.ident.to_string())),
         );
+        if let Some((None, path, _)) = &i.trait_
+            && let Some(last) = path.segments.last()
+        {
+            let (line, col) = pos(i.impl_token.span);
+            self.out.trait_impls.push(TraitImplInfo {
+                trait_name: last.ident.to_string(),
+                trait_path: compact(quote_tokens(path)),
+                self_type: ctx.0.clone(),
+                in_verus: self.in_verus,
+                items: i
+                    .items
+                    .iter()
+                    .filter_map(|it| match it {
+                        verus_syn::ImplItem::Fn(f) => Some(f.sig.ident.to_string()),
+                        verus_syn::ImplItem::Const(c) => Some(c.ident.to_string()),
+                        verus_syn::ImplItem::Type(t) => Some(t.ident.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+                line,
+                col,
+            });
+        }
         let saved = self.impl_ctx.replace(ctx);
         let saved_trait = std::mem::replace(&mut self.in_trait, false);
         visit::visit_item_impl(self, i);
@@ -1151,6 +1253,14 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_item_trait(&mut self, i: &'ast verus_syn::ItemTrait) {
         self.test_item(&i.attrs, || i.brace_token.span.close());
         self.record_item(ItemKind::Trait, &i.ident, &i.attrs, is_pub(&i.vis));
+        let (line, col) = pos(i.ident.span());
+        self.out.traits.push(TraitInfo {
+            name: i.ident.to_string(),
+            in_verus: self.in_verus,
+            ghost_required: ghost_required(&i.items),
+            line,
+            col,
+        });
         let saved = self.impl_ctx.take();
         let saved_trait = std::mem::replace(&mut self.in_trait, true);
         let saved_pub = std::mem::replace(&mut self.trait_pub, is_pub(&i.vis));

@@ -7,6 +7,7 @@ pub mod crate_hygiene;
 pub mod forbid_path_in_external_body_ensures;
 pub mod forbid_type_pattern;
 pub mod forbid_use_path;
+pub mod ghost_trait_impl;
 pub mod lint_policy;
 pub mod modes;
 pub mod no_duplicate_pub_type_name;
@@ -28,7 +29,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 20] = [
+    let all: [(&'static str, &'static str, crate::Factory); 21] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -124,6 +125,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             no_magic_literal::ID,
             no_magic_literal::SUMMARY,
             no_magic_literal::factory,
+        ),
+        (
+            ghost_trait_impl::ID,
+            ghost_trait_impl::SUMMARY,
+            ghost_trait_impl::factory,
         ),
     ];
     for (id, summary, factory) in all {

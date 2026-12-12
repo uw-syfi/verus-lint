@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.2
+
+- New built-in rule `ghost_trait_impl` (workspace scope): an impl of a trait
+  with ghost items is in a verified crate and supplies them. `cargo verus`
+  compiles a crate with Verus only when its manifest sets
+  `[package.metadata.verus] verify = true`; every other crate is plain
+  `rustc`. A trait in a verified crate keeps its ghost items (`spec fn` and
+  `proof fn` declarations without a default, and items under
+  `cfg(verus_keep_ghost)`) in that build, so an impl in a crate that is not
+  verified, or an impl outside `verus!` that does not define them, compiles
+  under plain cargo and fails under Verus with E0046 (missing trait items).
+  The rule matches an impl to a trait by the trait's last path identifier,
+  only when the impl's crate is the trait's crate or reaches it through
+  `[dependencies]` or `[target.*.dependencies]` (renames and
+  `workspace = true` resolved); a bare or `crate::` impl path names the
+  crate's own trait when it declares one of that name. Files declared by a parent's
+  `#[cfg(test)] mod name;` are skipped.
+- Parsed facts gain trait definitions with their ghost items
+  (`ParsedFile::traits`, `TraitInfo`) and trait impls with the items they
+  define (`ParsedFile::trait_impls`, `TraitImplInfo`).
+- `Workspace::cfg_test_module_files`: files compiled only for tests through a
+  parent's `#[cfg(test)] mod name;`, and every file under that module.
+- `Workspace::from_memory` keeps each `Cargo.toml` readable as a virtual file.
+
 ## 0.5.1
 
 - New per-instance key `report_unused_exclude = true`: report each `exclude`

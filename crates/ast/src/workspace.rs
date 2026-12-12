@@ -4,7 +4,7 @@ use crate::parse::ParsedFile;
 use anyhow::{Context, Result};
 use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// One crate of the workspace.
@@ -188,9 +188,9 @@ impl Workspace {
     }
 
     /// Build an in-memory workspace from `(path, contents)` pairs. `.rs` files are parsed; a
-    /// `Cargo.toml` names the crate of its directory; any other file is a virtual file. A `.rs`
-    /// file under no `Cargo.toml` belongs to the crate whose directory is the part of its path
-    /// before `/src/` (or its parent directory), named after that directory.
+    /// `Cargo.toml` names the crate of its directory (and is a virtual file too); any other file
+    /// is a virtual file. A `.rs` file under no `Cargo.toml` belongs to the crate whose directory is
+    /// the part of its path before `/src/` (or its parent directory), named after that directory.
     ///
     /// # Errors
     /// A bad `test_files` glob.
@@ -206,6 +206,8 @@ impl Workspace {
                     .and_then(|d| d.get("package")?.get("name")?.as_str().map(String::from))
                     .unwrap_or_else(|| dir.replace('/', "-"));
                 named.insert(dir, name);
+                // Kept readable too, so rules that read manifests (`WorkspaceCtx::read`) see it.
+                virtual_files.insert((*p).to_string(), (*text).to_string());
             } else if !is_rs(p) {
                 virtual_files.insert((*p).to_string(), (*text).to_string());
             }
@@ -266,6 +268,47 @@ impl Workspace {
             virtual_files,
             test_files: tests,
         })
+    }
+
+    /// Files compiled only for tests because a parent file declares them with
+    /// `#[cfg(test)] mod name;`, plus every file under that module's directory. Neither the
+    /// `test_files` globs nor the `#[cfg(test)]` item spans of one file cover them.
+    #[must_use]
+    pub fn cfg_test_module_files(&self) -> BTreeSet<&str> {
+        let mut roots: Vec<String> = Vec::new();
+        let mut prefixes: Vec<String> = Vec::new();
+        for f in &self.files {
+            let (parent, file) = f.path.rsplit_once('/').unwrap_or(("", f.path.as_str()));
+            let join = |a: &str, b: &str| {
+                if a.is_empty() {
+                    b.to_string()
+                } else {
+                    format!("{a}/{b}")
+                }
+            };
+            // `mod x;` in lib.rs, main.rs or mod.rs is a sibling; in `a.rs` it is under `a/`.
+            let dir = if matches!(file, "lib.rs" | "main.rs" | "mod.rs") {
+                parent.to_string()
+            } else {
+                join(parent, file.trim_end_matches(".rs"))
+            };
+            for m in f.mods.iter().filter(|m| m.external && m.cfg_test) {
+                if let Some(p) = &m.path_attr {
+                    roots.push(join(parent, p));
+                } else {
+                    roots.push(join(&dir, &format!("{}.rs", m.name)));
+                    roots.push(join(&dir, &format!("{}/mod.rs", m.name)));
+                }
+                prefixes.push(join(&dir, &format!("{}/", m.name)));
+            }
+        }
+        self.files
+            .iter()
+            .map(|f| f.path.as_str())
+            .filter(|p| {
+                roots.iter().any(|r| r == p) || prefixes.iter().any(|x| p.starts_with(x.as_str()))
+            })
+            .collect()
     }
 
     /// Read a workspace-relative non-source file (a ledger): the in-memory copy, else the disk.
