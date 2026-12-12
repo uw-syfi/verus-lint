@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2
+
+- `forbid_type_pattern` gains `names`: judge only parameters and fields with
+  these names (a leading or trailing `*` matches any prefix or suffix). Use it
+  for a raw type that is wrong only in some roles, such as an integer that
+  names an id (`slot: usize`, `*_id: u64`) while an integer length stays fine.
+  With `names` set, return types are not judged.
+
 ## 0.4.1
 
 - Two new built-in rules:

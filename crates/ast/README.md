@@ -56,7 +56,7 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `no_unused_spec_param` | file | Every named parameter of a public `spec fn` is read by its body or clauses (`_name` exempt; `public_only`, `trait_impls`, `modes`) |
 | `no_trivial_spec_body` | file | No placeholder definitions: `identity_closures` (`|x| x`), `constant_closures` (`|_, _| true`), and `forbid_exprs` (`Set::empty()`) in method bodies of `impl_types` (self type or trait) |
 | `no_wildcard_match_arm` | file | No catch-all `_ =>` arm (`bindings` adds `other =>`) unless its body fails closed (`fail_closed`: `Err(`, `None`, `panic!`, ...); `functions` regex, `modes` |
-| `forbid_type_pattern` | file | `patterns` (`ISet<int>`, `Map<int, _>`, `_` one type argument) in no public signature or public struct field (`public_only`, `fields`) |
+| `forbid_type_pattern` | file | `patterns` (`ISet<int>`, `Map<int, _>`, `_` one type argument) in no public signature or public struct field (`public_only`, `fields`; `names` judges only parameters and fields so named, `*` a prefix or suffix wildcard) |
 | `restrict_reveal` | file | `symbols`: each name is `reveal`ed only in its allowed globs |
 | `forbid_use_path` | file | `paths` (`std::net`) neither imported nor named inline |
 | `require_main_call` | file | The entry point (`function`, default `main`) calls one of `calls` (`run_server`) |
