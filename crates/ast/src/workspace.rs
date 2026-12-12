@@ -1,11 +1,13 @@
 //! The workspace: its crates and parsed files, and the per-rule view rules read.
 
+use crate::ledger::Ledger;
 use crate::parse::ParsedFile;
 use anyhow::{Context, Result};
 use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// One crate of the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub struct Workspace {
     pub virtual_files: BTreeMap<String, String>,
     /// The `test_files` globs: paths that are test code as a whole.
     pub test_files: GlobSet,
+    /// Ledgers read so far, by configured path (each is read once per run).
+    ledgers: Mutex<BTreeMap<String, Option<Arc<Ledger>>>>,
 }
 
 /// Compile workspace-relative globs: `*` stays inside one directory, `**` crosses them.
@@ -184,6 +188,7 @@ impl Workspace {
             files,
             virtual_files: BTreeMap::new(),
             test_files: tests,
+            ledgers: Mutex::default(),
         };
         ws.mark_cfg_test_module_files();
         Ok(ws)
@@ -269,6 +274,7 @@ impl Workspace {
             files: parsed,
             virtual_files,
             test_files: tests,
+            ledgers: Mutex::default(),
         };
         ws.mark_cfg_test_module_files();
         Ok(ws)
@@ -343,6 +349,69 @@ impl Workspace {
         }
         std::fs::read_to_string(self.root.join(rel)).ok()
     }
+
+    /// The ledger at a workspace-relative path: a file, or a directory whose `.md` files (at any
+    /// depth) each hold one row (see [`crate::ledger`]). In-memory files are read before the
+    /// disk; `None` when neither has it. Read once per run.
+    #[must_use]
+    pub fn ledger(&self, rel: &str) -> Option<Arc<Ledger>> {
+        let mut cache = self
+            .ledgers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .entry(rel.to_string())
+            .or_insert_with(|| self.read_ledger(rel).map(Arc::new))
+            .clone()
+    }
+
+    fn read_ledger(&self, at: &str) -> Option<Ledger> {
+        let at = at.trim_end_matches('/');
+        if let Some(t) = self.virtual_files.get(at) {
+            return Some(Ledger::new(at, false, vec![(at.to_string(), t.clone())]));
+        }
+        let prefix = format!("{at}/");
+        let virt: Vec<(String, String)> = self
+            .virtual_files
+            .iter()
+            .filter(|(p, _)| {
+                p.starts_with(&prefix)
+                    && Path::new(p)
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("md"))
+            })
+            .map(|(p, t)| (p.clone(), t.clone()))
+            .collect();
+        if !virt.is_empty() {
+            return Some(Ledger::new(at, true, virt));
+        }
+        if self.root.as_os_str().is_empty() {
+            return None;
+        }
+        let path = self.root.join(at);
+        if !path.is_dir() {
+            let t = std::fs::read_to_string(&path).ok()?;
+            return Some(Ledger::new(at, false, vec![(at.to_string(), t)]));
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![path];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md"))
+                    && let Ok(t) = std::fs::read_to_string(&p)
+                {
+                    files.push((rel(&self.root, &p), t));
+                }
+            }
+        }
+        Some(Ledger::new(at, true, files))
+    }
 }
 
 /// What one rule instance sees: the workspace, restricted by the runner to the files the
@@ -401,6 +470,12 @@ impl<'a> WorkspaceCtx<'a> {
     #[must_use]
     pub fn read(&self, rel: &str) -> Option<String> {
         self.ws.read(rel)
+    }
+
+    /// The ledger at a workspace-relative file or directory ([`Workspace::ledger`]).
+    #[must_use]
+    pub fn ledger(&self, rel: &str) -> Option<Arc<Ledger>> {
+        self.ws.ledger(rel)
     }
 
     /// Is a workspace-relative path test code as a whole (`[ast] test_files`)?

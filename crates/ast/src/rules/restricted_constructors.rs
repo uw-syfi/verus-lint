@@ -6,7 +6,9 @@
 //! A rename of the type (`use ..::Type as X;`, `type X = ..Type..;`) outside its `home` would
 //! hide calls, so it is itself a finding. A bare constructor (`function` only) matches any path
 //! or method call ending in that name. Definitions (`fn f`) are not calls. Callers come from
-//! `allow` and/or from a markdown ledger row (`ledger`), so the allowlist has one home.
+//! `allow` and/or from a markdown ledger row (`ledger`), so the allowlist has one home. The
+//! ledger is a file or a directory of row files (see [`crate::ledger`]); rows come from every
+//! table with both columns.
 //!
 //! ```toml
 //! [ast.rules.mint-callsite]
@@ -19,7 +21,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::ledger::{backticked, table_with, tables};
+use crate::ledger::{Ledger, backticked};
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::{WorkspaceCtx, globset};
@@ -87,33 +89,29 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 /// Callers per constructor name from the ledger, plus findings about the ledger itself.
 fn ledger_sites(
     cfg: &LedgerCfg,
-    text: &str,
+    ledger: &Ledger,
     names: &[&str],
 ) -> (BTreeMap<String, BTreeSet<String>>, Vec<Diagnostic>) {
     let mut sites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut errs = Vec::new();
-    let ts = tables(text);
-    let Some(t) = table_with(&ts, &[&cfg.key_column, &cfg.sites_column]) else {
+    let cols = [cfg.key_column.as_str(), cfg.sites_column.as_str()];
+    if !ledger.has_table_with(&cols) {
         errs.push(Diagnostic::workspace(format!(
             "{} has no table with columns {}, {}",
             cfg.file, cfg.key_column, cfg.sites_column
         )));
         return (sites, errs);
-    };
-    let (k, s) = (
-        t.column(&cfg.key_column).unwrap_or(0),
-        t.column(&cfg.sites_column).unwrap_or(0),
-    );
-    for (line, cells) in &t.rows {
-        let Some(key) = cells.get(k).and_then(|c| backticked(c).into_iter().next()) else {
+    }
+    for r in ledger.rows_with(&cols) {
+        let Some(key) = backticked(r.cell(&cfg.key_column)).into_iter().next() else {
             continue;
         };
-        let cell = cells.get(s).map_or("", String::as_str);
+        let cell = r.cell(&cfg.sites_column);
         let files = backticked(cell);
         if files.is_empty() && cell != "none" {
             errs.push(Diagnostic::workspace(format!(
-                "{}:{line}: `{key}` lists no call sites (backticked files, or `none`)",
-                cfg.file
+                "{}: `{key}` lists no call sites (backticked files, or `none`)",
+                r.at()
             )));
         }
         sites.entry(key).or_default().extend(files);
@@ -233,7 +231,7 @@ impl AstRule for Rule {
             .p
             .ledger
             .as_ref()
-            .and_then(|l| ctx.read(&l.file).map(|t| ledger_sites(l, &t, &names).0))
+            .and_then(|l| ctx.ledger(&l.file).map(|t| ledger_sites(l, &t, &names).0))
             .unwrap_or_default();
         let source = self.p.ledger.as_ref().map_or_else(
             || "the rule's `allow` list".to_string(),
@@ -300,7 +298,7 @@ impl AstRule for Rule {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        match ctx.read(&l.file) {
+        match ctx.ledger(&l.file) {
             Some(t) => out.extend(ledger_sites(l, &t, &names).1),
             None => out.push(Diagnostic::workspace(format!("{} does not exist", l.file))),
         }
@@ -410,6 +408,40 @@ mod tests {
         assert!(
             m.iter()
                 .any(|x| x.contains("no row for constructor `RankSlot::mint_once`")),
+            "{m:#?}"
+        );
+    }
+
+    #[test]
+    fn directory_ledger_rows_from_every_file() {
+        let cfg = CFG.replace("file = \"T.md\"", "file = \"T.d\"");
+        let a = "| Row | Function | Authorized call sites |\n| --- | --- | --- |\n| `a` | `RankSlot::mint_once` | `eng/src/boot.rs` |\n";
+        let b = "| Row | Function | Authorized call sites |\n| --- | --- | --- |\n| `b` | `HostSlot::mint` | `dev/src/host.rs` |\n";
+        let boot = ("eng/src/boot.rs", "fn b() { RankSlot::mint_once(); }");
+        let host = ("dev/src/host.rs", "fn h() { HostSlot::mint(); }");
+        let d = check_snippet(
+            "restricted_constructors",
+            &cfg,
+            &[("T.d/a.md", a), ("T.d/b.md", b), boot, host],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // Negative control: without b's file, its constructor has no row and its caller is refused.
+        let d = check_snippet(
+            "restricted_constructors",
+            &cfg,
+            &[("T.d/a.md", a), boot, host],
+        )
+        .unwrap();
+        let m: Vec<_> = d.iter().map(|d| d.message.clone()).collect();
+        assert!(
+            m.iter()
+                .any(|x| x.contains("no row for constructor `HostSlot::mint`")),
+            "{m:#?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("`HostSlot::mint` called outside")),
             "{m:#?}"
         );
     }
