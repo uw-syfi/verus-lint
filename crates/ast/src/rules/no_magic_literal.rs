@@ -167,14 +167,16 @@ fn after_shift(tokens: &[Tok], i: usize) -> bool {
     i >= 3 && tokens[i - 1].is_punct("=") && joint(&tokens[i - 2]) && angle_pair(i - 3)
 }
 
-/// Is token `i` a tuple index (`x.16`, `x.16.0`): right after a single `.`, not the `..` of a
-/// range?
+/// Is token `i` a standalone `.` (a field or method access), not part of a `..` or `..=`?
+fn lone_dot(tokens: &[Tok], i: usize) -> bool {
+    let joint_dot = |t: &Tok| t.is_punct(".") && matches!(t.kind, TokKind::Punct { joint: true });
+    tokens[i].is_punct(".") && !joint_dot(&tokens[i]) && !(i >= 1 && joint_dot(&tokens[i - 1]))
+}
+
+/// Is token `i` a tuple index (`x.16`, `x.16.0`): right after a standalone `.`, not the `..` of
+/// a range?
 fn tuple_index(tokens: &[Tok], i: usize) -> bool {
-    i >= 2
-        && tokens[i - 1].is_punct(".")
-        && !matches!(tokens[i - 1].kind, TokKind::Punct { joint: true })
-        && !(tokens[i - 2].is_punct(".")
-            && matches!(tokens[i - 2].kind, TokKind::Punct { joint: true }))
+    i >= 2 && lone_dot(tokens, i - 1)
 }
 
 /// For each opening delimiter token, the index of its closing token.
@@ -217,7 +219,7 @@ impl Rule {
             let t = &f.tokens;
             let close = matching_closes(t);
             for i in 0..t.len().saturating_sub(2) {
-                let call = t[i].is_punct(".")
+                let call = lone_dot(t, i)
                     && self.p.methods.iter().any(|m| t[i + 1].is_ident(m))
                     && t[i + 2].is_punct("(");
                 let mac = t[i].kind == TokKind::Ident
@@ -357,6 +359,20 @@ mod tests {
             ),
             [4]
         );
+        // `>>` closing a type, then a separate `=`: an assignment, so the literal is judged.
+        assert_eq!(
+            lines(
+                "",
+                "type A<T> = u64;\nfn f() {\n    let _: A<A<u8>> = 4096;\n}\n"
+            ),
+            [3]
+        );
+    }
+
+    #[test]
+    fn a_range_is_not_a_method_call() {
+        let src = "fn f(a: u32) {\n    let _ = a..rotate_right(18);\n    let _ = a.rotate_right(18);\n}\n";
+        assert_eq!(lines(r#"methods = ["rotate_right"]"#, src), [2]);
     }
 
     #[test]
@@ -481,6 +497,13 @@ exempt_macros = ["bind_kernel"]"#;
             lines("", "verus! {\n    spec fn page() -> nat { 4096 }\n}\n"),
             [2]
         );
+    }
+
+    #[test]
+    fn cfg_test_associated_types_are_not_judged() {
+        let src = "trait V {\n    #[cfg(test)]\n    type A: Bound<[u8; 64]>;\n}\nstruct S;\nimpl V for S {\n    #[cfg(test)]\n    type A = [u8; 64];\n}\n";
+        assert!(lines("", src).is_empty(), "{:?}", lines("", src));
+        assert_eq!(lines("tests = true", src), [3, 8]);
     }
 
     #[test]

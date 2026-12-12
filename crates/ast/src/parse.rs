@@ -1388,6 +1388,16 @@ impl<'ast> Visit<'ast> for Collector {
         visit::visit_impl_item_const(self, i);
     }
 
+    fn visit_trait_item_type(&mut self, i: &'ast verus_syn::TraitItemType) {
+        self.test_item(&i.attrs, || i.semi_token.span);
+        visit::visit_trait_item_type(self, i);
+    }
+
+    fn visit_impl_item_type(&mut self, i: &'ast verus_syn::ImplItemType) {
+        self.test_item(&i.attrs, || i.semi_token.span);
+        visit::visit_impl_item_type(self, i);
+    }
+
     fn visit_trait_item_const(&mut self, i: &'ast verus_syn::TraitItemConst) {
         self.test_item(&i.attrs, || i.semi_token.span);
         self.record_item(ItemKind::Const, &i.ident, &i.attrs, self.trait_pub);
