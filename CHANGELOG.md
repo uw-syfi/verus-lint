@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.3
+
+- A file compiled only because a parent declares it with `#[cfg(test)] mod name;` (and every
+  file under that module's directory) is now test code as a whole for every rule, exactly like a
+  `test_files` glob match: rules with `tests = false` skip it and its lines are not counted as
+  non-test lines. Before, only inline `#[cfg(test)]` items and `test_files` paths were test code,
+  so an out-of-line test module such as `src/live_tests.rs` was judged as production code by
+  `forbid_type_pattern` and the other rules. The `ghost_trait_impl` rule already skipped these
+  files; it now gets the same answer from the shared flag.
+
 ## 0.5.2
 
 - New built-in rule `ghost_trait_impl` (workspace scope): an impl of a trait
