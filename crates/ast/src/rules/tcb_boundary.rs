@@ -671,12 +671,15 @@ mod tests {
             lib.replace("/// Doc.\n", "/// Doc.\n///\n/// More.\n\n")
         );
         let tight = code.replace("max_total = 3", "max_total = 4");
-        assert!(run(&tight, &documented).is_empty());
+        let d = run(&tight, &documented);
+        assert!(d.is_empty(), "{d:#?}");
         let loose_all = all
             .replace("max_non_test = 1", "max_non_test = 4")
             .replace("max_total = 3", "max_total = 8");
-        assert!(run(&loose_all, lib).is_empty());
-        assert!(!run(&loose_all, &documented).is_empty());
+        let d = run(&loose_all, lib);
+        assert!(d.is_empty(), "{d:#?}");
+        let d = run(&loose_all, &documented);
+        assert!(!d.is_empty(), "{d:#?}");
     }
 
     #[test]
