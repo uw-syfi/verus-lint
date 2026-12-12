@@ -5,21 +5,29 @@
 - Two new built-in rules:
   - `require_item_docs`: every item of the configured kinds (`items`, from
     `const`, `static`, `fn`, `struct`, `enum`, `type`, `trait`, `mod`; any
-    visibility unless `public_only`) has a doc comment that is not empty, does
-    not only repeat the item's name (letters and digits compared case-blind,
-    so `/// Max pages.` on `MAX_PAGES` fails and `/// Max pages per
-    sequence.` passes) and matches none of the `placeholders` regexes.
-  - `no_magic_literal`: no integer or float literal with absolute value at
-    least `min` (default 16) outside a `const` or `static` item (type and
-    initializer), an attribute, or the right operand of `<<`, `>>`, `<<=`,
-    `>>=`. `methods` exempts the arguments of the named methods
-    (`rotate_right`) and `exempt_macros` the bodies of the named macros. The
-    rule reads the token stream, so literals inside other macro bodies
-    (`seq![..]`) and `verus!` are judged; a leading `-` does not change the
-    absolute value. Works with `overridable = true`.
+    visibility unless `public_only`) has a doc comment that is not empty (a
+    doc with no letter or digit, such as `/// ---`, is empty), does not only
+    repeat the item's name (letters and digits of any script compared
+    case-blind, so `/// Max pages.` on `MAX_PAGES` fails and `/// Max pages
+    per sequence.` passes) and matches none of the `placeholders` regexes.
+  - `no_magic_literal`: no integer or float literal (Rust and Verus suffixes,
+    `0int`, `1nat`, `1.5real`) with absolute value at least `min` (default
+    16) outside a `const` or `static` item (type and initializer), an
+    attribute, the right operand of `<<`, `>>`, `<<=`, `>>=`, or a tuple index
+    (`x.16`). `methods` exempts the arguments of the named methods
+    (`rotate_right`) and `exempt_macros` the bodies of the named macros, also
+    inside other macro bodies. The rule reads the token stream, so literals
+    inside other macro bodies (`seq![..]`) and `verus!` are judged, including
+    a `const` written inside a `macro_rules!` body; a leading `-` does not
+    change the absolute value. One sorted sweep per file. Works with
+    `overridable = true`.
 - Parsed facts gain documentable items with their doc text
-  (`ParsedFile::items`) and the spans where numeric literals are exempt, each
-  with its reason (`ParsedFile::literal_exempt`).
+  (`ParsedFile::items`; trait items are as visible as their trait) and the
+  spans where numeric literals are exempt, each with its reason
+  (`ParsedFile::literal_exempt`).
+- `#[cfg(test)]` now marks `struct`, `enum`, `type` and `trait` items, trait
+  items and item macros (`#[cfg(test)] verus! { .. }`) as test code, like
+  functions, impls, modules and `use` items before.
 
 ## 0.4.2
 

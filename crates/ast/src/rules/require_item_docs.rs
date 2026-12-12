@@ -1,7 +1,8 @@
 //! `require_item_docs`: every item of the configured kinds says what it is in a doc comment.
 //!
 //! An item of a listed kind (any visibility, unless `public_only`) is refused when its doc
-//! comment is missing, empty, only repeats the item's name, or matches a configured placeholder.
+//! comment is missing, empty (no letter or digit, such as `/// ---`), only repeats the item's name,
+//! or matches a configured placeholder.
 //! A doc repeats the name when, lower-cased with everything but letters and digits removed, the
 //! two are equal: `/// Max pages.` on `MAX_PAGES` repeats it, `/// Max pages per sequence.` does
 //! not. Test code follows the instance's `tests` setting, as for every rule.
@@ -83,8 +84,8 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 /// Lower-case letters and digits only: what is left of a name or a doc once spelling is gone.
 fn normalized(s: &str) -> String {
     s.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -96,10 +97,11 @@ impl Rule {
             return Some(format!("{what} has no doc comment"));
         };
         let text = doc.trim();
-        if text.is_empty() {
+        let words = normalized(text);
+        if words.is_empty() {
             return Some(format!("{what} has an empty doc comment"));
         }
-        if normalized(text) == normalized(&item.name) {
+        if words == normalized(&item.name) {
             return Some(format!("{what}'s doc comment only repeats its name"));
         }
         self.placeholders
@@ -128,7 +130,7 @@ impl AstRule for Rule {
             if let Some(msg) = self.fault(item) {
                 out.push(
                     Diagnostic::at(&f.path, item.line, item.col, msg)
-                        .help("say in a `///` line what the value means and where it comes from (its unit, its source, why this value)"),
+                        .help("say in a `///` line what the item is for; for a value, also its unit and why this value"),
                 );
             }
         }
@@ -160,6 +162,27 @@ mod tests {
             lines(CONSTS, "///\n///   \nconst LIMIT: u64 = 4096;\n"),
             [3]
         );
+        assert_eq!(lines(CONSTS, "/// ---\nconst LIMIT: u64 = 4096;\n"), [2]);
+    }
+
+    #[test]
+    fn non_ascii_names_and_docs_are_compared_by_letters() {
+        assert_eq!(lines(CONSTS, "/// Ölpreis.\nconst ÖLPREIS: u8 = 1;\n"), [2]);
+        assert!(
+            lines(
+                CONSTS,
+                "/// Ölpreis je Liter, in Cent.\nconst ÖLPREIS: u8 = 1;\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn private_trait_items_are_not_public() {
+        let src = "trait Private {\n    const A: u8;\n    fn f();\n}\npub trait Public {\n    const B: u8;\n    fn g();\n}\n";
+        let inst = r#"items = ["const", "fn"]
+public_only = true"#;
+        assert_eq!(lines(inst, src), [6, 7]);
     }
 
     #[test]
@@ -202,7 +225,8 @@ mod tests {
                    struct S;\nimpl S {\n    const D: u8 = 4;\n}\ntrait T {\n    const E: u8;\n}\n\
                    const _: () = assert!(true);\nverus! {\n    spec const F: nat = 5;\n}\n";
         assert_eq!(lines(CONSTS, src), [1, 2, 3, 6, 9, 11, 13]);
-        assert_eq!(lines(&format!("{CONSTS}\npublic_only = true"), src), [1, 9]);
+        // `T` is a private trait, so its items are not public either.
+        assert_eq!(lines(&format!("{CONSTS}\npublic_only = true"), src), [1]);
     }
 
     #[test]
@@ -220,9 +244,10 @@ mod tests {
 
     #[test]
     fn test_code_is_not_judged() {
-        let src =
-            "#[cfg(test)]\nmod tests {\n    const K: u8 = 1;\n}\n#[cfg(test)]\nconst L: u8 = 2;\n";
-        assert!(lines(CONSTS, src).is_empty());
+        let src = "#[cfg(test)]\nmod tests {\n    const K: u8 = 1;\n}\n#[cfg(test)]\nconst L: u8 = 2;\n\
+                   #[cfg(test)]\nverus! {\n    spec const M: nat = 3;\n}\n#[cfg(test)]\nstruct S;\n\
+                   trait T {\n    #[cfg(test)]\n    const N: u8 = 4;\n}\n";
+        assert!(lines(r#"items = ["const", "static", "struct"]"#, src).is_empty());
     }
 
     #[test]

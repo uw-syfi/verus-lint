@@ -878,6 +878,10 @@ fn path_attr(attrs: &[verus_syn::Attribute]) -> Option<String> {
 }
 
 #[derive(Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of the visitor's position: in `verus!`, in a trait, the trait is `pub`, next closure is a quantifier"
+)]
 struct Collector {
     in_verus: bool,
     out: ParsedFile,
@@ -885,6 +889,8 @@ struct Collector {
     /// Enclosing `impl` (self type, trait).
     impl_ctx: Option<(Option<String>, Option<String>)>,
     in_trait: bool,
+    /// The enclosing trait is declared `pub`: its items are as visible as it is.
+    trait_pub: bool,
     /// Enclosing function.
     func: Option<FnCtx>,
     /// The next closure is a quantifier body.
@@ -1119,8 +1125,9 @@ impl<'ast> Visit<'ast> for Collector {
             .map(|b| b.brace_token.span.close())
             .or_else(|| i.semi_token.map(|t| t.span))
             .unwrap_or_else(|| i.sig.ident.span());
+        self.test_item(&i.attrs, || end);
         self.record_fn(end, &i.sig, i.default.as_ref(), &i.attrs, true);
-        self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, true);
+        self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, self.trait_pub);
         let saved = self.enter_fn(&i.sig);
         visit::visit_trait_item_fn(self, i);
         self.func = saved;
@@ -1142,15 +1149,41 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_trait(&mut self, i: &'ast verus_syn::ItemTrait) {
+        self.test_item(&i.attrs, || i.brace_token.span.close());
         self.record_item(ItemKind::Trait, &i.ident, &i.attrs, is_pub(&i.vis));
         let saved = self.impl_ctx.take();
         let saved_trait = std::mem::replace(&mut self.in_trait, true);
+        let saved_pub = std::mem::replace(&mut self.trait_pub, is_pub(&i.vis));
         visit::visit_item_trait(self, i);
         self.impl_ctx = saved;
         self.in_trait = saved_trait;
+        self.trait_pub = saved_pub;
+    }
+
+    fn visit_item_macro(&mut self, i: &'ast verus_syn::ItemMacro) {
+        self.test_item(&i.attrs, || {
+            i.semi_token.map_or_else(
+                || match &i.mac.delimiter {
+                    verus_syn::MacroDelimiter::Paren(p) => p.span.close(),
+                    verus_syn::MacroDelimiter::Brace(b) => b.span.close(),
+                    verus_syn::MacroDelimiter::Bracket(b) => b.span.close(),
+                },
+                |t| t.span,
+            )
+        });
+        visit::visit_item_macro(self, i);
     }
 
     fn visit_item_struct(&mut self, i: &'ast verus_syn::ItemStruct) {
+        let end = i.semi_token.map_or_else(
+            || match &i.fields {
+                verus_syn::Fields::Named(n) => n.brace_token.span.close(),
+                verus_syn::Fields::Unnamed(u) => u.paren_token.span.close(),
+                verus_syn::Fields::Unit => i.ident.span(),
+            },
+            |t| t.span,
+        );
+        self.test_item(&i.attrs, || end);
         let public = is_pub(&i.vis);
         let single_field = match &i.fields {
             verus_syn::Fields::Named(n) if n.named.len() == 1 => {
@@ -1294,6 +1327,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_enum(&mut self, i: &'ast verus_syn::ItemEnum) {
+        self.test_item(&i.attrs, || i.brace_token.span.close());
         self.record_item(ItemKind::Enum, &i.ident, &i.attrs, is_pub(&i.vis));
         let (line, col) = pos(i.ident.span());
         self.out.types.push(TypeDef {
@@ -1308,6 +1342,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_type(&mut self, i: &'ast verus_syn::ItemType) {
+        self.test_item(&i.attrs, || i.semi_token.span);
         self.record_item(ItemKind::Type, &i.ident, &i.attrs, is_pub(&i.vis));
         let (line, col) = pos(i.ident.span());
         self.out.types.push(TypeDef {
@@ -1354,7 +1389,8 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_trait_item_const(&mut self, i: &'ast verus_syn::TraitItemConst) {
-        self.record_item(ItemKind::Const, &i.ident, &i.attrs, true);
+        self.test_item(&i.attrs, || i.semi_token.span);
+        self.record_item(ItemKind::Const, &i.ident, &i.attrs, self.trait_pub);
         self.exempt_item(
             ExemptReason::ConstItem,
             i.const_token.span,
@@ -1416,11 +1452,14 @@ impl<'ast> Visit<'ast> for Collector {
             }
             verus_syn::Meta::Path(_) => String::new(),
         };
-        self.out.literal_exempt.push(LiteralExempt {
-            from: (line, col),
-            to: last_pos(a.bracket_token.span.close()),
-            why: ExemptReason::Attribute,
-        });
+        // A doc attribute (`///`) holds no tokens a rule reads: it is dropped from the token list.
+        if !a.path().is_ident("doc") {
+            self.out.literal_exempt.push(LiteralExempt {
+                from: (line, col),
+                to: last_pos(a.bracket_token.span.close()),
+                why: ExemptReason::Attribute,
+            });
+        }
         self.out.attrs.push(AttrInfo {
             path: path_string(a.path()),
             arg_idents,
