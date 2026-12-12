@@ -154,7 +154,7 @@ pub fn scan_file(src: &str, file: &str, facts: &CrateFacts) -> Vec<ScanUse> {
             .iter()
             .find(|(l, _)| *l >= line)
             .or_else(|| fns.last())
-            .map_or_else(crate_root, |(_, m)| m.to_string());
+            .map_or_else(crate_root, |(_, m)| (*m).to_string());
         for path in expand(&after_use[..end]) {
             out.push(ScanUse {
                 module: module.clone(),

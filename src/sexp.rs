@@ -145,7 +145,7 @@ pub fn fun_path<'a>(n: &Node<'a>) -> Option<&'a str> {
 
 pub fn render(n: &Node) -> String {
     match n {
-        Node::Atom(a) => a.to_string(),
+        Node::Atom(a) => (*a).to_string(),
         Node::Str(s) => format!("\"{s}\""),
         Node::List(v) => format!("({})", v.iter().map(render).collect::<Vec<_>>().join(" ")),
     }

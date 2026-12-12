@@ -157,3 +157,42 @@ fn unknown_rule_is_an_error() {
     .unwrap_err();
     assert!(e.to_string().contains("bogus"), "{e}");
 }
+
+/// Both 0.5.0 kinds load from a config file and run on a crate on disk: a private undocumented
+/// const and a bare literal in a function are found, a documented const and its own value are not.
+#[test]
+fn item_docs_and_magic_literals_from_config() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "Cargo.toml", "[workspace]\nmembers = [\"lib/*\"]\n");
+    write(
+        r,
+        "lib/c/Cargo.toml",
+        "[package]\nname = \"lib-c\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        r,
+        "lib/c/src/lib.rs",
+        "/// Bytes in a page.\nconst PAGE: usize = 4096;\nconst ROWS: usize = 64;\n\
+         fn f(n: usize) -> usize { n * PAGE + 1000 }\n",
+    );
+    let cfg = AstConfig::from_toml(
+        "[ast.rules.const-docs]\nkind = \"require_item_docs\"\nitems = [\"const\", \"static\"]\n\n\
+         [ast.rules.magic]\nkind = \"no_magic_literal\"\nmin = 16\n",
+    )
+    .unwrap();
+    let ws = Workspace::load(r, &cfg.test_files, &cfg.skip_dirs).unwrap();
+    let d = run(
+        &ws,
+        &cfg,
+        &RuleRegistry::with_builtins(),
+        &RunOptions::default(),
+    )
+    .unwrap();
+    let got: Vec<_> = d
+        .diagnostics
+        .iter()
+        .map(|d| format!("{}:{}", d.rule, d.line))
+        .collect();
+    assert_eq!(got, ["const-docs:3", "magic:4"], "{:#?}", d.diagnostics);
+}

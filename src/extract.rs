@@ -259,17 +259,17 @@ pub fn extract(o: &Options) -> Result<Summary> {
     } else {
         ws.join(&o.out)
     };
-    let ver: VerusVersion = version::query(&o.toolchain, &ws)?;
-    let adapter = adapters::select(&ver)?;
+    let verus: VerusVersion = version::query(&o.toolchain, &ws)?;
+    let adapter = adapters::select(&verus)?;
 
     let mut members = members_from_metadata(&cargo_metadata(&ws)?)?;
     members = select_members(members, &ws, &o.crates, &o.exclude)?;
     std::fs::create_dir_all(&out)?;
     let db_path = out.join("facts.duckdb");
     let mut db = Db::create(&db_path)?;
-    db.set_meta("verus_version", &ver.version)?;
-    db.set_meta("verus_commit", &ver.commit)?;
-    db.set_meta("rust_toolchain", &ver.toolchain)?;
+    db.set_meta("verus_version", &verus.version)?;
+    db.set_meta("verus_commit", &verus.commit)?;
+    db.set_meta("rust_toolchain", &verus.toolchain)?;
     db.set_meta("tool_version", env!("CARGO_PKG_VERSION"))?;
     db.set_meta(
         "source_commit",
@@ -322,7 +322,7 @@ pub fn extract(o: &Options) -> Result<Summary> {
                 log_dir.join("version.json"),
                 format!(
                     "{{\"version\":\"{}\",\"commit\":\"{}\"}}\n",
-                    ver.version, ver.commit
+                    verus.version, verus.commit
                 ),
             )?;
         }

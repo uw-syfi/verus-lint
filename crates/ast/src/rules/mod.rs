@@ -11,11 +11,13 @@ pub mod lint_policy;
 pub mod modes;
 pub mod no_duplicate_pub_type_name;
 pub mod no_exec_layers;
+pub mod no_magic_literal;
 pub mod no_trivial_spec_body;
 pub mod no_unused_spec_param;
 pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
 pub mod quarantined_syntax;
+pub mod require_item_docs;
 pub mod require_main_call;
 pub mod restrict_reveal;
 pub mod restricted_constructors;
@@ -24,8 +26,9 @@ pub mod spec_readability;
 pub mod tcb_boundary;
 
 /// Register every built-in rule.
+#[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 18] = [
+    let all: [(&'static str, &'static str, crate::Factory); 20] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -111,6 +114,16 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             restrict_reveal::ID,
             restrict_reveal::SUMMARY,
             restrict_reveal::factory,
+        ),
+        (
+            require_item_docs::ID,
+            require_item_docs::SUMMARY,
+            require_item_docs::factory,
+        ),
+        (
+            no_magic_literal::ID,
+            no_magic_literal::SUMMARY,
+            no_magic_literal::factory,
         ),
     ];
     for (id, summary, factory) in all {

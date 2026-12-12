@@ -57,7 +57,7 @@ pub fn from_report(obj: &serde_json::Value) -> Result<VerusVersion> {
 /// # Errors
 /// Fails when the operation's I/O, parsing or database step fails; the error says which.
 pub fn query(toolchain: &[String], cwd: &std::path::Path) -> Result<VerusVersion> {
-    let mut cmd = match toolchain.split_first() {
+    let mut command = match toolchain.split_first() {
         Some((p, rest)) => {
             let mut c = Command::new(p);
             c.args(rest).arg("verus");
@@ -65,7 +65,7 @@ pub fn query(toolchain: &[String], cwd: &std::path::Path) -> Result<VerusVersion
         }
         None => Command::new("verus"),
     };
-    let out = cmd
+    let out = command
         .current_dir(cwd)
         .args(["--version", "--output-json"])
         .output()
