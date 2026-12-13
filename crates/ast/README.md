@@ -97,7 +97,7 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `restrict_reveal` | file | `symbols`: each name is `reveal`ed only in its allowed globs |
 | `forbid_use_path` | file | `paths` (`std::net`) neither imported nor named inline |
 | `require_main_call` | file | The entry point (`function`, default `main`) calls one of `calls` (`run_server`) |
-| `no_cfg_on_proof_block` | file | No `cfg`/`cfg_attr` attribute on a `proof { }` block (Verus ignores it; attributes on items and `let` are allowed) |
+| `no_cfg_on_ghost_stmt` | file | No `cfg`/`cfg_attr` attribute on a `proof { }` block, `let ghost` or `let tracked` (Verus ignores it; attributes on items and exec `let` are allowed) |
 | `no_duplicate_pub_type_name` | workspace | A `pub struct`/`enum`/`type` name is defined in one crate only (`allow` for names that may repeat; `reserved` name globs no public type, trait or union may take; test code not counted) |
 | `single_home_newtype` | file | A `pub` struct with one scalar field (`u8`..`u128`, `usize`, `NonZero*`, `int`, `nat`, `real`, `[u8; N]`; `extra_types`) only outside `exclude`, the vocabulary modules |
 | `require_item_docs` | file | Every item of the `items` kinds (`const`, `static`, `fn`, `struct`, `enum`, `type`, `trait`, `mod`; any visibility unless `public_only`) has a doc comment that is not empty, not only its name (letters and digits compared case-blind) and matches none of the `placeholders` regexes |
