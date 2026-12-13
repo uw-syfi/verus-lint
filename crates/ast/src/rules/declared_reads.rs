@@ -125,7 +125,10 @@ fn relative(from: &[String], to: &[String]) -> String {
 /// format placeholder (`{}`, `{name}`) at the start is the base directory and dropped; any other
 /// component holding one is unknown and kept as written.
 fn literal_parts(v: &str, joined: bool) -> Option<Vec<String>> {
-    if v.is_empty() || v.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+    if v.is_empty()
+        || v.chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
         return None;
     }
     if !(joined || v.contains('/') || v == "..") {
@@ -185,7 +188,9 @@ fn reads_of(f: &ParsedFile, crate_dir: &[String]) -> Vec<Read> {
     // CARGO_MANIFEST_DIR, per statement.
     let mut start = 0;
     while start < t.len() {
-        let end = (start..t.len()).find(|&k| is_boundary(&t[k])).unwrap_or(t.len());
+        let end = (start..t.len())
+            .find(|&k| is_boundary(&t[k]))
+            .unwrap_or(t.len());
         let seg = start..end;
         if let Some(hit) = seg.clone().find(|&k| is_manifest_dir(t, k)) {
             let mut path: Vec<String> = crate_dir.to_vec();
@@ -299,9 +304,9 @@ impl Rule {
             .ok_or_else(|| format!("`{key}` in {manifest} is not an array of strings"))?;
         arr.iter()
             .map(|e| {
-                let s = e.as_str().ok_or_else(|| {
-                    format!("`{key}` in {manifest} has a non-string entry `{e}`")
-                })?;
+                let s = e
+                    .as_str()
+                    .ok_or_else(|| format!("`{key}` in {manifest} has a non-string entry `{e}`"))?;
                 let mut path = components(&c.dir);
                 path.extend(s.split('/'));
                 Ok(normalize(path))
@@ -363,7 +368,11 @@ impl AstRule for Rule {
                         format!(
                             "crate `{}` reads `{}` outside its directory through {}; Cargo records no dependency on it",
                             c.name,
-                            r.target.join("/"),
+                            if r.target.is_empty() {
+                                ".".to_string()
+                            } else {
+                                r.target.join("/")
+                            },
                             r.via
                         ),
                     )
@@ -483,11 +492,15 @@ mod tests {
             &manifest(""),
             "const A: &str = include_str!(\"../../../../std/kernels/a.manifest\");",
         );
-        assert!(
-            m[0].2.contains("add \"../../../std/kernels\""),
-            "{m:?}"
-        );
+        assert!(m[0].2.contains("add \"../../../std/kernels\""), "{m:?}");
         assert!(m[0].1.contains("through `include_str!`"), "{m:?}");
+        // the workspace root itself
+        let m = run(
+            &manifest(""),
+            "fn f() { Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../..\"); }",
+        );
+        assert!(m[0].1.contains("reads `.` outside"), "{m:?}");
+        assert!(m[0].2.contains("add \"../../..\""), "{m:?}");
     }
 
     #[test]
@@ -517,22 +530,29 @@ mod tests {
         };
         let m = run_with(
             inst,
-            &files("[package]\nname = \"probes\"\n[package.metadata.coral]\nreads = [\"../../../std\"]\n"),
+            &files(
+                "[package]\nname = \"probes\"\n[package.metadata.coral]\nreads = [\"../../../std\"]\n",
+            ),
         );
         assert_eq!(m.len(), 1, "{m:?}");
         assert!(
-            m[0].2.contains("to `data_dirs` under `[package.metadata.acme]`"),
+            m[0].2
+                .contains("to `data_dirs` under `[package.metadata.acme]`"),
             "{m:?}"
         );
         let m = run_with(
             inst,
-            &files("[package]\nname = \"probes\"\n[package.metadata.acme]\ndata_dirs = [\"../../../std\"]\n"),
+            &files(
+                "[package]\nname = \"probes\"\n[package.metadata.acme]\ndata_dirs = [\"../../../std\"]\n",
+            ),
         );
         assert!(m.is_empty(), "{m:?}");
         // a malformed list is reported on the manifest
         let m = run_with(
             INST,
-            &files("[package]\nname = \"probes\"\n[package.metadata.coral]\nreads = \"../../../std\"\n"),
+            &files(
+                "[package]\nname = \"probes\"\n[package.metadata.coral]\nreads = \"../../../std\"\n",
+            ),
         );
         assert!(m[0].1.contains("is not an array of strings"), "{m:?}");
         assert!(check_snippet("declared_reads", "key = \"\"", &[]).is_err());
@@ -543,13 +563,17 @@ mod tests {
     #[test]
     fn test_code_needs_tests_true() {
         let files = [
-            ("tests/verify/probes/Cargo.toml", "[package]\nname = \"probes\"\n"),
+            (
+                "tests/verify/probes/Cargo.toml",
+                "[package]\nname = \"probes\"\n",
+            ),
             (
                 "tests/verify/probes/src/lib.rs",
                 "#[cfg(test)]\nmod t {\n    fn f() { let d = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../../std\"); }\n}\n",
             ),
         ];
         assert_eq!(run_with("tests = true\n", &files).len(), 1);
-        assert!(run_with("", &files).is_empty());
+        let m = run_with("", &files);
+        assert!(m.is_empty(), "{m:?}");
     }
 }
