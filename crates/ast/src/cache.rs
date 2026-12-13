@@ -13,7 +13,7 @@
 //! or foreign file) is a miss, and the file is parsed and the entry rewritten.
 
 use crate::diag::Diagnostic;
-use crate::parse::{CfgGhostStmt, ParsedFile, SurfaceItem};
+use crate::parse::{ParsedFile, SurfaceItem};
 use crate::workspace::CrateInfo;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -217,8 +217,6 @@ impl ParseCache {
     }
 }
 
-/// The words a ghost statement's [`CfgGhostStmt::stmt`] can be.
-const GHOST_STMTS: &[&str] = &["proof { }", "let ghost", "let tracked"];
 /// The words a [`SurfaceItem::keyword`] can be.
 const SURFACE_KEYWORDS: &[&str] = &[
     "mod", "fn", "struct", "enum", "union", "type", "trait", "const", "static", "use",
@@ -232,35 +230,6 @@ fn intern(s: &str, known: &[&'static str]) -> Result<&'static str, String> {
         .copied()
         .find(|k| *k == s)
         .ok_or_else(|| format!("unknown word `{s}`"))
-}
-
-/// [`CfgGhostStmt`] as stored: the same fields in the same order, `stmt` owned.
-#[derive(Deserialize)]
-struct CfgGhostStmtRepr {
-    stmt: String,
-    attr: String,
-    line: u32,
-    col: u32,
-}
-
-impl<'de> Deserialize<'de> for CfgGhostStmt {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        CfgGhostStmtRepr::deserialize(d)?
-            .try_into()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-impl TryFrom<CfgGhostStmtRepr> for CfgGhostStmt {
-    type Error = String;
-    fn try_from(r: CfgGhostStmtRepr) -> Result<Self, String> {
-        Ok(Self {
-            stmt: intern(&r.stmt, GHOST_STMTS)?,
-            attr: r.attr,
-            line: r.line,
-            col: r.col,
-        })
-    }
 }
 
 /// [`SurfaceItem`] as stored: the same fields in the same order, `keyword` owned.

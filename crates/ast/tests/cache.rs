@@ -266,7 +266,6 @@ fn every_fact_survives_the_round_trip() {
     assert!(fresh.parse_error.is_none(), "{:?}", fresh.parse_error);
     for (what, n) in [
         ("surface", fresh.surface.len()),
-        ("cfg_ghost_stmts", fresh.cfg_ghost_stmts.len()),
         ("fns", fresh.fns.len()),
         ("tokens", fresh.tokens.len()),
     ] {
