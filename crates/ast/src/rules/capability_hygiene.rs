@@ -13,14 +13,14 @@
 //!
 //! * a *plain value*: every field is one of `scalars` (the primitive integers, `bool`, `char`,
 //!   `f32`, `f64`), the struct's own type parameter, one of `ghost_wrappers` (default `Ghost`)
-//!   of any type, or a plain value. It may also implement `value_traits` (default `Copy`,
+//!   of any type, an array `[T; N]` of such a scalar, parameter or plain value, or a plain value. It may also implement `value_traits` (default `Copy`,
 //!   `Clone`). A ghost field is spec-only and erased, so copying it copies no authority; a
 //!   tracked permission inside it (`Ghost<Tracked<DevWritePerm>>`) still makes a capability.
 //! * an *owned value*: every field is a plain item, an owned value, or one of `owned_containers`
 //!   (default `Vec`) of such an item. It may also implement `owned_traits` (default `Clone`).
 //!
-//! A field of any other shape (a reference, a pointer, a path, an array, a tuple, `Option`,
-//! `Tracked`) makes neither. Plainness is decided over every included file, by struct
+//! A field of any other shape (a reference, a pointer, a path, an array of anything else, a
+//! tuple, `Option`, `Tracked`) makes neither. Plainness is decided over every included file, by struct
 //! name; a name defined twice with different fields, a struct with no field and a struct with a
 //! lifetime or const parameter are not plain. A struct holding a tracked capability field is
 //! never plain or owned.
@@ -125,6 +125,9 @@ enum Shape {
     Container(Box<Self>),
     /// A ghost wrapper of any type (erased: no runtime data, no authority).
     Ghost,
+    /// An array `[T; N]` of a parameter or one identifier (copied element by element: plain when
+    /// its element is).
+    Array(Box<Self>),
     /// Anything else.
     Other,
 }
@@ -141,6 +144,16 @@ impl Rule {
             && ty.text.starts_with(&format!("{g}<"))
         {
             return Shape::Ghost;
+        }
+        if ty.ident.is_none()
+            && ty.text.starts_with('[')
+            && ty.text.contains(';')
+            && let [elem] = ty.children.as_slice()
+        {
+            return match item(elem) {
+                Shape::Other => Shape::Other,
+                s => Shape::Array(Box::new(s)),
+            };
         }
         if let (Some(c), [arg]) = (&ty.ident, ty.children.as_slice())
             && self.0.owned_containers.contains(c)
@@ -195,6 +208,7 @@ impl Rule {
                 };
                 let ok = fields.iter().all(|f| match f {
                     Shape::Container(inner) => containers && item(inner),
+                    Shape::Array(inner) => item(inner),
                     s => item(s),
                 });
                 if ok {
@@ -445,12 +459,19 @@ mod tests {
             let m = run(&src.replace("len: u64", &format!("len: u64, {field}")));
             assert!(m.is_empty(), "{field}: {m:?}");
         }
+        // An array of a scalar is copied element by element: the struct stays a plain value.
+        for field in ["start: [u64; 2]", "start: [u64; 64]"] {
+            let m = run(&src.replace("start: u64", field));
+            assert!(m.is_empty(), "{field}: {m:?}");
+        }
         for field in [
             "start: DevAddr",
             "start: Tracked<DevWritePerm>",
             "start: Ghost<Tracked<DevWritePerm>>",
             "start: Tracked<int>",
-            "start: [u64; 2]",
+            "start: [Tracked<DevWritePerm>; 2]",
+            "start: [DevAddr; 2]",
+            "start: [&'static u64; 2]",
         ] {
             let m = run(&src.replace("start: u64", field));
             assert!(
