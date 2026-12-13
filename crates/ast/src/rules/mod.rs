@@ -6,6 +6,7 @@ use crate::registry::RuleRegistry;
 pub mod attributes;
 pub mod capability_hygiene;
 pub mod crate_hygiene;
+pub mod declared_premises;
 pub mod forbid_path_in_external_body_ensures;
 pub mod forbid_type_pattern;
 pub mod forbid_use_path;
@@ -34,7 +35,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 25] = [
+    let all: [(&'static str, &'static str, crate::Factory); 26] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -152,6 +153,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             public_surface::factory,
         ),
         (attributes::ID, attributes::SUMMARY, attributes::factory),
+        (
+            declared_premises::ID,
+            declared_premises::SUMMARY,
+            declared_premises::factory,
+        ),
     ];
     for (id, summary, factory) in all {
         r.register(id, summary, factory);
