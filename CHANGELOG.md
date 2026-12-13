@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.13
+
+- `[ast] test_features`: Cargo features whose gated code is test code. An item gated by
+  `#[cfg(feature = "x")]`, or by `#[cfg(any(test, feature = "x", ..))]` whose every feature is
+  listed, joins its file's test spans, and a `mod` declared that way makes its file (and every
+  file under its directory) a test file, like `#[cfg(test)] mod`. For development-only test
+  support that other crates' tests use (a fake runtime behind a `test-support` feature that only
+  `[dev-dependencies]` enable), so `tcb_boundary`'s non-test count no longer counts it. Any other
+  cfg (an `all`, a non-feature alternative) is unchanged. The parse cache format is bumped (the
+  parsed file records feature-gated spans; the list is applied after parsing, so one cache serves
+  every config), and the findings cache key includes the list. Library:
+  `Workspace::apply_test_features`, `ParsedFile::feature_spans`, `ModDecl::cfg_features`.
+
 ## 0.8.12
 
 - `capability_hygiene`: an array `[T; N]` is a plain item exactly when its element `T` is one

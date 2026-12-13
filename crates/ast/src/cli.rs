@@ -114,8 +114,9 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
         .transpose()
         .context("--parse-cache")?
         .map(std::sync::Arc::new);
-    let ws = Workspace::load_with(&root, &cfg.test_files, &cfg.skip_dirs, cache.as_deref())
+    let mut ws = Workspace::load_with(&root, &cfg.test_files, &cfg.skip_dirs, cache.as_deref())
         .with_context(|| format!("loading {}", root.display()))?;
+    ws.apply_test_features(&cfg.test_features);
     if a.list_rules {
         println!("rules:");
         for (id, summary) in registry.list() {
