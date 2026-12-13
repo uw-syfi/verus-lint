@@ -33,6 +33,7 @@
 //! include = ["tcb/**"]
 //! tests = true
 //! loc = { max_non_test = 2000, max_total = 2200 }   # add count = "code" to skip comments and blanks
+//!                                                    # add exact = true to refuse a cap above the count
 //! ledger = { file = "tcb/TRUSTED.md", totals = "Totals: {lines} lines, {non_test} non-test" }
 //!
 //! [ast.rules.tcb-rows]                               # one file per row, no committed counts
@@ -80,6 +81,10 @@ struct LocCfg {
     max_total: Option<u64>,
     #[serde(default)]
     count: LocCount,
+    /// A cap above the measured count is refused too, so a change that shrinks the trusted
+    /// code must lower the cap in the same change and no headroom is left for later.
+    #[serde(default)]
+    exact: bool,
 }
 
 /// Which lines `loc` (and the ledger) count.
@@ -439,25 +444,27 @@ impl AstRule for Rule {
             "shrink the trusted code: move logic into verified crates (per crate: {breakdown})"
         );
         if let Some(loc) = &self.p.loc {
-            if let Some(m) = loc.max_non_test
-                && prod > m
-            {
-                out.push(
-                    Diagnostic::workspace(format!(
-                        "the trusted code has {prod} non-test lines (cap {m})"
-                    ))
-                    .help(shrink.clone()),
-                );
-            }
-            if let Some(m) = loc.max_total
-                && total > m
-            {
-                out.push(
-                    Diagnostic::workspace(format!(
-                        "the trusted code has {total} lines, tests included (cap {m})"
-                    ))
-                    .help(shrink),
-                );
+            let caps = [
+                (loc.max_non_test, prod, "non-test lines"),
+                (loc.max_total, total, "lines, tests included"),
+            ];
+            for (cap, n, what) in caps {
+                let Some(m) = cap else { continue };
+                if n > m {
+                    out.push(
+                        Diagnostic::workspace(format!("the trusted code has {n} {what} (cap {m})"))
+                            .help(shrink.clone()),
+                    );
+                } else if loc.exact && n < m {
+                    out.push(
+                        Diagnostic::workspace(format!(
+                            "the trusted code has {n} {what} but the cap is {m}: lower the cap to {n}"
+                        ))
+                        .help(format!(
+                            "loc.exact = true: a cap above the count leaves headroom a later change can spend unseen (per crate: {breakdown})"
+                        )),
+                    );
+                }
             }
         }
         if let Some(l) = &self.p.ledger {
@@ -722,6 +729,48 @@ mod tests {
         assert!(d.is_empty(), "{d:#?}");
         let d = run(&loose_all, &documented);
         assert!(!d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn loc_exact_refuses_slack() {
+        // Code lines: `pub fn f`, `#[cfg(test)]`, `mod tests {`, `}`: 4 total, 1 non-test.
+        let lib = "pub fn f() {}\n#[cfg(test)]\nmod tests {\n}\n";
+        let run = |caps: &str| {
+            let cfg = format!("tests = true\nloc = {{ count = \"code\", {caps} }}");
+            check_snippet("tcb_boundary", &cfg, &[("tcb/a/src/lib.rs", lib)]).unwrap()
+        };
+        // Equal caps pass, exact or not.
+        assert!(run("max_non_test = 1, max_total = 4, exact = true").is_empty());
+        assert!(run("max_non_test = 1, max_total = 4").is_empty());
+        // Over a cap fails with the unchanged message, exact or not.
+        for exact in ["", ", exact = true"] {
+            let d = run(&format!("max_non_test = 1, max_total = 3{exact}"));
+            assert_eq!(d.len(), 1, "{d:#?}");
+            assert_eq!(
+                d[0].message, "the trusted code has 4 lines, tests included (cap 3)",
+                "{d:#?}"
+            );
+        }
+        // Under a cap passes without exact (back-compat) and fails with it.
+        assert!(run("max_non_test = 2, max_total = 5").is_empty());
+        assert!(run("max_non_test = 2, max_total = 5, exact = false").is_empty());
+        let d = run("max_non_test = 2, max_total = 5, exact = true");
+        let msgs: Vec<_> = d.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            msgs,
+            [
+                "the trusted code has 1 non-test lines but the cap is 2: lower the cap to 1",
+                "the trusted code has 4 lines, tests included but the cap is 5: lower the cap to 4",
+            ],
+            "{d:#?}"
+        );
+        assert!(
+            d.iter().all(|d| d
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("tcb/a: 4 lines, 1 non-test"))),
+            "{d:#?}"
+        );
     }
 
     #[test]

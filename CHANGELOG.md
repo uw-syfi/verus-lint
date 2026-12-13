@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.1
+## 0.7.1
 
 - `forbid_type_pattern` matches a type behind `&mut`, `dyn` and `impl`, and
   judges every interface position. The rule compared patterns against the
@@ -21,6 +21,13 @@
   were missed as above.
 - `ParsedFile::type_sites` lists every interface type position
   (`TypeSite`, `SiteKind`).
+## 0.7.0
+
+- `tcb_boundary` `loc.exact = true`: a cap above the measured count is refused
+  too ("the trusted code has 2780 non-test lines but the cap is 2795: lower the
+  cap to 2780"), so a change that shrinks the trusted code must lower the caps
+  in the same change and leaves no headroom a later change could spend unseen.
+  Off by default; the over-cap message is unchanged.
 
 ## 0.6.0
 
