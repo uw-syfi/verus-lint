@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.9
+
+- `no_cfg_on_proof_block` is now `no_cfg_on_ghost_stmt` and also covers `let ghost` and
+  `let tracked`: Verus ignores a `cfg`/`cfg_attr` on any ghost statement, so two cfg'd
+  `let ghost` twins both stay in the normal build and the second shadows the first. Exec `let`
+  stays allowed. The parsed fact `ParsedFile::cfg_proof_blocks` is now
+  `ParsedFile::cfg_ghost_stmts` (`CfgGhostStmt`, with the statement kind in `stmt`).
+
 ## 0.8.8
 
 - New rule `no_cfg_on_proof_block`: refuses a `#[cfg(..)]` or `#[cfg_attr(..)]` attribute on a

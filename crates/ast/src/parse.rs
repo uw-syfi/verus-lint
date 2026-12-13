@@ -182,10 +182,15 @@ pub struct LetTypeInfo {
     pub col: u32,
 }
 
-/// A `#[cfg(..)]` or `#[cfg_attr(..)]` attribute on a `proof { }` block expression or
-/// statement. Verus ignores it there, so the block is verified whatever the configuration.
+/// A `cfg` or `cfg_attr` attribute on a ghost statement.
+///
+/// A ghost statement is a `proof { }` block (expression or statement), a `let ghost` or a
+/// `let tracked`. Verus ignores the attribute there, so the statement is kept whatever the
+/// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CfgProofBlock {
+pub struct CfgGhostStmt {
+    /// The statement: `proof { }`, `let ghost` or `let tracked`.
+    pub stmt: &'static str,
     /// The attribute, tokens joined without spaces (`cfg(not(feature="x"))`).
     pub attr: String,
     /// Line of the attribute's `#`.
@@ -836,8 +841,9 @@ pub struct ParsedFile {
     pub expr_paths: Vec<ExprPathInfo>,
     /// `let` type annotations, in source order.
     pub let_types: Vec<LetTypeInfo>,
-    /// `cfg` and `cfg_attr` attributes on `proof { }` blocks, in source order.
-    pub cfg_proof_blocks: Vec<CfgProofBlock>,
+    /// `cfg` and `cfg_attr` attributes on ghost statements (`proof { }`, `let ghost`, `let
+    /// tracked`), in source order.
+    pub cfg_ghost_stmts: Vec<CfgGhostStmt>,
     /// Every type written in an item interface: parameters, returns, struct and enum fields,
     /// `type` alias targets, `const` and `static` types.
     pub type_sites: Vec<TypeSite>,
@@ -1675,6 +1681,25 @@ impl Collector {
         });
     }
 
+    /// Record each `cfg` or `cfg_attr` attribute among `attrs` of ghost statement `stmt`.
+    fn cfg_ghost_stmt<'a>(
+        &mut self,
+        stmt: &'static str,
+        attrs: impl Iterator<Item = &'a verus_syn::Attribute>,
+    ) {
+        for a in attrs {
+            if a.path().is_ident("cfg") || a.path().is_ident("cfg_attr") {
+                let (line, col) = pos(a.pound_token.span);
+                self.out.cfg_ghost_stmts.push(CfgGhostStmt {
+                    stmt,
+                    attr: compact(quote_tokens(&a.meta)),
+                    line,
+                    col,
+                });
+            }
+        }
+    }
+
     /// Record a `const` or `static` item's exempt span: from its keyword to its last token.
     fn exempt_item(&mut self, why: ExemptReason, keyword: Span, end: Span) {
         self.out.literal_exempt.push(LiteralExempt {
@@ -1929,16 +1954,7 @@ impl<'ast> Visit<'ast> for Collector {
                 verus_syn::Expr::Block(b) => &b.attrs,
                 _ => &[],
             };
-            for a in e.attrs.iter().chain(inner) {
-                if a.path().is_ident("cfg") || a.path().is_ident("cfg_attr") {
-                    let (line, col) = pos(a.pound_token.span);
-                    self.out.cfg_proof_blocks.push(CfgProofBlock {
-                        attr: compact(quote_tokens(&a.meta)),
-                        line,
-                        col,
-                    });
-                }
-            }
+            self.cfg_ghost_stmt("proof { }", e.attrs.iter().chain(inner));
         }
         if matches!(
             e.op,
@@ -2228,6 +2244,11 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_local(&mut self, l: &'ast verus_syn::Local) {
+        if l.ghost.is_some() {
+            self.cfg_ghost_stmt("let ghost", l.attrs.iter());
+        } else if l.tracked.is_some() {
+            self.cfg_ghost_stmt("let tracked", l.attrs.iter());
+        }
         if let verus_syn::Pat::Type(t) = &l.pat {
             let (line, col) = pos(t.ty.span());
             self.out.let_types.push(LetTypeInfo {

@@ -16,7 +16,7 @@ pub mod ghost_cfg_allowlist;
 pub mod ghost_trait_impl;
 pub mod lint_policy;
 pub mod modes;
-pub mod no_cfg_on_proof_block;
+pub mod no_cfg_on_ghost_stmt;
 pub mod no_duplicate_pub_type_name;
 pub mod no_exec_layers;
 pub mod no_magic_literal;
@@ -116,9 +116,9 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             require_main_call::factory,
         ),
         (
-            no_cfg_on_proof_block::ID,
-            no_cfg_on_proof_block::SUMMARY,
-            no_cfg_on_proof_block::factory,
+            no_cfg_on_ghost_stmt::ID,
+            no_cfg_on_ghost_stmt::SUMMARY,
+            no_cfg_on_ghost_stmt::factory,
         ),
         (
             no_duplicate_pub_type_name::ID,
