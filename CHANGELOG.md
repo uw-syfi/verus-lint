@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.4
+
+- New rule `declared_reads` (workspace scope): a crate declares every file outside its directory
+  that it reads by a literal path, in its manifest's `reads` list (`table`, default
+  `package.metadata.coral`; `key`, default `reads`; entries relative to the crate directory, each
+  covering a directory and everything under it). It sees a path built from `CARGO_MANIFEST_DIR`
+  (`env!`, `option_env!`, `std::env::var`/`var_os`) joined with the path-like string literals of
+  the same statement, and the literal argument of `include_str!`, `include_bytes!` and `include!`,
+  resolved relative to the source file. Cargo records no dependency edge for such a read, so a
+  tool that selects crates from the dependency graph would otherwise miss the reader. The finding
+  names the directory to add. A path assembled across statements or held in a variable is not
+  seen.
+
 ## 0.8.3
 
 - The workspace walk enters dot-directories (only `target`, `.git` and `skip_dirs` are skipped).
