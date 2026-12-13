@@ -1,11 +1,11 @@
 //! Diagnostics: what a rule reports, and how the runner prints it.
 
 use crate::config::Level;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One finding. A rule fills `file`, `line`, `col`, `message` and `help`; the runner fills
 /// `rule` (the instance id), `kind` (the rule's id) and `level`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Diagnostic {
     /// Workspace-relative file, `/`-separated; `None` for a workspace-level finding.
     pub file: Option<String>,

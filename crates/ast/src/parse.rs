@@ -12,7 +12,7 @@ use verus_syn::spanned::Spanned;
 use verus_syn::visit::{self, Visit};
 
 /// What a token is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TokKind {
     /// An identifier or keyword.
     Ident,
@@ -30,7 +30,7 @@ pub enum TokKind {
 }
 
 /// One token of the flat token list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tok {
     /// Kind.
     pub kind: TokKind,
@@ -72,7 +72,7 @@ impl Tok {
 }
 
 /// A function's mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FnMode {
     /// `spec fn`, `spec(checked) fn`, `open spec fn`, `closed spec fn`.
     Spec,
@@ -83,7 +83,7 @@ pub enum FnMode {
 }
 
 /// One function, method or trait method.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independent facts about one function"
@@ -140,7 +140,7 @@ pub struct FnInfo {
 
 /// An `assume_specification[ path ](..) -> T` item: a trusted specification for a function the
 /// verifier does not check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AssumeSpecInfo {
     /// The function path inside the brackets, tokens joined without spaces.
     pub path: String,
@@ -157,7 +157,7 @@ pub struct AssumeSpecInfo {
 }
 
 /// A path used as an expression (`Tracked::assume_new`, the callee of a call or a function value).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExprPathInfo {
     /// The segment identifiers joined by `::`, generic arguments dropped; a `<T as Tr>::f` or
     /// `<T>::f` qualifier contributes the last identifier of `T` first (`Tracked::assume_new`
@@ -172,7 +172,7 @@ pub struct ExprPathInfo {
 }
 
 /// The type annotation of a `let` (`let x: T = ..`, `let tracked x: T = ..`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LetTypeInfo {
     /// The annotated type.
     pub tree: TypeTree,
@@ -187,7 +187,8 @@ pub struct LetTypeInfo {
 /// A ghost statement is a `proof { }` block (expression or statement), a `let ghost` or a
 /// `let tracked`. Verus ignores the attribute there, so the statement is kept whatever the
 /// configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Deserialize: by hand in `crate::cache` (a `&'static str` field).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CfgGhostStmt {
     /// The statement: `proof { }`, `let ghost` or `let tracked`.
     pub stmt: &'static str,
@@ -200,7 +201,7 @@ pub struct CfgGhostStmt {
 }
 
 /// One function parameter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Param {
     /// The bound name, if the pattern is a plain identifier (`n` in `n: u64`, `mut n: u64`).
     pub name: Option<String>,
@@ -213,7 +214,7 @@ pub struct Param {
 }
 
 /// The function enclosing a construct.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FnCtx {
     /// Name.
     pub name: String,
@@ -225,7 +226,7 @@ pub struct FnCtx {
 
 /// A struct pattern that ignores fields: `Foo { a, .. }` (`tuple: false`) or `Foo(..)` / `Foo(a, ..)`
 /// (`tuple: true`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestPattern {
     /// The struct or variant path, segments joined by `::`.
     pub path: String,
@@ -240,7 +241,7 @@ pub struct RestPattern {
 }
 
 /// One `match` arm.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independent facts about one arm"
@@ -267,7 +268,7 @@ pub struct ArmInfo {
 }
 
 /// What a closure's body is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClosureBody {
     /// A single identifier (`|x| x`).
     Ident(String),
@@ -278,7 +279,7 @@ pub enum ClosureBody {
 }
 
 /// A closure that is not the operand of a quantifier (`forall|x| ..`, `exists`, `choose`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClosureInfo {
     /// Each parameter's pattern, tokens joined without spaces and the type dropped (`x`, `_`).
     pub params: Vec<String>,
@@ -293,7 +294,7 @@ pub struct ClosureInfo {
 }
 
 /// A `reveal(..)`, `reveal_with_fuel(..)` or `hide(..)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RevealInfo {
     /// The revealed path, segments joined by `::`.
     pub path: String,
@@ -306,7 +307,7 @@ pub struct RevealInfo {
 }
 
 /// One path a `use` item imports, groups expanded: `use a::{b::C, d::*};` gives `a::b::C` and `a::d::*`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsePath {
     /// Segments joined by `::` (a leading `::` dropped); a glob ends in `::*`.
     pub path: String,
@@ -317,7 +318,7 @@ pub struct UsePath {
 }
 
 /// What a type definition is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypeKind {
     /// `struct`.
     Struct,
@@ -340,7 +341,7 @@ impl TypeKind {
 }
 
 /// An item-level `struct`, `enum` or `type` definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypeDef {
     /// Which.
     pub kind: TypeKind,
@@ -366,7 +367,7 @@ pub struct TypeDef {
 }
 
 /// One field of a struct, named (`pub a: u64`) or positional (`pub u64` in a tuple struct).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StructField {
     /// The name; `None` for a positional field.
     pub name: Option<String>,
@@ -384,7 +385,7 @@ pub struct StructField {
 }
 
 /// A trait named in a `#[derive(..)]` attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeriveInfo {
     /// The last path segment (`Clone` in `core::clone::Clone`).
     pub name: String,
@@ -396,7 +397,8 @@ pub struct DeriveInfo {
 
 /// A top-level item of a file (outside any module, function or impl; the items of a top-level
 /// `verus! { }` body count): what a crate root exports when the item is `pub`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Deserialize: by hand in `crate::cache` (a `&'static str` field).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SurfaceItem {
     /// The item keyword: `mod`, `fn`, `struct`, `enum`, `union`, `type`, `trait`, `const`,
     /// `static` or `use`.
@@ -414,7 +416,7 @@ pub struct SurfaceItem {
 }
 
 /// A named struct field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FieldInfo {
     /// The struct.
     pub strukt: String,
@@ -431,7 +433,7 @@ pub struct FieldInfo {
 }
 
 /// What a [`TypeSite`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SiteKind {
     /// A function parameter (`owner` is the function).
     Param,
@@ -449,7 +451,7 @@ pub enum SiteKind {
 
 /// One place where a type is written in an item's interface: a parameter, a return type, a field,
 /// a `type` alias target, or a `const`/`static` type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypeSite {
     /// The position.
     pub kind: SiteKind,
@@ -510,7 +512,7 @@ pub fn type_nodes(ty: &verus_syn::Type) -> Vec<String> {
 /// The type, and the types written directly inside it (generic arguments, the referent of a
 /// reference, slice and array elements, tuple members, ...), each a tree of its own.
 /// [`type_nodes`] lists the same types flat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypeTree {
     /// The type, tokens joined without spaces.
     pub text: String,
@@ -559,7 +561,7 @@ pub fn type_tree(ty: &verus_syn::Type) -> TypeTree {
 }
 
 /// A `use` binding that renames: `use a::b::Thing as Other;`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UseRename {
     /// The original name.
     pub name: String,
@@ -572,7 +574,7 @@ pub struct UseRename {
 }
 
 /// `type Alias = Target;`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypeAlias {
     /// The alias.
     pub name: String,
@@ -585,7 +587,7 @@ pub struct TypeAlias {
 }
 
 /// `mod name;` or `mod name { .. }`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModDecl {
     /// The module name.
     pub name: String,
@@ -605,7 +607,7 @@ pub struct ModDecl {
 
 /// An attribute: its path (`verifier::external_body`, `verifier`, `trigger`) and the
 /// identifiers in its arguments (`rlimit` in `#[verifier::rlimit(20)]` and `#[verifier(rlimit(20))]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttrInfo {
     /// Path segments joined by `::`.
     pub path: String,
@@ -625,7 +627,7 @@ pub struct AttrInfo {
 }
 
 /// An attribute a `cfg_attr` applies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NestedAttr {
     /// Path segments joined by `::`.
     pub path: String,
@@ -634,7 +636,7 @@ pub struct NestedAttr {
 }
 
 /// A macro invocation (`println!(..)`, `verus! { }`, `assert!(..)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MacroCall {
     /// The last path segment.
     pub name: String,
@@ -645,7 +647,7 @@ pub struct MacroCall {
 }
 
 /// What a documentable item is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ItemKind {
     /// `const` (free, associated or trait).
     Const,
@@ -701,7 +703,7 @@ impl ItemKind {
 }
 
 /// One `trait` definition and the items an impl must supply only in a Verus build.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TraitInfo {
     /// The trait's name.
     pub name: String,
@@ -718,7 +720,7 @@ pub struct TraitInfo {
 }
 
 /// One `impl Trait for Type` block (negative impls excluded).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TraitImplInfo {
     /// The last identifier of the trait path (`Device` in `impl a::Device for X`).
     pub trait_name: String,
@@ -737,7 +739,7 @@ pub struct TraitImplInfo {
 }
 
 /// A documentable item and its doc comment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ItemDoc {
     /// Which kind of item.
     pub kind: ItemKind,
@@ -755,7 +757,7 @@ pub struct ItemDoc {
 }
 
 /// Why a numeric literal in a [`LiteralExempt`] span is not a magic number.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExemptReason {
     /// Inside a `const` item: its type (array lengths) and initializer.
     ConstItem,
@@ -772,7 +774,7 @@ pub enum ExemptReason {
 }
 
 /// A source span, both ends inclusive, in which numeric literals carry an [`ExemptReason`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LiteralExempt {
     /// First position `(line, col)`.
     pub from: (u32, u32),
@@ -791,13 +793,15 @@ impl LiteralExempt {
 }
 
 /// Facts of one parsed source file. Immutable after [`ParsedFile::parse`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ParsedFile {
     /// Workspace-relative path, `/`-separated.
     pub path: String,
     /// Index of the owning crate in [`crate::Workspace::crates`], if any.
+    #[serde(skip)]
     pub crate_index: Option<usize>,
     /// The source text.
+    #[serde(skip)]
     pub source: String,
     /// The whole file is test code (it matches `[ast] test_files`).
     pub is_test_file: bool,

@@ -1,5 +1,6 @@
 //! The workspace: its crates and parsed files, and the per-rule view rules read.
 
+use crate::cache::ParseCache;
 use crate::ledger::Ledger;
 use crate::parse::ParsedFile;
 use anyhow::{Context, Result};
@@ -35,6 +36,8 @@ pub struct Workspace {
     pub test_files: GlobSet,
     /// Ledgers read so far, by configured path (each is read once per run).
     ledgers: Mutex<BTreeMap<String, Option<Arc<Ledger>>>>,
+    /// Per file, its [`ParseCache`] key when loaded through one (empty otherwise).
+    pub(crate) parse_keys: Vec<[u8; 32]>,
 }
 
 /// Compile workspace-relative globs: `*` stays inside one directory, `**` crosses them.
@@ -106,6 +109,19 @@ impl Workspace {
     /// # Errors
     /// No readable `Cargo.toml` at `root`, or a bad glob.
     pub fn load(root: &Path, test_files: &[String], skip_dirs: &[String]) -> Result<Self> {
+        Self::load_with(root, test_files, skip_dirs, None)
+    }
+
+    /// [`Workspace::load`], reading and storing parsed files in `cache` when given.
+    ///
+    /// # Errors
+    /// As [`Workspace::load`].
+    pub fn load_with(
+        root: &Path,
+        test_files: &[String],
+        skip_dirs: &[String],
+        cache: Option<&ParseCache>,
+    ) -> Result<Self> {
         let root = root
             .canonicalize()
             .with_context(|| format!("workspace root {}", root.display()))?;
@@ -169,15 +185,25 @@ impl Workspace {
             }
         }
         jobs.sort_by(|a, b| a.1.cmp(&b.1));
-        let files: Vec<ParsedFile> = jobs
+        let files: Vec<(ParsedFile, Option<[u8; 32]>)> = jobs
             .par_iter()
             .map(|(ci, r, p)| {
                 let src = std::fs::read_to_string(p).unwrap_or_default();
-                let mut f = ParsedFile::parse(r, src, tests.is_match(r));
+                let is_test = tests.is_match(r);
+                let (mut f, key) = match cache {
+                    Some(c) => {
+                        let (f, key) = c.parse(r, src, is_test);
+                        (f, Some(key))
+                    }
+                    None => (ParsedFile::parse(r, src, is_test), None),
+                };
                 f.crate_index = Some(*ci);
-                f
+                (f, key)
             })
             .collect();
+        let (files, parse_keys): (Vec<ParsedFile>, Vec<Option<[u8; 32]>>) =
+            files.into_iter().unzip();
+        let parse_keys = parse_keys.into_iter().flatten().collect();
         let mut crates: Vec<CrateInfo> = crates.into_iter().map(|(c, _)| c).collect();
         for (i, f) in files.iter().enumerate() {
             if let Some(ci) = f.crate_index {
@@ -191,6 +217,7 @@ impl Workspace {
             virtual_files: BTreeMap::new(),
             test_files: tests,
             ledgers: Mutex::default(),
+            parse_keys,
         };
         ws.mark_cfg_test_module_files();
         Ok(ws)
@@ -277,6 +304,7 @@ impl Workspace {
             virtual_files,
             test_files: tests,
             ledgers: Mutex::default(),
+            parse_keys: Vec::new(),
         };
         ws.mark_cfg_test_module_files();
         Ok(ws)
