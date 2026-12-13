@@ -1,0 +1,5 @@
+# The toolchain CI and every build use: a new stable clippy adds lints, so an unpinned toolchain can turn main red
+# with no change here. Bump it in a change that fixes what the new version reports.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

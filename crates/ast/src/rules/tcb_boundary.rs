@@ -740,8 +740,10 @@ mod tests {
             check_snippet("tcb_boundary", &cfg, &[("tcb/a/src/lib.rs", lib)]).unwrap()
         };
         // Equal caps pass, exact or not.
-        assert!(run("max_non_test = 1, max_total = 4, exact = true").is_empty());
-        assert!(run("max_non_test = 1, max_total = 4").is_empty());
+        let d = run("max_non_test = 1, max_total = 4, exact = true");
+        assert!(d.is_empty(), "{d:#?}");
+        let d = run("max_non_test = 1, max_total = 4");
+        assert!(d.is_empty(), "{d:#?}");
         // Over a cap fails with the unchanged message, exact or not.
         for exact in ["", ", exact = true"] {
             let d = run(&format!("max_non_test = 1, max_total = 3{exact}"));
@@ -752,8 +754,10 @@ mod tests {
             );
         }
         // Under a cap passes without exact (back-compat) and fails with it.
-        assert!(run("max_non_test = 2, max_total = 5").is_empty());
-        assert!(run("max_non_test = 2, max_total = 5, exact = false").is_empty());
+        let d = run("max_non_test = 2, max_total = 5");
+        assert!(d.is_empty(), "{d:#?}");
+        let d = run("max_non_test = 2, max_total = 5, exact = false");
+        assert!(d.is_empty(), "{d:#?}");
         let d = run("max_non_test = 2, max_total = 5, exact = true");
         let msgs: Vec<_> = d.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(

@@ -335,7 +335,8 @@ mod tests {
     fn clean_capability_struct_passes() {
         let src = "verus! {\npub struct Sealed { inner: u64, pub(crate) meta: u32 }\n\
                    impl Sealed { #[verifier::type_invariant] spec fn inv(self) -> bool { self.inner > 0 } }\n}\n";
-        assert!(run(src).is_empty());
+        let m = run(src);
+        assert!(m.is_empty(), "{m:?}");
     }
 
     #[test]
