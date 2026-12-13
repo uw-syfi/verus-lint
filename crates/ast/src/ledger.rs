@@ -4,6 +4,12 @@
 //! (a trusted-code inventory, an allowlist of call sites). One table is a header row, a
 //! separator row and body rows; any non-table line ends it.
 //!
+//! A table row may span several lines: each line right after a row line (or after one of its
+//! continuation lines) that is not blank and is indented deeper than the row's first line
+//! continues the row, as if it were joined to it with one space. So long prose cells can hold one
+//! sentence per line, and two changes to different sentences touch different lines. Rules read
+//! the joined rows ([`logical_lines`]); a row's line number is its first line's.
+//!
 //! A ledger path names a file or a directory. A directory ledger holds one row per file: every
 //! `.md` file under it, at any depth, holds the rows named by its path relative to the
 //! directory without `.md` (`TRUSTED.d/open-once.md` holds row `open-once`, `TRUSTED.d/core/tcb.md`
@@ -37,13 +43,45 @@ fn cells(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every table in `text`.
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The lines of `text` with each table row's continuation lines joined to it.
+///
+/// Each continuation is joined with one space, its leading whitespace dropped; an entry is
+/// `(1-based line of the first line, text)`. A continuation line follows a line starting with `|` (after indentation) or another
+/// continuation, is not blank, and is indented deeper than that row's first line. Every other
+/// line is returned as it is.
+#[must_use]
+pub fn logical_lines(text: &str) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    // The indentation of the row the last line belongs to, while that line is a row's.
+    let mut row: Option<usize> = None;
+    for (i, line) in text.lines().enumerate() {
+        if let Some(k) = row
+            && !line.trim().is_empty()
+            && indent(line) > k
+            && let Some((_, last)) = out.last_mut()
+        {
+            last.push(' ');
+            last.push_str(line.trim());
+            continue;
+        }
+        row = line.trim_start().starts_with('|').then(|| indent(line));
+        out.push((u32::try_from(i + 1).unwrap_or(u32::MAX), line.to_string()));
+    }
+    out
+}
+
+/// Every table in `text` (rows spanning several lines joined, see [`logical_lines`]).
 #[must_use]
 pub fn tables(text: &str) -> Vec<MdTable> {
     let mut out: Vec<MdTable> = Vec::new();
     let mut cur: Option<MdTable> = None;
     let mut saw_sep = false;
-    for (i, line) in text.lines().enumerate() {
+    for (n, line) in logical_lines(text) {
+        let line = line.as_str();
         if !line.trim_start().starts_with('|') {
             out.extend(cur.take());
             continue;
@@ -64,7 +102,7 @@ pub fn tables(text: &str) -> Vec<MdTable> {
                 {
                     saw_sep = true;
                 } else {
-                    t.rows.push((u32::try_from(i + 1).unwrap_or(u32::MAX), c));
+                    t.rows.push((n, c));
                 }
             }
         }
@@ -277,6 +315,30 @@ mod tests {
         assert_eq!(backticked(&t[0].rows[0].1[1]), ["x.rs", "y.rs"]);
         assert!(table_with(&t, &["K", "V"]).is_some());
         assert_eq!(count("2,193"), Some(2193));
+    }
+
+    #[test]
+    fn rows_continue_on_deeper_indented_lines() {
+        let one = "| Row | Sites | Premise |\n| --- | --- | --- |\n| `a` | `x.rs` | First. Second. | `b.rs` |\n";
+        let wrapped = "| Row | Sites | Premise |\n| --- | --- | --- |\n| `a` | `x.rs` | First.\n  Second.\n  | `b.rs` |\n";
+        assert_eq!(tables(one), tables(wrapped));
+        assert_eq!(tables(wrapped)[0].rows[0].0, 3);
+        assert_eq!(
+            logical_lines("x\n| `a` | b\n  c |\nd\n"),
+            [
+                (1, "x".to_string()),
+                (2, "| `a` | b c |".to_string()),
+                (4, "d".to_string())
+            ]
+        );
+        // Not a continuation: a blank line, a line at the row's own indentation (prose after the
+        // table, or the next row of an indented table), a deeper line after prose.
+        let t = tables("| K |\n| --- |\n| a |\n\n  b\n");
+        assert_eq!(t[0].rows, [(3, vec!["a".to_string()])]);
+        let t = tables("  | K |\n  | --- |\n  | a |\n  | b |\n  c\n");
+        assert_eq!(t[0].rows.len(), 2);
+        assert_eq!(t[0].rows[1].1, ["b"]);
+        assert_eq!(logical_lines("p\n  q\n").len(), 2);
     }
 
     #[test]
