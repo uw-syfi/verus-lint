@@ -130,6 +130,56 @@ pub struct FnInfo {
     pub params_end: (u32, u32),
     /// Positions of the body's braces (`None` without a body).
     pub body_span: Option<((u32, u32), (u32, u32))>,
+    /// The function's own generic type parameter names (`T` in `fn f<T, const N: usize>`).
+    pub type_params: Vec<String>,
+    /// The return type as a tree (`None` for `()`).
+    pub output_tree: Option<TypeTree>,
+    /// The return value is declared `tracked` (`-> tracked T`, `-> (tracked r: T)`).
+    pub output_tracked: bool,
+}
+
+/// An `assume_specification[ path ](..) -> T` item: a trusted specification for a function the
+/// verifier does not check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssumeSpecInfo {
+    /// The function path inside the brackets, tokens joined without spaces.
+    pub path: String,
+    /// The item's own generic type parameter names.
+    pub type_params: Vec<String>,
+    /// The return type as a tree (`None` for `()`).
+    pub output_tree: Option<TypeTree>,
+    /// The return value is declared `tracked`.
+    pub output_tracked: bool,
+    /// Line of the `assume_specification` keyword.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// A path used as an expression (`Tracked::assume_new`, the callee of a call or a function value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExprPathInfo {
+    /// The segment identifiers joined by `::`, generic arguments dropped; a `<T as Tr>::f` or
+    /// `<T>::f` qualifier contributes the last identifier of `T` first (`Tracked::assume_new`
+    /// for `<Tracked<P>>::assume_new`).
+    pub path: String,
+    /// Every generic argument type written in the path (turbofish or qualifier), as trees.
+    pub generic_args: Vec<TypeTree>,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// The type annotation of a `let` (`let x: T = ..`, `let tracked x: T = ..`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LetTypeInfo {
+    /// The annotated type.
+    pub tree: TypeTree,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
 }
 
 /// One function parameter.
@@ -768,6 +818,12 @@ pub struct ParsedFile {
     pub use_paths: Vec<UsePath>,
     /// Named struct fields.
     pub fields: Vec<FieldInfo>,
+    /// `assume_specification` items.
+    pub assume_specs: Vec<AssumeSpecInfo>,
+    /// Paths used as expressions, in source order.
+    pub expr_paths: Vec<ExprPathInfo>,
+    /// `let` type annotations, in source order.
+    pub let_types: Vec<LetTypeInfo>,
     /// Every type written in an item interface: parameters, returns, struct and enum fields,
     /// `type` alias targets, `const` and `static` types.
     pub type_sites: Vec<TypeSite>,
@@ -1180,6 +1236,30 @@ fn derives(attrs: &[verus_syn::Attribute]) -> Vec<DeriveInfo> {
     out
 }
 
+/// The type parameters' names, skipping lifetimes and const parameters.
+fn fn_type_params(g: &verus_syn::Generics) -> Vec<String> {
+    g.params
+        .iter()
+        .filter_map(|p| match p {
+            verus_syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A return type's tree and whether the value is declared `tracked`.
+fn output_facts(out: &verus_syn::ReturnType) -> (Option<TypeTree>, bool) {
+    match out {
+        verus_syn::ReturnType::Default => (None, false),
+        verus_syn::ReturnType::Type(_, tracked, name, ty) => {
+            let named_tracked = name
+                .as_ref()
+                .is_some_and(|n| compact(quote_tokens(&n.1)).starts_with("tracked"));
+            (Some(type_tree(ty)), tracked.is_some() || named_tracked)
+        }
+    }
+}
+
 /// The generic parameters' names when all are type parameters ([`TypeDef::type_params`]).
 fn type_params(g: &verus_syn::Generics) -> Option<Vec<String>> {
     g.params
@@ -1493,7 +1573,11 @@ impl Collector {
         let in_trait_impl = impl_trait.is_some();
         let public = public || self.in_trait || in_trait_impl;
         self.fn_sites(sig, &params, public, (line, col));
+        let (output_tree, output_tracked) = output_facts(&sig.output);
         self.out.fns.push(FnInfo {
+            type_params: fn_type_params(&sig.generics),
+            output_tree,
+            output_tracked,
             public,
             impl_self,
             impl_trait,
@@ -2066,6 +2150,61 @@ impl<'ast> Visit<'ast> for Collector {
             });
         }
         visit::visit_expr_binary(self, e);
+    }
+
+    fn visit_assume_specification(&mut self, i: &'ast verus_syn::AssumeSpecification) {
+        let (line, col) = pos(i.assume_specification.span);
+        let (output_tree, output_tracked) = output_facts(&i.output);
+        self.out.assume_specs.push(AssumeSpecInfo {
+            path: compact(quote_tokens(&i.path)),
+            type_params: fn_type_params(&i.generics),
+            output_tree,
+            output_tracked,
+            line,
+            col,
+        });
+        visit::visit_assume_specification(self, i);
+    }
+
+    fn visit_expr_path(&mut self, e: &'ast verus_syn::ExprPath) {
+        let mut segs = Vec::new();
+        let mut generic_args = Vec::new();
+        if let Some(q) = &e.qself {
+            if let Some(id) = last_ident_of_type(&q.ty) {
+                segs.push(id);
+            }
+            generic_args.push(type_tree(&q.ty));
+        }
+        for s in &e.path.segments {
+            segs.push(s.ident.to_string());
+            if let verus_syn::PathArguments::AngleBracketed(a) = &s.arguments {
+                for g in &a.args {
+                    if let verus_syn::GenericArgument::Type(t) = g {
+                        generic_args.push(type_tree(t));
+                    }
+                }
+            }
+        }
+        let (line, col) = pos(e.span());
+        self.out.expr_paths.push(ExprPathInfo {
+            path: segs.join("::"),
+            generic_args,
+            line,
+            col,
+        });
+        visit::visit_expr_path(self, e);
+    }
+
+    fn visit_local(&mut self, l: &'ast verus_syn::Local) {
+        if let verus_syn::Pat::Type(t) = &l.pat {
+            let (line, col) = pos(t.ty.span());
+            self.out.let_types.push(LetTypeInfo {
+                tree: type_tree(&t.ty),
+                line,
+                col,
+            });
+        }
+        visit::visit_local(self, l);
     }
 
     fn visit_expr_method_call(&mut self, e: &'ast verus_syn::ExprMethodCall) {
