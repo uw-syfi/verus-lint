@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,7 +49,7 @@ impl ParseCache {
     pub fn open(dir: &Path) -> Result<Self> {
         let exe = std::env::current_exe().context("locating the running executable")?;
         let bytes = std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?;
-        Ok(Self::with_build(dir, Sha256::digest(&bytes).into())?)
+        Self::with_build(dir, Sha256::digest(&bytes).into())
     }
 
     /// Open the cache at `dir` with an explicit build key (tests use it to stand for two builds).
@@ -79,7 +80,10 @@ impl ParseCache {
     }
 
     fn entry(&self, key: &[u8; 32]) -> PathBuf {
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = key.iter().fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
         self.dir.join(&hex[..2]).join(hex)
     }
 
@@ -168,16 +172,16 @@ impl ParseCache {
                 .strip_prefix(key.as_slice())?;
             postcard::from_bytes(body).ok()
         });
-        match got {
-            Some(m) => {
-                self.finding_hits.fetch_add(1, Ordering::Relaxed);
-                m
-            }
-            None => {
+        got.map_or_else(
+            || {
                 self.finding_misses.fetch_add(1, Ordering::Relaxed);
                 BTreeMap::new()
-            }
-        }
+            },
+            |m| {
+                self.finding_hits.fetch_add(1, Ordering::Relaxed);
+                m
+            },
+        )
     }
 
     /// Store `findings` under `key`. A failed write only costs a later recomputation.

@@ -10,6 +10,7 @@ use anyhow::{Result, anyhow};
 use globset::GlobSet;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -473,8 +474,9 @@ fn config_key(cfg: &AstConfig, insts: &[Instance]) -> Vec<u8> {
     let mut out = format!("{:?}\n", cfg.test_files);
     for inst in insts {
         if let Some(c) = cfg.rules.get(&inst.id) {
-            out.push_str(&format!(
-                "{:?}\n",
+            let _ = writeln!(
+                out,
+                "{:?}",
                 (
                     &inst.id,
                     &c.kind,
@@ -486,7 +488,7 @@ fn config_key(cfg: &AstConfig, insts: &[Instance]) -> Vec<u8> {
                     c.report_unused_exclude,
                     &c.params
                 )
-            ));
+            );
         }
     }
     out.into_bytes()
