@@ -599,6 +599,7 @@ mod tests {
         let src = "#[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\n::core::compile_error!(\"x\");\n";
         let d = check_snippet("ghost_cfg_allowlist", "", &[("a/src/lib.rs", src)]).unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(run(src).is_empty());
+        let d = run(src);
+        assert!(d.is_empty(), "{d:#?}");
     }
 }

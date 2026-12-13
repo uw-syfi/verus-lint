@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2
+
+- CI builds with the toolchain `rust-toolchain.toml` pins (1.100.1, with rustfmt and clippy), so a new
+  stable clippy can no longer turn main red without a change here.
+- Code fixes for clippy 1.100: `cli::main_with` and `cli::run_args` drop a bare `#[must_use]`
+  (`ExitCode` is already must-use; `double_must_use`), and tests that asserted emptiness now print
+  the value on failure (`assert_is_empty`).
+
 ## 0.8.1
 
 - New rule `declared_premises` (workspace scope): each included file (a crate's claim module)
