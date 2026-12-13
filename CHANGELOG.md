@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.12
+
+- `capability_hygiene`: an array `[T; N]` is a plain item exactly when its element `T` is one
+  (a scalar, the struct's type parameter, a `ghost_wrappers` type, a plain value, or such an
+  array, recursively). A struct holding a `[u64; 64]` table may be `Copy`: copying it copies
+  scalars and grants nothing. An array of a capability (`[Tracked<HostPerm>; 4]`, nested
+  `[[Tracked<HostPerm>; 2]; 2]`) or of a non-plain type (`[DevAddr; 2]`, `[&'static u64; 2]`)
+  still makes neither.
+
 ## 0.8.11
 
 - Markdown ledgers: a table row may span several lines. A line right after a row line (or one

@@ -13,7 +13,8 @@
 //!
 //! * a *plain value*: every field is one of `scalars` (the primitive integers, `bool`, `char`,
 //!   `f32`, `f64`), the struct's own type parameter, one of `ghost_wrappers` (default `Ghost`)
-//!   of any type, an array `[T; N]` of such a scalar, parameter or plain value, or a plain value. It may also implement `value_traits` (default `Copy`,
+//!   of any type, an array `[T; N]` whose element is itself one of these (recursively: nested
+//!   arrays and arrays of `Ghost<_>` follow the same rule), or a plain value. It may also implement `value_traits` (default `Copy`,
 //!   `Clone`). A ghost field is spec-only and erased, so copying it copies no authority; a
 //!   tracked permission inside it (`Ghost<Tracked<DevWritePerm>>`) still makes a capability.
 //! * an *owned value*: every field is a plain item, an owned value, or one of `owned_containers`
@@ -125,8 +126,8 @@ enum Shape {
     Container(Box<Self>),
     /// A ghost wrapper of any type (erased: no runtime data, no authority).
     Ghost,
-    /// An array `[T; N]` of a parameter or one identifier (copied element by element: plain when
-    /// its element is).
+    /// An array `[T; N]` whose element is a parameter, one identifier, a ghost wrapper or an array
+    /// of those (copied element by element: plain exactly when its element is).
     Array(Box<Self>),
     /// Anything else.
     Other,
@@ -150,8 +151,8 @@ impl Rule {
             && ty.text.contains(';')
             && let [elem] = ty.children.as_slice()
         {
-            return match item(elem) {
-                Shape::Other => Shape::Other,
+            return match self.shape(elem, params) {
+                Shape::Other | Shape::Container(_) => Shape::Other,
                 s => Shape::Array(Box::new(s)),
             };
         }
@@ -199,16 +200,24 @@ impl Rule {
                 if fields.is_empty() || found.contains(*name) {
                     continue;
                 }
-                let item = |s: &Shape| match s {
-                    Shape::Param | Shape::Ghost => true,
-                    Shape::Ident(n) => {
-                        self.0.scalars.contains(n) || base.contains(n) || found.contains(n)
+                fn item(
+                    s: &Shape,
+                    scalars: &[String],
+                    base: &BTreeSet<String>,
+                    found: &BTreeSet<String>,
+                ) -> bool {
+                    match s {
+                        Shape::Param | Shape::Ghost => true,
+                        Shape::Ident(n) => {
+                            scalars.contains(n) || base.contains(n) || found.contains(n)
+                        }
+                        Shape::Array(inner) => item(inner, scalars, base, found),
+                        _ => false,
                     }
-                    _ => false,
-                };
+                }
+                let item = |s: &Shape| item(s, &self.0.scalars, base, &found);
                 let ok = fields.iter().all(|f| match f {
                     Shape::Container(inner) => containers && item(inner),
-                    Shape::Array(inner) => item(inner),
                     s => item(s),
                 });
                 if ok {
@@ -460,7 +469,7 @@ mod tests {
             assert!(m.is_empty(), "{field}: {m:?}");
         }
         // An array of a scalar is copied element by element: the struct stays a plain value.
-        for field in ["start: [u64; 2]", "start: [u64; 64]"] {
+        for field in ["start: [u64; 2]", "start: [u64; 64]", "start: [[u64; 2]; 2]", "start: [Ghost<int>; 2]"] {
             let m = run(&src.replace("start: u64", field));
             assert!(m.is_empty(), "{field}: {m:?}");
         }
@@ -470,6 +479,8 @@ mod tests {
             "start: Ghost<Tracked<DevWritePerm>>",
             "start: Tracked<int>",
             "start: [Tracked<DevWritePerm>; 2]",
+            "start: [Tracked<HostPerm>; 4]",
+            "start: [[Tracked<HostPerm>; 2]; 2]",
             "start: [DevAddr; 2]",
             "start: [&'static u64; 2]",
         ] {
