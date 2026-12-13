@@ -1088,10 +1088,10 @@ impl Collector {
         vis_counts: bool,
     ) {
         for (ix, f) in fields.iter().enumerate() {
-            let (name, index, at) = match &f.ident {
-                Some(id) => (Some(id.to_string()), None, pos(id.span())),
-                None => (None, Some(ix), pos(f.ty.span())),
-            };
+            let (name, index, at) = f.ident.as_ref().map_or_else(
+                || (None, Some(ix), pos(f.ty.span())),
+                |id| (Some(id.to_string()), None, pos(id.span())),
+            );
             let public = public && (!vis_counts || is_pub(&f.vis));
             self.type_site(
                 SiteKind::Field,
@@ -1102,6 +1102,39 @@ impl Collector {
                 at,
                 &f.ty,
             );
+        }
+    }
+
+    /// Record a function's parameter and return type positions.
+    fn fn_sites(
+        &mut self,
+        sig: &verus_syn::Signature,
+        params: &[Param],
+        public: bool,
+        (line, col): (u32, u32),
+    ) {
+        let fname = sig.ident.to_string();
+        for (a, p) in sig
+            .inputs
+            .iter()
+            .filter_map(|a| match &a.kind {
+                verus_syn::FnArgKind::Typed(t) => Some(t),
+                verus_syn::FnArgKind::Receiver(_) => None,
+            })
+            .zip(params)
+        {
+            self.type_site(
+                SiteKind::Param,
+                fname.clone(),
+                p.name.clone(),
+                None,
+                public,
+                (p.line, p.col),
+                &a.ty,
+            );
+        }
+        if let verus_syn::ReturnType::Type(_, _, _, ty) = &sig.output {
+            self.type_site(SiteKind::Return, fname, None, None, public, (line, col), ty);
         }
     }
 
@@ -1175,30 +1208,7 @@ impl Collector {
         let (impl_self, impl_trait) = self.impl_ctx.clone().unwrap_or((None, None));
         let in_trait_impl = impl_trait.is_some();
         let public = public || self.in_trait || in_trait_impl;
-        let fname = sig.ident.to_string();
-        for (a, p) in sig
-            .inputs
-            .iter()
-            .filter_map(|a| match &a.kind {
-                verus_syn::FnArgKind::Typed(t) => Some(t),
-                verus_syn::FnArgKind::Receiver(_) => None,
-            })
-            .zip(&params)
-        {
-            let p: &Param = p;
-            self.type_site(
-                SiteKind::Param,
-                fname.clone(),
-                p.name.clone(),
-                None,
-                public,
-                (p.line, p.col),
-                &a.ty,
-            );
-        }
-        if let verus_syn::ReturnType::Type(_, _, _, ty) = &sig.output {
-            self.type_site(SiteKind::Return, fname, None, None, public, (line, col), ty);
-        }
+        self.fn_sites(sig, &params, public, (line, col));
         self.out.fns.push(FnInfo {
             public,
             impl_self,
