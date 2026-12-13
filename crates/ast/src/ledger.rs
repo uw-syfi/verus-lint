@@ -47,9 +47,10 @@ fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// The lines of `text` with each table row's continuation lines joined to it (one space each,
-/// the continuation's leading whitespace dropped): `(1-based line of the first line, text)`. A
-/// continuation line follows a line starting with `|` (after indentation) or another
+/// The lines of `text` with each table row's continuation lines joined to it.
+///
+/// Each continuation is joined with one space, its leading whitespace dropped; an entry is
+/// `(1-based line of the first line, text)`. A continuation line follows a line starting with `|` (after indentation) or another
 /// continuation, is not blank, and is indented deeper than that row's first line. Every other
 /// line is returned as it is.
 #[must_use]
@@ -324,7 +325,11 @@ mod tests {
         assert_eq!(tables(wrapped)[0].rows[0].0, 3);
         assert_eq!(
             logical_lines("x\n| `a` | b\n  c |\nd\n"),
-            [(1, "x".to_string()), (2, "| `a` | b c |".to_string()), (4, "d".to_string())]
+            [
+                (1, "x".to_string()),
+                (2, "| `a` | b c |".to_string()),
+                (4, "d".to_string())
+            ]
         );
         // Not a continuation: a blank line, a line at the row's own indentation (prose after the
         // table, or the next row of an indented table), a deeper line after prose.
