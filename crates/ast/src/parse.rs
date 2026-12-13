@@ -361,6 +361,81 @@ pub struct FieldInfo {
     pub col: u32,
 }
 
+/// What a [`TypeSite`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteKind {
+    /// A function parameter (`owner` is the function).
+    Param,
+    /// A function's return type (`owner` is the function).
+    Return,
+    /// A struct field, named or positional, or an enum variant's field (`owner` is `S` or `E::V`).
+    Field,
+    /// A `type` alias's target (`owner` is the alias).
+    Alias,
+    /// A `const` item's or associated const's type (`owner` is the const).
+    Const,
+    /// A `static` item's type (`owner` is the static).
+    Static,
+}
+
+/// One place where a type is written in an item's interface: a parameter, a return type, a field,
+/// a `type` alias target, or a `const`/`static` type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeSite {
+    /// The position.
+    pub kind: SiteKind,
+    /// The function, struct (`S`), enum variant (`E::V`), alias, const or static.
+    pub owner: String,
+    /// The parameter or field name when it is a plain identifier (`None` for positional fields,
+    /// patterns, returns, aliases, consts and statics).
+    pub name: Option<String>,
+    /// Field index for a positional field (`0` in `S(u8)`).
+    pub index: Option<usize>,
+    /// Visible outside the crate by the same test `FnInfo::public` and `FieldInfo::public` use.
+    pub public: bool,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+    /// The written type and every type nested in it, tokens joined without spaces: see [`type_nodes`].
+    pub nodes: Vec<String>,
+}
+
+/// The type `ty` and every type written inside it, each as tokens joined without spaces.
+///
+/// The walk goes through every wrapper (`&T`, `&mut T`, `[T]`, `[T; N]`, `*const T`, `*mut T`,
+/// tuples, generic arguments and associated-type bindings, `impl Trait` and `dyn Trait` bounds,
+/// function pointer and Verus `spec_fn` arguments and returns). A path type also contributes
+/// each of its path suffixes (`std::vec::Vec<u8>` gives `vec::Vec<u8>` and `Vec<u8>`), so a
+/// pattern written without the module path still matches. Whole nodes are compared, so the
+/// lost space in `&mut Vec` (`&mutVec`) cannot hide the `Vec` inside.
+#[must_use]
+pub fn type_nodes(ty: &verus_syn::Type) -> Vec<String> {
+    struct Walk(Vec<String>);
+    impl<'ast> Visit<'ast> for Walk {
+        fn visit_type(&mut self, t: &'ast verus_syn::Type) {
+            self.0.push(compact(quote_tokens(t)));
+            if let verus_syn::Type::Path(p) = t
+                && p.qself.is_none()
+            {
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| compact(quote_tokens(s)))
+                    .collect();
+                for k in 1..segs.len() {
+                    self.0.push(segs[k..].join("::"));
+                }
+            }
+            visit::visit_type(self, t);
+        }
+    }
+    let mut w = Walk(Vec::new());
+    w.visit_type(ty);
+    w.0
+}
+
 /// A `use` binding that renames: `use a::b::Thing as Other;`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UseRename {
@@ -638,6 +713,9 @@ pub struct ParsedFile {
     pub use_paths: Vec<UsePath>,
     /// Named struct fields.
     pub fields: Vec<FieldInfo>,
+    /// Every type written in an item interface: parameters, returns, struct and enum fields,
+    /// `type` alias targets, `const` and `static` types.
+    pub type_sites: Vec<TypeSite>,
     /// Item-level `struct`, `enum` and `type` definitions.
     pub types: Vec<TypeDef>,
     /// Top-level items, `pub` or not, in source order.
@@ -1208,6 +1286,89 @@ struct Collector {
 }
 
 impl Collector {
+    /// Record one interface type position.
+    #[allow(clippy::too_many_arguments, reason = "one plain record")]
+    fn type_site(
+        &mut self,
+        kind: SiteKind,
+        owner: String,
+        name: Option<String>,
+        index: Option<usize>,
+        public: bool,
+        (line, col): (u32, u32),
+        ty: &verus_syn::Type,
+    ) {
+        self.out.type_sites.push(TypeSite {
+            kind,
+            owner,
+            name,
+            index,
+            public,
+            line,
+            col,
+            nodes: type_nodes(ty),
+        });
+    }
+
+    /// Record the fields of a struct (`owner` `S`) or enum variant (`owner` `E::V`).
+    fn field_sites(
+        &mut self,
+        owner: &str,
+        fields: &verus_syn::Fields,
+        public: bool,
+        vis_counts: bool,
+    ) {
+        for (ix, f) in fields.iter().enumerate() {
+            let (name, index, at) = f.ident.as_ref().map_or_else(
+                || (None, Some(ix), pos(f.ty.span())),
+                |id| (Some(id.to_string()), None, pos(id.span())),
+            );
+            let public = public && (!vis_counts || is_pub(&f.vis));
+            self.type_site(
+                SiteKind::Field,
+                owner.to_string(),
+                name,
+                index,
+                public,
+                at,
+                &f.ty,
+            );
+        }
+    }
+
+    /// Record a function's parameter and return type positions.
+    fn fn_sites(
+        &mut self,
+        sig: &verus_syn::Signature,
+        params: &[Param],
+        public: bool,
+        (line, col): (u32, u32),
+    ) {
+        let fname = sig.ident.to_string();
+        for (a, p) in sig
+            .inputs
+            .iter()
+            .filter_map(|a| match &a.kind {
+                verus_syn::FnArgKind::Typed(t) => Some(t),
+                verus_syn::FnArgKind::Receiver(_) => None,
+            })
+            .zip(params)
+        {
+            self.type_site(
+                SiteKind::Param,
+                fname.clone(),
+                p.name.clone(),
+                None,
+                public,
+                (p.line, p.col),
+                &a.ty,
+            );
+        }
+        if let verus_syn::ReturnType::Type(_, _, _, ty) = &sig.output {
+            self.type_site(SiteKind::Return, fname, None, None, public, (line, col), ty);
+        }
+    }
+
     /// `end`: the span of the item's last token (the body's closing brace, or a `;`).
     fn record_fn(
         &mut self,
@@ -1250,7 +1411,7 @@ impl Collector {
             signature.push_str("->");
             signature.push_str(&output);
         }
-        let params = sig
+        let params: Vec<Param> = sig
             .inputs
             .iter()
             .filter_map(|a| match &a.kind {
@@ -1277,8 +1438,10 @@ impl Collector {
         }
         let (impl_self, impl_trait) = self.impl_ctx.clone().unwrap_or((None, None));
         let in_trait_impl = impl_trait.is_some();
+        let public = public || self.in_trait || in_trait_impl;
+        self.fn_sites(sig, &params, public, (line, col));
         self.out.fns.push(FnInfo {
-            public: public || self.in_trait || in_trait_impl,
+            public,
             impl_self,
             impl_trait,
             in_trait: self.in_trait,
@@ -1554,6 +1717,7 @@ impl<'ast> Visit<'ast> for Collector {
             line,
             col,
         });
+        self.field_sites(&i.ident.to_string(), &i.fields, public, true);
         if let verus_syn::Fields::Named(n) = &i.fields {
             for f in &n.named {
                 if let Some(id) = &f.ident {
@@ -1692,6 +1856,10 @@ impl<'ast> Visit<'ast> for Collector {
             line,
             col,
         });
+        for v in &i.variants {
+            let owner = format!("{}::{}", i.ident, v.ident);
+            self.field_sites(&owner, &v.fields, is_pub(&i.vis), false);
+        }
         visit::visit_item_enum(self, i);
     }
 
@@ -1711,6 +1879,15 @@ impl<'ast> Visit<'ast> for Collector {
             line,
             col,
         });
+        self.type_site(
+            SiteKind::Alias,
+            i.ident.to_string(),
+            None,
+            None,
+            is_pub(&i.vis),
+            (line, col),
+            &i.ty,
+        );
         let mut target_idents = Vec::new();
         idents_in(quote_tokens(&i.ty), &mut target_idents);
         self.out.type_aliases.push(TypeAlias {
@@ -1731,6 +1908,16 @@ impl<'ast> Visit<'ast> for Collector {
         self.test_item(&i.attrs, || end);
         self.record_item(ItemKind::Const, &i.ident, &i.attrs, is_pub(&i.vis));
         self.exempt_item(ExemptReason::ConstItem, i.const_token.span, end);
+        let at = pos(i.ident.span());
+        self.type_site(
+            SiteKind::Const,
+            i.ident.to_string(),
+            None,
+            None,
+            is_pub(&i.vis),
+            at,
+            &i.ty,
+        );
         visit::visit_item_const(self, i);
     }
 
@@ -1743,6 +1930,17 @@ impl<'ast> Visit<'ast> for Collector {
         self.test_item(&i.attrs, || end);
         self.record_item(ItemKind::Const, &i.ident, &i.attrs, is_pub(&i.vis));
         self.exempt_item(ExemptReason::ConstItem, i.const_token.span, end);
+        let public = is_pub(&i.vis) || self.impl_ctx.as_ref().is_some_and(|c| c.1.is_some());
+        let at = pos(i.ident.span());
+        self.type_site(
+            SiteKind::Const,
+            i.ident.to_string(),
+            None,
+            None,
+            public,
+            at,
+            &i.ty,
+        );
         visit::visit_impl_item_const(self, i);
     }
 
@@ -1759,6 +1957,16 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_trait_item_const(&mut self, i: &'ast verus_syn::TraitItemConst) {
         self.test_item(&i.attrs, || i.semi_token.span);
         self.record_item(ItemKind::Const, &i.ident, &i.attrs, self.trait_pub);
+        let at = pos(i.ident.span());
+        self.type_site(
+            SiteKind::Const,
+            i.ident.to_string(),
+            None,
+            None,
+            true,
+            at,
+            &i.ty,
+        );
         self.exempt_item(
             ExemptReason::ConstItem,
             i.const_token.span,
@@ -1776,6 +1984,16 @@ impl<'ast> Visit<'ast> for Collector {
         self.test_item(&i.attrs, || end);
         self.record_item(ItemKind::Static, &i.ident, &i.attrs, is_pub(&i.vis));
         self.exempt_item(ExemptReason::StaticItem, i.static_token.span, end);
+        let at = pos(i.ident.span());
+        self.type_site(
+            SiteKind::Static,
+            i.ident.to_string(),
+            None,
+            None,
+            is_pub(&i.vis),
+            at,
+            &i.ty,
+        );
         visit::visit_item_static(self, i);
     }
 

@@ -1,9 +1,15 @@
 //! `forbid_type_pattern`: configured types may not appear in public signatures or public struct
 //! fields. Use it to require semantic newtypes (`DevAddr`) instead of raw ones (`Map<int, _>`).
 //!
+//! Judged positions: function parameters and return types (free functions, inherent and trait impl
+//! methods, trait method declarations with or without a default body), struct fields (named and
+//! positional), enum variant fields, `type` alias targets, and `const`/`static` types. A pattern
+//! matches a written type or any type nested in it, through references (`&mut T`), slices, arrays,
+//! raw pointers, tuples, generic arguments, `impl`/`dyn` bounds and function pointers.
+//!
 //! * `patterns`: types, where `_` stands for any one type argument (`ISet<int>`, `Map<int, _>`).
 //! * `public_only`: only public functions and fields (default true).
-//! * `fields`: also judge named struct fields (default true).
+//! * `fields`: also judge struct and enum variant fields (default true).
 //! * `names`: judge only parameters and fields with one of these names (default: every one). A name may start
 //!   or end with `*` to match any prefix or suffix (`*_id`). Use it for a raw type that is wrong only in some roles,
 //!   such as an integer that names an id (`slot: usize`) while an integer length stays fine.
@@ -24,7 +30,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::ParsedFile;
+use crate::parse::{ParsedFile, SiteKind, TypeSite};
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, bail};
@@ -93,17 +99,11 @@ impl Rule {
     }
 }
 
-/// Does compact type text `ty` contain compact pattern `pat`, `_` matching one balanced type?
+/// Is compact type text `ty` (one whole type, see [`crate::parse::type_nodes`]) exactly the
+/// compact pattern `pat`, `_` matching one balanced type?
 #[must_use]
 pub fn type_matches(ty: &str, pat: &str) -> bool {
-    let t = ty.as_bytes();
-    (0..t.len()).any(|i| {
-        let boundary = i == 0 || !(t[i - 1].is_ascii_alphanumeric() || t[i - 1] == b'_');
-        boundary
-            && match_at(t, i, pat.as_bytes()).is_some_and(|end| {
-                end == t.len() || !(t[end].is_ascii_alphanumeric() || t[end] == b'_')
-            })
-    })
+    match_at(ty.as_bytes(), 0, pat.as_bytes()) == Some(ty.len())
 }
 
 const fn match_at(t: &[u8], mut i: usize, p: &[u8]) -> Option<usize> {
@@ -150,52 +150,37 @@ impl AstRule for Rule {
             .help
             .as_deref()
             .unwrap_or("use a named type that says what the value means");
-        let mut hit = |line: u32, col: u32, ty: &str, what: String| {
+        for site in &f.type_sites {
+            let judged = (!self.p.public_only || site.public)
+                && (self.p.fields || site.kind != SiteKind::Field)
+                && self.judges(site.name.as_deref());
+            if !judged {
+                continue;
+            }
             for (pat, shown) in self.pats.iter().zip(&self.p.patterns) {
-                if type_matches(ty, pat) {
-                    out.push(
-                        Diagnostic::at(&f.path, line, col, format!("`{shown}` in {what}"))
-                            .help(help),
-                    );
+                if site.nodes.iter().any(|n| type_matches(n, pat)) {
+                    let msg = format!("`{shown}` in {}", what(site));
+                    out.push(Diagnostic::at(&f.path, site.line, site.col, msg).help(help));
                 }
             }
-        };
-        for func in f.fns.iter().filter(|x| !self.p.public_only || x.public) {
-            for p in func
-                .params
-                .iter()
-                .filter(|p| self.judges(p.name.as_deref()))
-            {
-                hit(
-                    p.line,
-                    p.col,
-                    &p.ty,
-                    format!("the signature of `{}`", func.name),
-                );
-            }
-            if !func.output.is_empty() && self.p.names.is_empty() {
-                hit(
-                    func.line,
-                    func.col,
-                    &func.output,
-                    format!("the return type of `{}`", func.name),
-                );
-            }
         }
-        if self.p.fields {
-            for fl in f
-                .fields
-                .iter()
-                .filter(|x| (!self.p.public_only || x.public) && self.judges(Some(&x.name)))
-            {
-                hit(
-                    fl.line,
-                    fl.col,
-                    &fl.ty,
-                    format!("field `{}::{}`", fl.strukt, fl.name),
-                );
-            }
-        }
+    }
+}
+
+/// Where a site is, for the message.
+fn what(s: &TypeSite) -> String {
+    let o = &s.owner;
+    match s.kind {
+        SiteKind::Param => format!("the signature of `{o}`"),
+        SiteKind::Return => format!("the return type of `{o}`"),
+        SiteKind::Field => match (&s.name, s.index) {
+            (Some(n), _) => format!("field `{o}::{n}`"),
+            (None, Some(i)) => format!("field `{o}::{i}`"),
+            (None, None) => format!("a field of `{o}`"),
+        },
+        SiteKind::Alias => format!("type alias `{o}`"),
+        SiteKind::Const => format!("const `{o}`"),
+        SiteKind::Static => format!("static `{o}`"),
     }
 }
 
@@ -203,12 +188,135 @@ impl AstRule for Rule {
 mod tests {
     use super::{name_matches, type_matches};
     use crate::check_snippet;
+    use crate::parse::type_nodes;
+
+    fn nodes(ty: &str) -> Vec<String> {
+        type_nodes(&verus_syn::parse_str(ty).unwrap())
+    }
+
+    /// The walk reaches the type behind every wrapper; the whole-node match keeps `&mut Vec` from
+    /// reading as one word `&mutVec`.
+    #[test]
+    fn walk_reaches_nested_types() {
+        let hit = |ty: &str, pat: &str| nodes(ty).iter().any(|n| type_matches(n, pat));
+        assert!(hit("Option<Map<int, bool>>", "Map<int,_>"));
+        for ty in [
+            "&mut Vec<Vec<u8>>",
+            "&'a mut Vec<Vec<u8>>",
+            "*const Vec<Vec<u8>>",
+            "*mut Vec<Vec<u8>>",
+            "[Vec<Vec<u8>>]",
+            "[Vec<Vec<u8>>; 4]",
+            "(u8, Vec<Vec<u8>>)",
+            "impl Iterator<Item = Vec<Vec<u8>>>",
+            "Box<dyn Fn(&mut Vec<Vec<u8>>) -> u8>",
+            "fn(u8) -> Vec<Vec<u8>>",
+            "std::vec::Vec<Vec<u8>>",
+        ] {
+            assert!(hit(ty, "Vec<Vec<_>>"), "{ty}: {:?}", nodes(ty));
+        }
+        assert!(!hit("&mut Vec<u8>", "Vec<Vec<_>>"));
+        assert!(!hit("&mut MyVec<Vec<u8>>", "Vec<Vec<_>>"));
+        assert!(!hit("&mut Vec<MyVec<u8>>", "Vec<Vec<_>>"));
+    }
+
+    /// Negative controls: one per position and wrapper, each must be flagged exactly once.
+    /// Positive controls: a non-matching type behind `&mut` and a private function stay quiet.
+    #[test]
+    fn every_position_and_wrapper() {
+        let src = "\
+pub fn by_value(x: Vec<Vec<u64>>) {}
+pub fn by_ref(x: &Vec<Vec<u64>>) {}
+pub fn by_mut(x: &mut Vec<Vec<u64>>) {}
+pub fn slice(x: &[Vec<Vec<u64>>]) {}
+pub fn array(x: [Vec<Vec<u64>>; 2]) {}
+pub fn raw_const(x: *const Vec<Vec<u64>>) {}
+pub fn raw_mut(x: *mut Vec<Vec<u64>>) {}
+pub fn tuple(x: (u8, &mut Vec<Vec<u64>>)) {}
+pub fn imp(x: impl Into<Vec<Vec<u64>>>) {}
+pub fn dy(x: &dyn Fn(&mut Vec<Vec<u64>>) -> u8) {}
+pub fn fp(x: fn(u8) -> std::vec::Vec<Vec<u64>>) {}
+pub fn ret() -> &'static mut Vec<Vec<u64>> { todo!() }
+pub trait T {
+    fn decl(&mut self, out: &mut Vec<Vec<i64>>);
+    fn with_default(&mut self, out: &mut Vec<Vec<i64>>) {}
+}
+pub struct S;
+impl T for S { fn decl(&mut self, out: &mut Vec<Vec<i64>>) {} }
+impl S { pub fn inherent(&mut self, out: &mut Vec<Vec<i64>>) {} }
+pub struct Named { pub f: &'static mut Vec<Vec<u8>> }
+pub struct Tup(pub Box<[Vec<Vec<u8>>]>);
+pub enum E {
+    A(*mut Vec<Vec<u8>>),
+    B { x: Option<&'static Vec<Vec<u8>>> },
+}
+pub type Alias = &'static mut Vec<Vec<u8>>;
+pub const C: &[Vec<Vec<u8>>] = &[];
+pub static ST: &[Vec<Vec<u8>>] = &[];
+pub fn nested_once(x: &mut Vec<Vec<Vec<u8>>>) {}
+pub fn ok(x: &mut Vec<u64>, y: &mut MyVec<Vec<u8>>, z: &mut [u8]) {}
+fn private(x: &mut Vec<Vec<u64>>) {}
+";
+        let d = check_snippet(
+            "forbid_type_pattern",
+            "patterns = [\"Vec<Vec<_>>\"]",
+            &[("src/lib.rs", src)],
+        )
+        .unwrap();
+        let got: Vec<_> = d.iter().map(|d| (d.line, d.message.clone())).collect();
+        let want: Vec<(u32, &str)> = vec![
+            (1, "signature of `by_value`"),
+            (2, "signature of `by_ref`"),
+            (3, "signature of `by_mut`"),
+            (4, "signature of `slice`"),
+            (5, "signature of `array`"),
+            (6, "signature of `raw_const`"),
+            (7, "signature of `raw_mut`"),
+            (8, "signature of `tuple`"),
+            (9, "signature of `imp`"),
+            (10, "signature of `dy`"),
+            (11, "signature of `fp`"),
+            (12, "return type of `ret`"),
+            (14, "signature of `decl`"),
+            (15, "signature of `with_default`"),
+            (18, "signature of `decl`"),
+            (19, "signature of `inherent`"),
+            (20, "field `Named::f`"),
+            (21, "field `Tup::0`"),
+            (23, "field `E::A::0`"),
+            (24, "field `E::B::x`"),
+            (26, "type alias `Alias`"),
+            (27, "const `C`"),
+            (28, "static `ST`"),
+            (29, "signature of `nested_once`"),
+        ];
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for ((gl, gm), (wl, wm)) in got.iter().zip(&want) {
+            assert_eq!(gl, wl, "{got:#?}");
+            assert!(gm.contains(wm), "line {gl}: {gm} lacks {wm}");
+        }
+    }
+
+    /// `fields = false` turns off struct and enum fields only.
+    #[test]
+    fn fields_false_skips_every_field_kind() {
+        let src = "pub struct Tup(pub Vec<Vec<u8>>);\npub enum E { A(Vec<Vec<u8>>) }\n\
+                   pub type A = Vec<Vec<u8>>;\n";
+        let d = check_snippet(
+            "forbid_type_pattern",
+            "patterns = [\"Vec<Vec<_>>\"]\nfields = false",
+            &[("src/lib.rs", src)],
+        )
+        .unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [3], "{d:#?}");
+    }
 
     #[test]
     fn matcher() {
         assert!(type_matches("ISet<int>", "ISet<int>"));
         assert!(type_matches("Map<int,Seq<u8>>", "Map<int,_>"));
-        assert!(type_matches("Option<Map<int,bool>>", "Map<int,_>"));
+        assert!(!type_matches("Option<Map<int,bool>>", "Map<int,_>"));
         assert!(!type_matches("Map<nat,bool>", "Map<int,_>"));
         assert!(!type_matches("MyMap<int,bool>", "Map<int,_>"));
         assert!(!type_matches("ISet<integer>", "ISet<int>"));
