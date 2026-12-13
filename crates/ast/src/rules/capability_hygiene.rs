@@ -13,14 +13,15 @@
 //!
 //! * a *plain value*: every field is one of `scalars` (the primitive integers, `bool`, `char`,
 //!   `f32`, `f64`), the struct's own type parameter, one of `ghost_wrappers` (default `Ghost`)
-//!   of any type, or a plain value. It may also implement `value_traits` (default `Copy`,
+//!   of any type, an array `[T; N]` whose element is itself one of these (recursively: nested
+//!   arrays and arrays of `Ghost<_>` follow the same rule), or a plain value. It may also implement `value_traits` (default `Copy`,
 //!   `Clone`). A ghost field is spec-only and erased, so copying it copies no authority; a
 //!   tracked permission inside it (`Ghost<Tracked<DevWritePerm>>`) still makes a capability.
 //! * an *owned value*: every field is a plain item, an owned value, or one of `owned_containers`
 //!   (default `Vec`) of such an item. It may also implement `owned_traits` (default `Clone`).
 //!
-//! A field of any other shape (a reference, a pointer, a path, an array, a tuple, `Option`,
-//! `Tracked`) makes neither. Plainness is decided over every included file, by struct
+//! A field of any other shape (a reference, a pointer, a path, an array of anything else, a
+//! tuple, `Option`, `Tracked`) makes neither. Plainness is decided over every included file, by struct
 //! name; a name defined twice with different fields, a struct with no field and a struct with a
 //! lifetime or const parameter are not plain. A struct holding a tracked capability field is
 //! never plain or owned.
@@ -125,8 +126,27 @@ enum Shape {
     Container(Box<Self>),
     /// A ghost wrapper of any type (erased: no runtime data, no authority).
     Ghost,
+    /// An array `[T; N]` whose element is a parameter, one identifier, a ghost wrapper or an array
+    /// of those (copied element by element: plain exactly when its element is).
+    Array(Box<Self>),
     /// Anything else.
     Other,
+}
+
+/// Is `s` a plain item: a parameter, a ghost wrapper, a scalar, a struct in `base` or `found`,
+/// or an array of a plain item (recursively)?
+fn plain_item(
+    s: &Shape,
+    scalars: &[String],
+    base: &BTreeSet<String>,
+    found: &BTreeSet<String>,
+) -> bool {
+    match s {
+        Shape::Param | Shape::Ghost => true,
+        Shape::Ident(n) => scalars.contains(n) || base.contains(n) || found.contains(n),
+        Shape::Array(inner) => plain_item(inner, scalars, base, found),
+        _ => false,
+    }
 }
 
 impl Rule {
@@ -141,6 +161,16 @@ impl Rule {
             && ty.text.starts_with(&format!("{g}<"))
         {
             return Shape::Ghost;
+        }
+        if ty.ident.is_none()
+            && ty.text.starts_with('[')
+            && ty.text.contains(';')
+            && let [elem] = ty.children.as_slice()
+        {
+            return match self.shape(elem, params) {
+                Shape::Other | Shape::Container(_) => Shape::Other,
+                s => Shape::Array(Box::new(s)),
+            };
         }
         if let (Some(c), [arg]) = (&ty.ident, ty.children.as_slice())
             && self.0.owned_containers.contains(c)
@@ -186,13 +216,7 @@ impl Rule {
                 if fields.is_empty() || found.contains(*name) {
                     continue;
                 }
-                let item = |s: &Shape| match s {
-                    Shape::Param | Shape::Ghost => true,
-                    Shape::Ident(n) => {
-                        self.0.scalars.contains(n) || base.contains(n) || found.contains(n)
-                    }
-                    _ => false,
-                };
+                let item = |s: &Shape| plain_item(s, &self.0.scalars, base, &found);
                 let ok = fields.iter().all(|f| match f {
                     Shape::Container(inner) => containers && item(inner),
                     s => item(s),
@@ -423,6 +447,20 @@ mod tests {
     }
 
     #[test]
+    fn array_of_a_capability_struct_is_not_plain() {
+        // Nesting does not launder a capability: an array of a struct that holds a tracked
+        // permission is not a plain item, so its holder may not be `Copy`.
+        let src = "verus! {\npub struct Holder { p: Tracked<HostPerm> }\n\
+                   #[derive(Clone, Copy)]\npub struct Table { rows: [Holder; 2], n: u64 }\n\
+                   impl Table { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n";
+        let m = run(src);
+        assert!(
+            m.iter().any(|x| x.contains("must not implement `Copy`")),
+            "{m:?}"
+        );
+    }
+
+    #[test]
     fn shared_read_token_exempt() {
         let src = "verus! {\n#[derive(Clone)]\npub tracked struct DevReadShare { r: u64 }\n\
                    impl DevReadShare { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n";
@@ -445,12 +483,26 @@ mod tests {
             let m = run(&src.replace("len: u64", &format!("len: u64, {field}")));
             assert!(m.is_empty(), "{field}: {m:?}");
         }
+        // An array of a scalar is copied element by element: the struct stays a plain value.
+        for field in [
+            "start: [u64; 2]",
+            "start: [u64; 64]",
+            "start: [[u64; 2]; 2]",
+            "start: [Ghost<int>; 2]",
+        ] {
+            let m = run(&src.replace("start: u64", field));
+            assert!(m.is_empty(), "{field}: {m:?}");
+        }
         for field in [
             "start: DevAddr",
             "start: Tracked<DevWritePerm>",
             "start: Ghost<Tracked<DevWritePerm>>",
             "start: Tracked<int>",
-            "start: [u64; 2]",
+            "start: [Tracked<DevWritePerm>; 2]",
+            "start: [Tracked<HostPerm>; 4]",
+            "start: [[Tracked<HostPerm>; 2]; 2]",
+            "start: [DevAddr; 2]",
+            "start: [&'static u64; 2]",
         ] {
             let m = run(&src.replace("start: u64", field));
             assert!(
