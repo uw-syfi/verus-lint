@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.8
+
+- New rule `no_cfg_on_proof_block`: refuses a `#[cfg(..)]` or `#[cfg_attr(..)]` attribute on a
+  `proof { }` block expression or statement. Verus ignores it there, so the block is verified in
+  every configuration, and a planted control guarded that way passes for the wrong reason.
+  Attributes on items and on `let` statements stay allowed. No parameters.
+- Parsed fact: `ParsedFile::cfg_proof_blocks`.
+
 ## 0.8.7
 
 - `no_duplicate_pub_type_name` takes `reserved`, a list of name globs (`Planted*`): a `pub struct`,

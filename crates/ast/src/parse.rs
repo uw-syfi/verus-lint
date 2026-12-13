@@ -182,6 +182,18 @@ pub struct LetTypeInfo {
     pub col: u32,
 }
 
+/// A `#[cfg(..)]` or `#[cfg_attr(..)]` attribute on a `proof { }` block expression or
+/// statement. Verus ignores it there, so the block is verified whatever the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgProofBlock {
+    /// The attribute, tokens joined without spaces (`cfg(not(feature="x"))`).
+    pub attr: String,
+    /// Line of the attribute's `#`.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
 /// One function parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
@@ -824,6 +836,8 @@ pub struct ParsedFile {
     pub expr_paths: Vec<ExprPathInfo>,
     /// `let` type annotations, in source order.
     pub let_types: Vec<LetTypeInfo>,
+    /// `cfg` and `cfg_attr` attributes on `proof { }` blocks, in source order.
+    pub cfg_proof_blocks: Vec<CfgProofBlock>,
     /// Every type written in an item interface: parameters, returns, struct and enum fields,
     /// `type` alias targets, `const` and `static` types.
     pub type_sites: Vec<TypeSite>,
@@ -1908,6 +1922,24 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_expr_unary(&mut self, e: &'ast verus_syn::ExprUnary) {
+        if matches!(e.op, verus_syn::UnOp::Proof(_)) {
+            // A statement-level `#[a] proof { }` keeps `#[a]` on the inner block; an expression
+            // one keeps it on the unary.
+            let inner: &[verus_syn::Attribute] = match &*e.expr {
+                verus_syn::Expr::Block(b) => &b.attrs,
+                _ => &[],
+            };
+            for a in e.attrs.iter().chain(inner) {
+                if a.path().is_ident("cfg") || a.path().is_ident("cfg_attr") {
+                    let (line, col) = pos(a.pound_token.span);
+                    self.out.cfg_proof_blocks.push(CfgProofBlock {
+                        attr: compact(quote_tokens(&a.meta)),
+                        line,
+                        col,
+                    });
+                }
+            }
+        }
         if matches!(
             e.op,
             verus_syn::UnOp::Forall(_) | verus_syn::UnOp::Exists(_) | verus_syn::UnOp::Choose(_)
