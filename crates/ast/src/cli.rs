@@ -61,6 +61,7 @@ struct Cli {
 }
 
 /// Parse the process arguments and run with `registry`.
+#[must_use]
 pub fn main_with(registry: &RuleRegistry) -> ExitCode {
     run_args(&Cli::parse().args, registry)
 }
@@ -88,6 +89,7 @@ fn resolve(a: &AstArgs) -> Result<(AstConfig, PathBuf)> {
 }
 
 /// Run the `ast` command.
+#[must_use]
 pub fn run_args(a: &AstArgs, registry: &RuleRegistry) -> ExitCode {
     match run_inner(a, registry) {
         Ok(code) => code,

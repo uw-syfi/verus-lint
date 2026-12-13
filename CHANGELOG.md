@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+- `tcb_boundary` `loc.exact = true`: a cap above the measured count is refused
+  too ("the trusted code has 2780 non-test lines but the cap is 2795: lower the
+  cap to 2780"), so a change that shrinks the trusted code must lower the caps
+  in the same change and leaves no headroom a later change could spend unseen.
+  Off by default; the over-cap message is unchanged.
+
 ## 0.6.0
 
 - Directory ledgers. A ledger path (`tcb_boundary`'s `ledger.file` and
