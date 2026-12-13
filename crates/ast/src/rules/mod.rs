@@ -3,10 +3,13 @@
 
 use crate::registry::RuleRegistry;
 
+pub mod attributes;
+pub mod capability_hygiene;
 pub mod crate_hygiene;
 pub mod forbid_path_in_external_body_ensures;
 pub mod forbid_type_pattern;
 pub mod forbid_use_path;
+pub mod ghost_cfg_allowlist;
 pub mod ghost_trait_impl;
 pub mod lint_policy;
 pub mod modes;
@@ -17,6 +20,7 @@ pub mod no_trivial_spec_body;
 pub mod no_unused_spec_param;
 pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
+pub mod public_surface;
 pub mod quarantined_syntax;
 pub mod require_item_docs;
 pub mod require_main_call;
@@ -24,12 +28,13 @@ pub mod restrict_reveal;
 pub mod restricted_constructors;
 pub mod single_home_newtype;
 pub mod spec_readability;
+mod tautology;
 pub mod tcb_boundary;
 
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 21] = [
+    let all: [(&'static str, &'static str, crate::Factory); 25] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -131,6 +136,22 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             ghost_trait_impl::SUMMARY,
             ghost_trait_impl::factory,
         ),
+        (
+            ghost_cfg_allowlist::ID,
+            ghost_cfg_allowlist::SUMMARY,
+            ghost_cfg_allowlist::factory,
+        ),
+        (
+            capability_hygiene::ID,
+            capability_hygiene::SUMMARY,
+            capability_hygiene::factory,
+        ),
+        (
+            public_surface::ID,
+            public_surface::SUMMARY,
+            public_surface::factory,
+        ),
+        (attributes::ID, attributes::SUMMARY, attributes::factory),
     ];
     for (id, summary, factory) in all {
         r.register(id, summary, factory);

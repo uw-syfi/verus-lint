@@ -179,12 +179,12 @@ fn split_op<'a>(toks: &'a [Tok], ch: &str, width: usize) -> Vec<&'a [Tok]> {
     parts
 }
 
-fn found(reason: impl Into<String>, t: &Tok) -> Option<Finding> {
-    Some(Finding {
+fn found(reason: impl Into<String>, t: &Tok) -> Finding {
+    Finding {
         reason: reason.into(),
         line: t.line,
         col: t.col,
-    })
+    }
 }
 
 /// Judge one layered operator level (`&&&`/`&&` conjunction, or `|||`/`||` disjunction).
@@ -251,12 +251,11 @@ fn check(toks: &[Tok], inside_disj: bool) -> Option<Finding> {
             if i > 0 && is(&toks[i - 1], "<") {
                 let lhs = key(strip_outer(&toks[..i - 1]));
                 return (!lhs.is_empty() && lhs == rhs)
-                    .then(|| found("trivial tautology `X <==> X`", t))
-                    .flatten();
+                    .then(|| found("trivial tautology `X <==> X`", t));
             }
             let lhs = key(strip_outer(&toks[..i]));
             if !lhs.is_empty() && lhs == rhs {
-                return found("trivial tautology `X ==> X`", t);
+                return Some(found("trivial tautology `X ==> X`", t));
             }
             return check(&toks[i + 3..], inside_disj);
         }
@@ -270,7 +269,7 @@ fn check(toks: &[Tok], inside_disj: bool) -> Option<Finding> {
         return conj(&conjs2, inside_disj);
     }
     if toks.len() == 1 && toks[0].is_ident("true") {
-        return found("trivial `ensures true`", &toks[0]);
+        return Some(found("trivial `ensures true`", &toks[0]));
     }
     // A single top-level reflexive relation.
     let mut rel: Vec<(usize, usize, &str)> = Vec::new();
@@ -318,7 +317,7 @@ fn check(toks: &[Tok], inside_disj: bool) -> Option<Finding> {
         let lhs = key(strip_outer(&toks[..*idx]));
         let rhs = key(strip_outer(&toks[idx + len..]));
         if !lhs.is_empty() && lhs == rhs {
-            return found(format!("trivial tautology `X {op} X`"), &toks[*idx]);
+            return Some(found(format!("trivial tautology `X {op} X`"), &toks[*idx]));
         }
     }
     None

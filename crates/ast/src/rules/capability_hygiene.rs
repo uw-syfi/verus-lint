@@ -31,7 +31,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::{TypeDef, TypeKind};
+use crate::parse::{TypeDef, TypeKind, TypeTree};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
@@ -105,6 +105,9 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 }
 
 /// One field's shape, as plainness reads it.
+/// A trait derived or implemented for a struct: trait, line, column, file.
+type TraitAt<'a> = (&'a str, u32, u32, &'a str);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Shape {
     /// The struct's own type parameter.
@@ -117,25 +120,16 @@ enum Shape {
     Other,
 }
 
-fn is_ident(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-}
-
 impl Rule {
-    fn shape(&self, ty: &str, params: &[String]) -> Shape {
-        let item = |t: &str| {
-            if params.iter().any(|p| p == t) {
-                Shape::Param
-            } else if is_ident(t) {
-                Shape::Ident(t.to_string())
-            } else {
-                Shape::Other
-            }
+    fn shape(&self, ty: &TypeTree, params: &[String]) -> Shape {
+        let item = |t: &TypeTree| match &t.ident {
+            Some(n) if t.bare && params.contains(n) => Shape::Param,
+            Some(n) if t.bare => Shape::Ident(n.clone()),
+            _ => Shape::Other,
         };
-        if let Some((c, rest)) = ty.split_once('<')
-            && self.0.owned_containers.iter().any(|x| x == c)
-            && let Some(arg) = rest.strip_suffix('>')
+        if let (Some(c), [arg]) = (&ty.ident, ty.children.as_slice())
+            && self.0.owned_containers.contains(c)
+            && ty.text.starts_with(&format!("{c}<"))
         {
             return match item(arg) {
                 Shape::Other => Shape::Other,
@@ -145,32 +139,20 @@ impl Rule {
         item(ty)
     }
 
-    /// Does compact type `ty` hold a tracked capability type inside a tracked wrapper?
-    fn tracked_perm(&self, ty: &str) -> bool {
-        self.0.tracked_wrappers.iter().any(|w| {
-            let open = format!("{w}<");
-            ty.match_indices(&open).any(|(at, _)| {
-                let before_ok =
-                    at == 0 || !ty[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
-                let inner = &ty[at + open.len()..];
-                let mut depth = 1usize;
-                let end = inner
-                    .char_indices()
-                    .find_map(|(i, c)| {
-                        match c {
-                            '<' => depth += 1,
-                            '>' => depth -= 1,
-                            _ => {}
-                        }
-                        (depth == 0).then_some(i)
-                    })
-                    .unwrap_or(inner.len());
-                before_ok
-                    && inner[..end]
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .any(|id| self.0.tracked_types.iter().any(|t| t == id))
-            })
-        })
+    /// Does the type hold a tracked capability type inside a tracked wrapper?
+    fn tracked_perm(&self, ty: &TypeTree) -> bool {
+        let wrapper = |t: &TypeTree| {
+            t.ident
+                .as_ref()
+                .is_some_and(|w| self.0.tracked_wrappers.contains(w))
+        };
+        let perm = |t: &TypeTree| {
+            t.ident
+                .as_ref()
+                .is_some_and(|p| self.0.tracked_types.contains(p))
+        };
+        (wrapper(ty) && ty.any_below(&perm))
+            || ty.any_below(&|t: &TypeTree| wrapper(t) && t.any_below(&perm))
     }
 
     /// The least fixpoint of structs whose every field is an item (a parameter, a scalar, a
@@ -231,13 +213,12 @@ impl AstRule for Rule {
         let mut defs: BTreeMap<&str, Option<Vec<Shape>>> = BTreeMap::new();
         let mut structs: Vec<(&str, Option<usize>, &TypeDef)> = Vec::new();
         let mut inv: BTreeSet<(Option<usize>, &str)> = BTreeSet::new();
-        let mut impls: BTreeMap<(Option<usize>, &str), Vec<(&str, u32, u32, &str)>> =
-            BTreeMap::new();
+        let mut impls: BTreeMap<(Option<usize>, &str), Vec<TraitAt<'_>>> = BTreeMap::new();
         for f in ctx.files() {
             for t in f.types.iter().filter(|t| t.kind == TypeKind::Struct) {
                 let shapes = t.type_params.as_ref().and_then(|ps| {
                     (!t.fields.is_empty())
-                        .then(|| t.fields.iter().map(|x| self.shape(&x.ty, ps)).collect())
+                        .then(|| t.fields.iter().map(|x| self.shape(&x.tree, ps)).collect())
                 });
                 defs.entry(&t.name)
                     .and_modify(|d| {
@@ -280,7 +261,7 @@ impl AstRule for Rule {
         let help = "a capability is moved, never copied or built from parts: keep fields private, \
                     drop the derive or impl (or make every field a plain value)";
         for (path, krate, t) in structs {
-            let tracked = t.fields.iter().any(|x| self.tracked_perm(&x.ty));
+            let tracked = t.fields.iter().any(|x| self.tracked_perm(&x.tree));
             if !(tracked || inv.contains(&(krate, t.name.as_str())))
                 || self.0.exempt.contains(&t.name)
             {
@@ -390,7 +371,11 @@ mod tests {
             "data: Vec<T>, perm: Tracked<HostPerm>",
             "data: &'a [T]",
         ] {
-            let g = if body.contains("'a") { "<'a, T>" } else { "<T>" };
+            let g = if body.contains("'a") {
+                "<'a, T>"
+            } else {
+                "<T>"
+            };
             let src = format!(
                 "verus! {{\n#[derive(Clone)]\npub struct Cells{g} {{ {body} }}\n\
                  impl{g} Cells{g} {{ #[verifier::type_invariant] spec fn inv(self) -> bool {{ true }} }}\n}}\n"
@@ -516,7 +501,10 @@ mod tests {
             "capability_hygiene",
             INST,
             &[
-                ("a/src/lib.rs", "#[derive(Clone)]\npub struct S { v: Vec<Option<u8>> }\n"),
+                (
+                    "a/src/lib.rs",
+                    "#[derive(Clone)]\npub struct S { v: Vec<Option<u8>> }\n",
+                ),
                 (
                     "b/src/lib.rs",
                     "impl S { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n",

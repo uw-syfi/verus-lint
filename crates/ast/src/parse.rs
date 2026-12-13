@@ -305,6 +305,8 @@ pub struct StructField {
     pub name: Option<String>,
     /// The type, tokens joined without spaces.
     pub ty: String,
+    /// The type as a tree.
+    pub tree: TypeTree,
     /// The field itself is declared `pub` (not `pub(crate)` or private), whatever the struct's
     /// own visibility.
     pub public: bool,
@@ -434,6 +436,59 @@ pub fn type_nodes(ty: &verus_syn::Type) -> Vec<String> {
     let mut w = Walk(Vec::new());
     w.visit_type(ty);
     w.0
+}
+
+/// A written type as a tree.
+///
+/// The type, and the types written directly inside it (generic arguments, the referent of a
+/// reference, slice and array elements, tuple members, ...), each a tree of its own.
+/// [`type_nodes`] lists the same types flat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeTree {
+    /// The type, tokens joined without spaces.
+    pub text: String,
+    /// For a path type (no `<T as Trait>::` qualifier): its last segment's identifier (`Vec` in
+    /// `std::vec::Vec<u8>`).
+    pub ident: Option<String>,
+    /// A path type of one segment with no generic arguments (`u64`, `T`, `Count`).
+    pub bare: bool,
+    /// The types written directly inside it.
+    pub children: Vec<Self>,
+}
+
+impl TypeTree {
+    /// Does the tree, below its root, hold a node satisfying `p`?
+    pub fn any_below(&self, p: &impl Fn(&Self) -> bool) -> bool {
+        self.children.iter().any(|c| p(c) || c.any_below(p))
+    }
+}
+
+/// The tree of a written type ([`TypeTree`]).
+#[must_use]
+pub fn type_tree(ty: &verus_syn::Type) -> TypeTree {
+    struct Kids(Vec<TypeTree>);
+    impl<'ast> Visit<'ast> for Kids {
+        fn visit_type(&mut self, t: &'ast verus_syn::Type) {
+            self.0.push(type_tree(t));
+        }
+    }
+    let mut kids = Kids(Vec::new());
+    visit::visit_type(&mut kids, ty);
+    let (ident, bare) = match ty {
+        verus_syn::Type::Path(p) if p.qself.is_none() => (
+            p.path.segments.last().map(|s| s.ident.to_string()),
+            p.path.leading_colon.is_none()
+                && p.path.segments.len() == 1
+                && p.path.segments[0].arguments.is_none(),
+        ),
+        _ => (None, false),
+    };
+    TypeTree {
+        text: compact(quote_tokens(ty)),
+        ident,
+        bare,
+        children: kids.0,
+    }
 }
 
 /// A `use` binding that renames: `use a::b::Thing as Other;`.
@@ -1148,6 +1203,7 @@ fn struct_fields(fields: &verus_syn::Fields) -> Vec<StructField> {
             StructField {
                 name: f.ident.as_ref().map(ToString::to_string),
                 ty: compact(quote_tokens(&f.ty)),
+                tree: type_tree(&f.ty),
                 public: is_pub(&f.vis),
                 line,
                 col,
@@ -1181,12 +1237,7 @@ fn cfg_attr_metas(tokens: TokenStream, out: &mut Vec<NestedAttr>) {
 }
 
 /// Record the paths a `use` tree imports, with renames, as surface items.
-fn surface_use(
-    tree: &verus_syn::UseTree,
-    prefix: &str,
-    public: bool,
-    out: &mut Vec<SurfaceItem>,
-) {
+fn surface_use(tree: &verus_syn::UseTree, prefix: &str, public: bool, out: &mut Vec<SurfaceItem>) {
     let join = |seg: &str| {
         if prefix.is_empty() {
             seg.to_string()
@@ -1206,7 +1257,9 @@ fn surface_use(
         });
     };
     match tree {
-        verus_syn::UseTree::Path(p) => surface_use(&p.tree, &join(&p.ident.to_string()), public, out),
+        verus_syn::UseTree::Path(p) => {
+            surface_use(&p.tree, &join(&p.ident.to_string()), public, out);
+        }
         verus_syn::UseTree::Name(n) => push(join(&n.ident.to_string()), None, n.ident.span()),
         verus_syn::UseTree::Rename(r) => push(
             join(&r.ident.to_string()),

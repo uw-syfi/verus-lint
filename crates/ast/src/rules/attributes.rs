@@ -1,0 +1,250 @@
+//! `attributes`: attributes every crate root carries, and attributes no file carries.
+//!
+//! An attribute spec is written as the attribute's contents: a path (`no_std`,
+//! `verifier::external`) optionally followed by arguments (`forbid(unsafe_code)`). An attribute
+//! matches a spec when its path equals the spec's (`#[verifier(external)]` counts as
+//! `verifier::external`) and every identifier in the spec's arguments appears in its arguments, so
+//! `forbid(unsafe_code)` matches `#![forbid(unsafe_code, missing_docs)]`.
+//!
+//! * `require_root`: specs each included crate root (`src/lib.rs`, `src/main.rs`) carries as an
+//!   inner attribute (`#![..]`). (`lint_policy`'s `root_lints` accepts `deny` or `forbid` for a lint;
+//!   this checks the exact attribute.)
+//! * `forbid`: specs no attribute in the included files matches, inner or outer, including the
+//!   attributes a `cfg_attr(.., ..)` applies.
+//! * `help`: what to do instead.
+//!
+//! ```toml
+//! [ast.rules.safe-crates]
+//! kind = "attributes"
+//! include = ["models/**"]
+//! require_root = ["forbid(unsafe_code)"]
+//! forbid = ["allow(unsafe_code)", "verifier::external"]
+//! ```
+
+use crate::diag::Diagnostic;
+use crate::parse::ParsedFile;
+use crate::registry::{AstRule, Scope, params};
+use crate::workspace::WorkspaceCtx;
+use anyhow::{Result, anyhow, bail};
+use serde::Deserialize;
+
+/// Rule id.
+pub const ID: &str = "attributes";
+/// One-line summary.
+pub const SUMMARY: &str =
+    "crate roots carry the required inner attributes; no file carries a forbidden attribute";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    #[serde(default)]
+    require_root: Vec<String>,
+    #[serde(default)]
+    forbid: Vec<String>,
+    help: Option<String>,
+}
+
+/// A compiled attribute spec.
+struct Spec {
+    text: String,
+    path: String,
+    args: Vec<String>,
+}
+
+struct Rule {
+    p: Params,
+    require: Vec<Spec>,
+    forbid: Vec<Spec>,
+}
+
+/// `verifier(x, ..)` reads as `verifier::x`, the form the Verus attribute macros accept both ways.
+fn normalize(path: &str, args: &[String]) -> (String, Vec<String>) {
+    if path == "verifier"
+        && let Some((first, rest)) = args.split_first()
+    {
+        return (format!("verifier::{first}"), rest.to_vec());
+    }
+    (path.to_string(), args.to_vec())
+}
+
+fn compile(text: &str) -> Result<Spec> {
+    let meta: verus_syn::Meta = verus_syn::parse_str(text)
+        .map_err(|e| anyhow!("rule `{ID}`: attribute spec `{text}`: {e}"))?;
+    let path = meta
+        .path()
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    let mut args = Vec::new();
+    match &meta {
+        verus_syn::Meta::List(l) => idents(l.tokens.clone(), &mut args),
+        verus_syn::Meta::NameValue(_) => bail!(
+            "rule `{ID}`: attribute spec `{text}`: write a path or a path with arguments, not `name = value`"
+        ),
+        verus_syn::Meta::Path(_) => {}
+    }
+    let (path, args) = normalize(&path, &args);
+    Ok(Spec {
+        text: text.to_string(),
+        path,
+        args,
+    })
+}
+
+fn idents(ts: proc_macro2::TokenStream, out: &mut Vec<String>) {
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Ident(i) => out.push(i.to_string()),
+            proc_macro2::TokenTree::Group(g) => idents(g.stream(), out),
+            _ => {}
+        }
+    }
+}
+
+/// Build the rule.
+///
+/// # Errors
+/// Unknown or malformed parameters, nothing to check, or a spec that is not an attribute.
+pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
+    let p: Params = params(ID, t)?;
+    if p.require_root.is_empty() && p.forbid.is_empty() {
+        bail!("rule `{ID}`: set `require_root` or `forbid`");
+    }
+    let require = p
+        .require_root
+        .iter()
+        .map(|s| compile(s))
+        .collect::<Result<_>>()?;
+    let forbid = p.forbid.iter().map(|s| compile(s)).collect::<Result<_>>()?;
+    Ok(Box::new(Rule { p, require, forbid }))
+}
+
+impl Spec {
+    fn matches(&self, path: &str, args: &[String]) -> bool {
+        let (path, args) = normalize(path, args);
+        path == self.path && self.args.iter().all(|a| args.contains(a))
+    }
+}
+
+fn is_root(f: &ParsedFile, ctx: &WorkspaceCtx<'_>) -> bool {
+    ctx.crate_of(f).is_some_and(|c| {
+        let dir = if c.dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", c.dir)
+        };
+        f.path == format!("{dir}src/lib.rs") || f.path == format!("{dir}src/main.rs")
+    })
+}
+
+impl AstRule for Rule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn scope(&self) -> Scope {
+        if self.require.is_empty() {
+            Scope::File
+        } else {
+            Scope::Crate
+        }
+    }
+
+    fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        if !self.require.is_empty() && is_root(f, ctx) {
+            for s in &self.require {
+                let present = f
+                    .attrs
+                    .iter()
+                    .any(|a| a.inner && s.matches(&a.path, &a.arg_idents));
+                if !present {
+                    out.push(
+                        Diagnostic::at(&f.path, 1, 1, format!("crate root lacks `#![{}]`", s.text))
+                            .help(
+                                self.p
+                                    .help
+                                    .as_deref()
+                                    .unwrap_or("add the attribute at the top of the crate root"),
+                            ),
+                    );
+                }
+            }
+        }
+        for a in &f.attrs {
+            let direct = std::iter::once((a.path.as_str(), a.arg_idents.as_slice()));
+            let nested = a
+                .cfg_attr
+                .iter()
+                .map(|n| (n.path.as_str(), n.arg_idents.as_slice()));
+            for (path, args) in direct.chain(nested) {
+                if let Some(s) = self.forbid.iter().find(|s| s.matches(path, args)) {
+                    out.push(
+                        Diagnostic::at(
+                            &f.path,
+                            a.line,
+                            a.col,
+                            format!("forbidden attribute `{}`", s.text),
+                        )
+                        .help(self.p.help.as_deref().unwrap_or("remove the attribute")),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::check_snippet;
+
+    #[test]
+    fn required_root_attributes() {
+        let inst = "require_root = [\"forbid(unsafe_code)\", \"no_std\"]";
+        let ok = "#![no_std]\n#![forbid(unsafe_code, missing_docs)]\nmod a;\n";
+        let deny = "#![no_std]\n#![deny(unsafe_code)]\n";
+        let d = check_snippet(
+            "attributes",
+            inst,
+            &[
+                ("a/src/lib.rs", ok),
+                ("a/src/a.rs", "fn f() {}\n"),
+                ("b/src/main.rs", deny),
+                ("c/src/lib.rs", "#[forbid(unsafe_code)]\nfn f() {}\n"),
+            ],
+        )
+        .unwrap();
+        let got: Vec<_> = d
+            .iter()
+            .map(|d| (d.file.clone().unwrap_or_default(), d.message.clone()))
+            .collect();
+        assert_eq!(got.len(), 3, "{got:#?}");
+        assert!(
+            got[0].0 == "b/src/main.rs" && got[0].1.contains("forbid(unsafe_code)"),
+            "{got:#?}"
+        );
+        assert!(
+            got[1].0 == "c/src/lib.rs" && got[1].1.contains("forbid(unsafe_code)"),
+            "{got:#?}"
+        );
+        assert!(
+            got[2].0 == "c/src/lib.rs" && got[2].1.contains("no_std"),
+            "{got:#?}"
+        );
+    }
+
+    #[test]
+    fn forbidden_attributes_anywhere() {
+        let inst = "forbid = [\"verifier::external\", \"allow(dead_code)\", \"path\"]";
+        let src = "#[verifier::external]\nfn a() {}\n#[verifier(external)]\nfn b() {}\n\
+                   #[allow(unused, dead_code)]\nfn c() {}\n#[cfg_attr(test, allow(dead_code))]\nfn d() {}\n\
+                   #[path = \"x.rs\"]\nmod x;\n#[allow(unused)]\nfn e() {}\n#[verifier::external_body]\nfn g() {}\n\
+                   verus! { #[verifier::external] fn h() {} }\nfn i() { let verifier = 1; }\n";
+        let d = check_snippet("attributes", inst, &[("a/src/lib.rs", src)]).unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 3, 5, 7, 9, 15], "{d:#?}");
+        assert!(check_snippet("attributes", "forbid = [\"doc = 1\"]", &[]).is_err());
+        assert!(check_snippet("attributes", "", &[]).is_err());
+    }
+}

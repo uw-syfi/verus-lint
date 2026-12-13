@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.8.0
+
+Rules that let a project state its source checks in TOML instead of scripts:
+
+- New rule `ghost_cfg_allowlist`: `verus_keep_ghost` (and `verus_keep_ghost_body`) may appear
+  only on a ghost-only `use` (`#[cfg(verus_keep_ghost)]`, or `cfg(all(verus_keep_ghost, <guard>))`
+  / `cfg(any(verus_keep_ghost, <feature>))`), in a lint relaxation
+  (`cfg_attr([not(]verus_keep_ghost[)], allow(..))`), or on a planted-control guard
+  `#[cfg(all(<feature>, not(verus_keep_ghost)))] ::core::compile_error!(..)`, with `<feature>`
+  one of `guard_features`. Anything else (a gated item or statement, `cfg!`, a flag inside a
+  macro body, a code-selecting `cfg_attr`) lets Verus and plain cargo compile different code and
+  is refused, and so is shadowing `compile_error`.
+- New rule `capability_hygiene` (workspace scope): a struct with a type invariant, or with a
+  field holding one of `tracked_types` inside `Tracked<..>`, has no `pub` field and neither
+  derives nor implements `Copy`, `Clone` or `Default`. A plain value (every field a scalar, its
+  own type parameter or a plain value; decided over every included file) may be `Copy` and
+  `Clone`; an owned value (also `Vec`s of such items) may be `Clone`.
+- New rule `public_surface`: the `pub` items of a crate root match `allow` patterns
+  (`use spec::*Spec`), match no `forbid` pattern (`mod *`, `use **::RawHandle`), and include no
+  glob re-export (`forbid_glob`).
+- New rule `attributes`: `require_root` inner attributes on every included crate root
+  (`forbid(unsafe_code)`), and `forbid` attributes in every included file, the attributes a
+  `cfg_attr` applies included (`verifier::external`).
+- `no_trivial_spec_body` `tautological_ensures = true`: no `ensures` clause that states nothing
+  (`true`, `x == x`, `x ==> x`, `x <==> x`, `s =~= s`, and these as an implication's conclusion,
+  under a quantifier, as a conjunct or as a disjunct), in functions, loops and closures.
+- `forbid_type_pattern` `positions` (`param`, `return`, `field`, `alias`, `const`, `static`)
+  selects the judged positions, and `nested = false` compares only the whole written type, so
+  `pub type SlotId = u32;` can be refused while `Vec<u32>` passes. `names` now also matches a
+  `type` alias, `const` or `static` by its own name (it had no parameter name to match, so
+  such sites were never judged when `names` was set).
+- Parsed facts: `TypeDef` gains `fields` (`StructField`: every named or positional field with
+  its own visibility and a `TypeTree`), `derives`, `type_params` and an alias `target`;
+  `ParsedFile::surface` lists top-level items (`SurfaceItem`); `AttrInfo::cfg_attr` lists the
+  attributes a `cfg_attr` applies; `parse::type_tree` gives a written type as a tree;
+  `Tok::str_value` reads a string literal.
+
 ## 0.7.1
 
 - `forbid_type_pattern` matches a type behind `&mut`, `dyn` and `impl`, and

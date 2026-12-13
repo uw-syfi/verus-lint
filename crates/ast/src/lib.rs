@@ -26,8 +26,9 @@ pub mod workspace;
 pub use config::{AstConfig, Level, RuleInstanceCfg};
 pub use diag::Diagnostic;
 pub use parse::{
-    ArmInfo, ClosureBody, ClosureInfo, DeriveInfo, FieldInfo, FnCtx, FnInfo, FnMode, Param, ParsedFile,
-    NestedAttr, RestPattern, RevealInfo, StructField, SurfaceItem, Tok, TokKind, TraitImplInfo, TraitInfo, TypeDef, TypeKind, UsePath,
+    ArmInfo, ClosureBody, ClosureInfo, DeriveInfo, FieldInfo, FnCtx, FnInfo, FnMode, NestedAttr,
+    Param, ParsedFile, RestPattern, RevealInfo, StructField, SurfaceItem, Tok, TokKind,
+    TraitImplInfo, TraitInfo, TypeDef, TypeKind, TypeTree, UsePath,
 };
 pub use registry::{AstRule, Factory, RuleRegistry, Scope};
 pub use runner::{Report, RunOptions, run};

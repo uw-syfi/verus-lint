@@ -151,12 +151,9 @@ impl Rule {
         toks.len() == 3
             && ident(&toks[0], "feature")
             && text(&toks[1], "=")
-            && toks[2].str_value().is_some_and(|v| {
-                self.0
-                    .guard_features
-                    .iter()
-                    .any(|g| name_matches(v, g))
-            })
+            && toks[2]
+                .str_value()
+                .is_some_and(|v| self.0.guard_features.iter().any(|g| name_matches(v, g)))
     }
 
     /// `<feature>` or `any(<feature>, ..)`.
@@ -252,16 +249,11 @@ impl Rule {
         {
             return Some(2);
         }
-        if n < 7
-            || !ident(&inner[0], "cfg")
-            || !text(&inner[1], "(")
-            || !text(&inner[n - 1], ")")
-        {
+        if n < 7 || !ident(&inner[0], "cfg") || !text(&inner[1], "(") || !text(&inner[n - 1], ")") {
             return None;
         }
         let all = ident(&inner[2], "all");
-        if !(all || ident(&inner[2], "any")) || !text(&inner[3], "(") || !text(&inner[n - 2], ")")
-        {
+        if !(all || ident(&inner[2], "any")) || !text(&inner[3], "(") || !text(&inner[n - 2], ")") {
             return None;
         }
         let args = split_top_commas(&inner[4..n - 2])?;
@@ -421,9 +413,9 @@ impl AstRule for Rule {
     fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let toks = &f.tokens;
         for name in &self.0.unshadowable {
-            let shadow = toks.windows(3).find(|w| {
-                ident(&w[0], "macro_rules") && text(&w[1], "!") && ident(&w[2], name)
-            });
+            let shadow = toks
+                .windows(3)
+                .find(|w| ident(&w[0], "macro_rules") && text(&w[1], "!") && ident(&w[2], name));
             let shadow = shadow.map(|w| &w[0]).or_else(|| {
                 toks.windows(2)
                     .find(|w| ident(&w[0], "as") && ident(&w[1], name))
@@ -431,8 +423,13 @@ impl AstRule for Rule {
             });
             if let Some(t) = shadow {
                 out.push(
-                    Diagnostic::at(&f.path, t.line, t.col, format!("shadowing `{name}` is forbidden"))
-                        .help("the planted-control guard relies on the real macro; pick another name"),
+                    Diagnostic::at(
+                        &f.path,
+                        t.line,
+                        t.col,
+                        format!("shadowing `{name}` is forbidden"),
+                    )
+                    .help("the planted-control guard relies on the real macro; pick another name"),
                 );
             }
         }
@@ -535,23 +532,65 @@ mod tests {
             ("expr_stmt", "fn f() { #[cfg(verus_keep_ghost)] foo(); }\n"),
             ("not_ghost_fn", "#[cfg(not(verus_keep_ghost))]\nfn f() {}\n"),
             ("cfg_macro", "fn f() -> bool { cfg!(verus_keep_ghost) }\n"),
-            ("cfg_attr_derive", "#[cfg_attr(not(verus_keep_ghost), derive(Debug))]\nstruct S;\n"),
-            ("planted_non_compile_error", "#[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\nfn bad() {}\n"),
-            ("ghost_body", "#[cfg(verus_keep_ghost_body)]\nuse vstd::prelude::*;\n"),
-            ("inner_cfg_ghost", "#![cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n"),
-            ("raw_c_string_escape", "const A: &core::ffi::CStr = cr#\"\\\"#;\n#[cfg(not(verus_keep_ghost))]\nfn evil() {}\n// \"\n"),
-            ("not_all_ghost", "#[cfg(any(not(all(verus_keep_ghost)), feature = \"mut-x\"))]\nuse evil::f;\n"),
-            ("non_mut_feature_guard", "#[cfg(all(feature = \"default\", not(verus_keep_ghost)))]\ncompile_error!(\"nope\");\n"),
-            ("proc_macro_attr_chain", "#[cfg(verus_keep_ghost)]\n#[some_proc_macro]\nuse foo::bar;\n"),
-            ("shadow_compile_error", "macro_rules! compile_error { ($($t:tt)*) => {}; }\n#[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\n::core::compile_error!(\"x\");\n"),
-            ("unqualified_compile_error", "#[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\ncompile_error!(\"x\");\n"),
-            ("macro_invocation_ctx", "invert! { #[cfg(verus_keep_ghost)] use foo::bar; }\n"),
-            ("allow_contains_ghost", "#[cfg_attr(not(verus_keep_ghost), allow(verus_keep_ghost))]\nfn f() {}\n"),
-            ("rename_compile_error", "use core::panic as compile_error;\n"),
+            (
+                "cfg_attr_derive",
+                "#[cfg_attr(not(verus_keep_ghost), derive(Debug))]\nstruct S;\n",
+            ),
+            (
+                "planted_non_compile_error",
+                "#[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\nfn bad() {}\n",
+            ),
+            (
+                "ghost_body",
+                "#[cfg(verus_keep_ghost_body)]\nuse vstd::prelude::*;\n",
+            ),
+            (
+                "inner_cfg_ghost",
+                "#![cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n",
+            ),
+            (
+                "raw_c_string_escape",
+                "const A: &core::ffi::CStr = cr#\"\\\"#;\n#[cfg(not(verus_keep_ghost))]\nfn evil() {}\n// \"\n",
+            ),
+            (
+                "not_all_ghost",
+                "#[cfg(any(not(all(verus_keep_ghost)), feature = \"mut-x\"))]\nuse evil::f;\n",
+            ),
+            (
+                "non_mut_feature_guard",
+                "#[cfg(all(feature = \"default\", not(verus_keep_ghost)))]\ncompile_error!(\"nope\");\n",
+            ),
+            (
+                "proc_macro_attr_chain",
+                "#[cfg(verus_keep_ghost)]\n#[some_proc_macro]\nuse foo::bar;\n",
+            ),
+            (
+                "shadow_compile_error",
+                "macro_rules! compile_error { ($($t:tt)*) => {}; }\n#[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\n::core::compile_error!(\"x\");\n",
+            ),
+            (
+                "unqualified_compile_error",
+                "#[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\ncompile_error!(\"x\");\n",
+            ),
+            (
+                "macro_invocation_ctx",
+                "invert! { #[cfg(verus_keep_ghost)] use foo::bar; }\n",
+            ),
+            (
+                "allow_contains_ghost",
+                "#[cfg_attr(not(verus_keep_ghost), allow(verus_keep_ghost))]\nfn f() {}\n",
+            ),
+            (
+                "rename_compile_error",
+                "use core::panic as compile_error;\n",
+            ),
         ];
         for (name, src) in bypasses {
             let d = run(src);
-            assert!(!d.is_empty(), "{name}: no finding");
+            assert!(
+                d.iter().any(|x| x.kind == super::ID),
+                "{name}: no finding of the rule: {d:#?}"
+            );
         }
     }
 
