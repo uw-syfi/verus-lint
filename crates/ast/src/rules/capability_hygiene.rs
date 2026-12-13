@@ -133,6 +133,22 @@ enum Shape {
     Other,
 }
 
+/// Is `s` a plain item: a parameter, a ghost wrapper, a scalar, a struct in `base` or `found`,
+/// or an array of a plain item (recursively)?
+fn plain_item(
+    s: &Shape,
+    scalars: &[String],
+    base: &BTreeSet<String>,
+    found: &BTreeSet<String>,
+) -> bool {
+    match s {
+        Shape::Param | Shape::Ghost => true,
+        Shape::Ident(n) => scalars.contains(n) || base.contains(n) || found.contains(n),
+        Shape::Array(inner) => plain_item(inner, scalars, base, found),
+        _ => false,
+    }
+}
+
 impl Rule {
     fn shape(&self, ty: &TypeTree, params: &[String]) -> Shape {
         let item = |t: &TypeTree| match &t.ident {
@@ -200,22 +216,7 @@ impl Rule {
                 if fields.is_empty() || found.contains(*name) {
                     continue;
                 }
-                fn item(
-                    s: &Shape,
-                    scalars: &[String],
-                    base: &BTreeSet<String>,
-                    found: &BTreeSet<String>,
-                ) -> bool {
-                    match s {
-                        Shape::Param | Shape::Ghost => true,
-                        Shape::Ident(n) => {
-                            scalars.contains(n) || base.contains(n) || found.contains(n)
-                        }
-                        Shape::Array(inner) => item(inner, scalars, base, found),
-                        _ => false,
-                    }
-                }
-                let item = |s: &Shape| item(s, &self.0.scalars, base, &found);
+                let item = |s: &Shape| plain_item(s, &self.0.scalars, base, &found);
                 let ok = fields.iter().all(|f| match f {
                     Shape::Container(inner) => containers && item(inner),
                     s => item(s),
@@ -443,6 +444,20 @@ mod tests {
         )
         .unwrap();
         assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn array_of_a_capability_struct_is_not_plain() {
+        // Nesting does not launder a capability: an array of a struct that holds a tracked
+        // permission is not a plain item, so its holder may not be `Copy`.
+        let src = "verus! {\npub struct Holder { p: Tracked<HostPerm> }\n\
+                   #[derive(Clone, Copy)]\npub struct Table { rows: [Holder; 2], n: u64 }\n\
+                   impl Table { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n";
+        let m = run(src);
+        assert!(
+            m.iter().any(|x| x.contains("must not implement `Copy`")),
+            "{m:?}"
+        );
     }
 
     #[test]
