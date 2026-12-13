@@ -484,7 +484,12 @@ mod tests {
             assert!(m.is_empty(), "{field}: {m:?}");
         }
         // An array of a scalar is copied element by element: the struct stays a plain value.
-        for field in ["start: [u64; 2]", "start: [u64; 64]", "start: [[u64; 2]; 2]", "start: [Ghost<int>; 2]"] {
+        for field in [
+            "start: [u64; 2]",
+            "start: [u64; 64]",
+            "start: [[u64; 2]; 2]",
+            "start: [Ghost<int>; 2]",
+        ] {
             let m = run(&src.replace("start: u64", field));
             assert!(m.is_empty(), "{field}: {m:?}");
         }
