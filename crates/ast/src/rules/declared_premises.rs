@@ -17,6 +17,9 @@
 //!   directory) appears in `file` (a file or directory), restricted to the `## ` sections that
 //!   contain `section` and to the lines matching the regex `line`, when set.
 //!
+//! Ledger lines are read with table rows that span several lines joined (see
+//! [`crate::ledger::logical_lines`]), so `row_patterns` and `line` see a whole row.
+//!
 //! ```toml
 //! [ast.rules.claim-premises]
 //! kind = "declared_premises"
@@ -36,6 +39,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::ledger::logical_lines;
 use crate::parse::{ParsedFile, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
@@ -224,10 +228,10 @@ impl Rule {
                 continue;
             };
             for f in &ledger.files {
-                for line in f.text.lines() {
+                for (_, line) in logical_lines(&f.text) {
                     for re in &self.rows {
                         rows.extend(
-                            re.captures_iter(line)
+                            re.captures_iter(&line)
                                 .filter_map(|c| c.get(1))
                                 .map(|m| m.as_str().to_string()),
                         );
@@ -276,7 +280,9 @@ impl Rule {
                         .section
                         .as_deref()
                         .map_or_else(|| f.text.clone(), |s| sections(&f.text, s));
-                    text.lines()
+                    logical_lines(&text)
+                        .into_iter()
+                        .map(|(_, x)| x)
                         .filter(|x| line.as_ref().is_none_or(|re| re.is_match(x)))
                         .any(|x| x.contains(&needle))
                 })
@@ -488,6 +494,17 @@ dependency = ["tcb-http"]
         );
         let m = run(&ws(claim, &[("tcb/TRUSTED.d/facade-open.md", &hip)]));
         assert!(m.is_empty(), "{m:?}");
+        // A row spanning lines is read whole: the `line` regex and the pattern match across its
+        // continuation lines, and a row name or bold premise on a continuation line counts.
+        let wrapped = format!(
+            "{MINT}| `facade-open` | `x` | `cuda_ffi::open`\n  | `engines/demo/src/serve.rs` | First.\n  **wrapped-row**: second.\n  |\n"
+        );
+        let m = run(&ws(
+            "pub const PREMISES: &[&str] = &[\"frame_ok\", \"wrapped-row\"];\n",
+            &[("tcb/TRUSTED.d/facade-open.md", &wrapped)],
+        ));
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].contains("`facade-open`"), "{m:?}");
         assert!(
             check_snippet(
                 "declared_premises",

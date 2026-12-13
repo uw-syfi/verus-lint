@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.11
+
+- Markdown ledgers: a table row may span several lines. A line right after a row line (or one
+  of its continuation lines) that is not blank and is indented deeper than the row's first line
+  continues the row, joined with one space. So a long prose cell can hold one sentence per line,
+  and two changes to different sentences of one row touch different lines instead of
+  conflicting. `tables` and every rule that reads a ledger (`tcb_boundary`'s ledger and tags,
+  `restricted_constructors`, `declared_premises`' `row_patterns` and `named_in.line`) see the
+  joined row; its line number is its first line's. Library: `ledger::logical_lines`.
+
 ## 0.8.10
 
 - `--parse-cache DIR`: a content-addressed cache of parsed files and of file-scope rule
