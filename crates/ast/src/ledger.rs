@@ -101,6 +101,8 @@ pub struct LedgerFile {
     pub row: Option<String>,
     /// Its tables.
     pub tables: Vec<MdTable>,
+    /// Its text.
+    pub text: String,
 }
 
 /// A ledger: one file, or every `.md` file under a directory, sorted by path.
@@ -159,6 +161,7 @@ impl Ledger {
                     r.strip_suffix(".md").unwrap_or(r).to_string()
                 }),
                 tables: tables(&text),
+                text,
                 path: p,
             })
             .collect();

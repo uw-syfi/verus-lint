@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.1
+
+- New rule `declared_premises` (workspace scope): each included file (a crate's claim module)
+  declares `pub const PREMISES: &[&str] = &[..]` (`name`) with at least one entry; every entry is
+  a row of the ledger (`ledger`: files or directories of `.md` files; `row_patterns`: regexes
+  whose group 1 is a row name); and every `require` premise is declared when any of its
+  conditions holds for the file's crate: a token pattern in the crate's `src/` (`source`), a
+  dependency in its manifest (`dependency`), or its directory named in a ledger file, optionally
+  within the `## ` sections containing a marker and on lines matching a regex (`named_in`).
+- `LedgerFile::text`: a ledger file's text.
+
 ## 0.8.0
 
 Rules that let a project state its source checks in TOML instead of scripts:
