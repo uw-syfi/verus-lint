@@ -144,7 +144,10 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     if p.table.split('.').any(str::is_empty) || p.key.is_empty() {
         bail!("rule `{ID}`: `table` and `key` must be non-empty");
     }
-    if p.workspace_inputs.iter().any(|w| normalize(w.split('/')).is_empty()) {
+    if p.workspace_inputs
+        .iter()
+        .any(|w| normalize(w.split('/')).is_empty())
+    {
         bail!("rule `{ID}`: a `workspace_inputs` entry names the whole workspace");
     }
     let inputs = p
@@ -361,9 +364,8 @@ impl Rule {
         };
         let doc: toml::Table =
             toml::from_str(&text).map_err(|e| format!("{manifest} does not parse: {e}"))?;
-        let root: Option<toml::Table> = ctx
-            .read("Cargo.toml")
-            .and_then(|t| toml::from_str(&t).ok());
+        let root: Option<toml::Table> =
+            ctx.read("Cargo.toml").and_then(|t| toml::from_str(&t).ok());
         let ws_deps = root
             .as_ref()
             .and_then(|r| r.get("workspace"))
@@ -473,9 +475,10 @@ impl AstRule for Rule {
             };
             for r in reads {
                 let own = owner(&r.target);
-                let by_dep = decl.deps.iter().any(|d| {
-                    under(&r.target, d) && own.is_none_or(|(o, _)| o.len() <= d.len())
-                });
+                let by_dep = decl
+                    .deps
+                    .iter()
+                    .any(|d| under(&r.target, d) && own.is_none_or(|(o, _)| o.len() <= d.len()));
                 let by_input = own.is_none() && self.inputs.iter().any(|w| under(&r.target, w));
                 if by_dep || by_input || decl.reads.iter().any(|d| under(&r.target, d)) {
                     continue;
@@ -720,7 +723,11 @@ mod tests {
         ];
         let m = run_with(INST, &files);
         assert_eq!(m.len(), 1, "{m:?}");
-        assert!(m[0].2.contains("depend on crate `kern` (its directory holds it)"), "{m:?}");
+        assert!(
+            m[0].2
+                .contains("depend on crate `kern` (its directory holds it)"),
+            "{m:?}"
+        );
         // a dependency whose directory holds the target's own crate deeper down does not cover it
         let m = probes("[dependencies]\nstd = { path = \"../../../std\" }\n");
         let files = [
@@ -742,7 +749,10 @@ mod tests {
         let files = [
             ("Cargo.toml", ws),
             ("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n"),
-            ("tests/verify/probes/Cargo.toml", "[package]\nname = \"probes\"\n"),
+            (
+                "tests/verify/probes/Cargo.toml",
+                "[package]\nname = \"probes\"\n",
+            ),
             ("tests/verify/probes/tests/t.rs", src),
         ];
         let m = run_with(inst, &files);
@@ -754,7 +764,10 @@ mod tests {
         let files = [
             ("Cargo.toml", ws),
             ("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n"),
-            ("tests/verify/probes/Cargo.toml", "[package]\nname = \"probes\"\n"),
+            (
+                "tests/verify/probes/Cargo.toml",
+                "[package]\nname = \"probes\"\n",
+            ),
             ("tests/verify/probes/tests/t.rs", src),
         ];
         let m = run_with(inst, &files);
