@@ -116,6 +116,11 @@ pub struct AstConfig {
     /// Directory names never walked (besides `target` and `.git`).
     #[serde(default)]
     pub skip_dirs: Vec<String>,
+    /// Cargo features whose gated code is test code (`#[cfg(feature = "x")]` or
+    /// `#[cfg(any(test, feature = "x"))]`): development-only test support, never enabled by a normal
+    /// build. Default: none.
+    #[serde(default)]
+    pub test_features: Vec<String>,
     /// Rule instances by id.
     #[serde(default)]
     pub rules: BTreeMap<String, RuleInstanceCfg>,
@@ -130,6 +135,7 @@ impl Default for AstConfig {
             root: None,
             test_files: default_test_files(),
             skip_dirs: Vec::new(),
+            test_features: Vec::new(),
             rules: BTreeMap::new(),
             path: None,
         }

@@ -469,9 +469,9 @@ pub fn run(
 }
 
 /// What every file-scope finding of this run depends on besides the file and its crate: the
-/// `test_files` globs and each enabled instance's id and config (the file it came from aside).
+/// `test_files` globs and `test_features`, and each enabled instance's id and config (the file it came from aside).
 fn config_key(cfg: &AstConfig, insts: &[Instance]) -> Vec<u8> {
-    let mut out = format!("{:?}\n", cfg.test_files);
+    let mut out = format!("{:?} {:?}\n", cfg.test_files, cfg.test_features);
     for inst in insts {
         if let Some(c) = cfg.rules.get(&inst.id) {
             let _ = writeln!(

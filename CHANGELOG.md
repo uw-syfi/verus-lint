@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.18
+
+- `[ast] test_features` (default none): Cargo features whose gated code is test code. An entry is
+  `<crate>/<feature>` (that crate's feature only) or `<feature>` (the feature of every crate). An
+  item under `#[cfg(feature = "x")]`, or under `#[cfg(any(test, feature = "x", ..))]` with every
+  feature listed for its crate, joins its file's test spans; a `mod` declared that way makes its
+  file, and every file under its directory, a test file, like `#[cfg(test)] mod`. Any other cfg
+  (an `all(..)`, a non-feature alternative, an unlisted feature) is unchanged. List only features
+  no normal build enables (development-only test support).
+- The parser records feature-gated spans (`ParsedFile::feature_spans`) and module features
+  (`ModDecl::cfg_features`); `Workspace::apply_test_features` applies the list after loading, so
+  one parse cache serves every config. The parse-cache format is bumped, and the findings-cache
+  key includes the list.
+
 ## 0.8.17
 
 - New rule kind `require_witness`: a theorem counts only with a checked witness that its premises
