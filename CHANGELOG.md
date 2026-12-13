@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.1
+
+- `forbid_type_pattern` matches a type behind `&mut`, `dyn` and `impl`, and
+  judges every interface position. The rule compared patterns against the
+  signature text with spaces removed, so `&mut Vec<Vec<u64>>` read as
+  `&mutVec<Vec<u64>>` and the word-boundary test hid the `Vec` (`&` and
+  by-value parameters were found). It now walks each written type
+  (`parse::type_nodes`) through references, slices, arrays, raw pointers,
+  tuples, generic arguments and associated-type bindings, `impl`/`dyn`
+  bounds and function pointers, and compares each nested type whole; a path
+  type also matches by its suffix (`std::vec::Vec<u8>` matches `Vec<u8>`).
+  A type that holds the pattern twice (`Vec<Vec<Vec<u8>>>` against
+  `Vec<Vec<_>>`) is reported once. A pattern is a whole type: a fragment
+  such as `Map<int` no longer matches.
+- `forbid_type_pattern` also judges positional struct fields, enum variant
+  fields (both under `fields`), `type` alias targets, and `const`/`static`
+  types (associated consts included). Trait method declarations, with or
+  without a default body, were already judged, but their `&mut` parameters
+  were missed as above.
+- `ParsedFile::type_sites` lists every interface type position
+  (`TypeSite`, `SiteKind`).
 ## 0.7.0
 
 - `tcb_boundary` `loc.exact = true`: a cap above the measured count is refused
