@@ -12,13 +12,15 @@
 //! nothing:
 //!
 //! * a *plain value*: every field is one of `scalars` (the primitive integers, `bool`, `char`,
-//!   `f32`, `f64`), the struct's own type parameter, or a plain value. It may also implement
-//!   `value_traits` (default `Copy`, `Clone`).
+//!   `f32`, `f64`), the struct's own type parameter, one of `ghost_wrappers` (default `Ghost`)
+//!   of any type, or a plain value. It may also implement `value_traits` (default `Copy`,
+//!   `Clone`). A ghost field is spec-only and erased, so copying it copies no authority; a
+//!   tracked permission inside it (`Ghost<Tracked<DevWritePerm>>`) still makes a capability.
 //! * an *owned value*: every field is a plain item, an owned value, or one of `owned_containers`
 //!   (default `Vec`) of such an item. It may also implement `owned_traits` (default `Clone`).
 //!
 //! A field of any other shape (a reference, a pointer, a path, an array, a tuple, `Option`,
-//! `Ghost`, `Tracked`) makes neither. Plainness is decided over every included file, by struct
+//! `Tracked`) makes neither. Plainness is decided over every included file, by struct
 //! name; a name defined twice with different fields, a struct with no field and a struct with a
 //! lifetime or const parameter are not plain. A struct holding a tracked capability field is
 //! never plain or owned.
@@ -61,6 +63,9 @@ fn default_value() -> Vec<String> {
 fn default_owned() -> Vec<String> {
     strings(&["Clone"])
 }
+fn default_ghost() -> Vec<String> {
+    strings(&["Ghost"])
+}
 fn default_containers() -> Vec<String> {
     strings(&["Vec"])
 }
@@ -90,6 +95,8 @@ struct Params {
     owned_traits: Vec<String>,
     #[serde(default = "default_containers")]
     owned_containers: Vec<String>,
+    #[serde(default = "default_ghost")]
+    ghost_wrappers: Vec<String>,
     #[serde(default = "default_scalars")]
     scalars: Vec<String>,
 }
@@ -116,6 +123,8 @@ enum Shape {
     Ident(String),
     /// An owned container of a parameter or one identifier.
     Container(Box<Self>),
+    /// A ghost wrapper of any type (erased: no runtime data, no authority).
+    Ghost,
     /// Anything else.
     Other,
 }
@@ -127,6 +136,12 @@ impl Rule {
             Some(n) if t.bare => Shape::Ident(n.clone()),
             _ => Shape::Other,
         };
+        if let Some(g) = &ty.ident
+            && self.0.ghost_wrappers.contains(g)
+            && ty.text.starts_with(&format!("{g}<"))
+        {
+            return Shape::Ghost;
+        }
         if let (Some(c), [arg]) = (&ty.ident, ty.children.as_slice())
             && self.0.owned_containers.contains(c)
             && ty.text.starts_with(&format!("{c}<"))
@@ -172,7 +187,7 @@ impl Rule {
                     continue;
                 }
                 let item = |s: &Shape| match s {
-                    Shape::Param => true,
+                    Shape::Param | Shape::Ghost => true,
                     Shape::Ident(n) => {
                         self.0.scalars.contains(n) || base.contains(n) || found.contains(n)
                     }
@@ -425,10 +440,16 @@ mod tests {
             "pub struct ByteRange(u64, pub(crate) u64);",
         );
         assert!(run(&tuple).is_empty(), "{:?}", run(&tuple));
+        // A ghost field is erased: the struct stays a plain value.
+        for field in ["start: Ghost<int>", "start: Ghost<Seq<u8>>"] {
+            let m = run(&src.replace("len: u64", &format!("len: u64, {field}")));
+            assert!(m.is_empty(), "{field}: {m:?}");
+        }
         for field in [
             "start: DevAddr",
-            "start: Ghost<int>",
             "start: Tracked<DevWritePerm>",
+            "start: Ghost<Tracked<DevWritePerm>>",
+            "start: Tracked<int>",
             "start: [u64; 2]",
         ] {
             let m = run(&src.replace("start: u64", field));

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.10
+
+- `--parse-cache DIR`: a content-addressed cache of parsed files and of file-scope rule
+  findings, for callers that lint many near-identical trees (a suite of negative controls that
+  each plant one change into a copy of a workspace). An entry's name is the SHA-256 of all the
+  inputs of its result: for a parse, the file's path, test-file flag and bytes; for findings,
+  that plus the file's crate (name and directory), the final test-file flag, the `test_files`
+  globs and every enabled instance's config. Both also hash the running executable, so a
+  rebuilt binary never reads an entry another build wrote. There is no expiry and nothing to
+  invalidate; an unreadable entry is a miss. Findings are the same with or without the cache.
+  The summary line reports hits and misses. Library: `ParseCache`, `Workspace::load_with`,
+  `RunOptions::cache`; the parsed facts and `Diagnostic` implement `Serialize`/`Deserialize`.
+- `capability_hygiene`: a field of a `ghost_wrappers` type (default `Ghost`) counts as plain,
+  so a value struct with scalar and `Ghost<_>` fields may be `Copy`/`Clone`. Ghost data is
+  spec-only and erased, so the copy grants no authority. `Tracked<_>` fields still make a
+  struct non-plain, and a tracked permission inside a ghost wrapper still makes a capability.
+
 ## 0.8.9
 
 - `no_cfg_on_proof_block` is now `no_cfg_on_ghost_stmt` and also covers `let ghost` and

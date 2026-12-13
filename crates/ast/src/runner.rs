@@ -1,6 +1,7 @@
 //! The runner: builds rule instances from the config and applies everything rules do not own
 //! (level, `include`/`exclude`, test code, `--rule`, `--changed`).
 
+use crate::cache::ParseCache;
 use crate::config::{AstConfig, Level};
 use crate::diag::Diagnostic;
 use crate::registry::{AstRule, RuleRegistry, Scope};
@@ -8,8 +9,10 @@ use crate::workspace::{Workspace, WorkspaceCtx, globset};
 use anyhow::{Result, anyhow};
 use globset::GlobSet;
 use rayon::prelude::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Run options from the command line.
 #[derive(Debug, Clone, Default)]
@@ -18,6 +21,17 @@ pub struct RunOptions {
     pub rules: Vec<String>,
     /// Keep only findings a change to these workspace-relative files can affect (`None`: all).
     pub changed: Option<Vec<String>>,
+    /// Read and store the findings of file-scope rule instances per file here
+    /// ([`ParseCache::findings_key`]); findings are the same with or without it.
+    pub cache: Option<Arc<ParseCache>>,
+}
+
+/// One file's cached file-scope findings: those read from the cache, and those computed in
+/// this run (stored at the end).
+struct FileFindings {
+    key: [u8; 32],
+    cached: BTreeMap<String, Vec<Diagnostic>>,
+    fresh: Mutex<BTreeMap<String, Vec<Diagnostic>>>,
 }
 
 /// The result of a run.
@@ -201,16 +215,29 @@ fn findings(
     inst: &Instance,
     in_scope: &[bool],
     keep_file: &(dyn Fn(&str) -> bool + Sync),
+    cache: Option<&[FileFindings]>,
 ) -> Vec<Diagnostic> {
     let ctx = WorkspaceCtx { ws, in_scope };
+    // A file-scope rule's findings in a file depend on that file alone (and on the instance's
+    // config and the file's crate, which the cache key covers).
+    let cache = cache.filter(|_| inst.rule.scope() == Scope::File);
     let mut out: Vec<Diagnostic> = ws
         .files
         .par_iter()
         .enumerate()
         .filter(|(i, f)| in_scope[*i] && (inst.rule.scope() != Scope::File || keep_file(&f.path)))
-        .flat_map_iter(|(_, f)| {
+        .flat_map_iter(|(i, f)| {
+            if let Some(v) = cache.and_then(|c| c[i].cached.get(&inst.id)) {
+                return v.clone();
+            }
             let mut v = Vec::new();
             inst.rule.check_file(f, &ctx, &mut v);
+            if let Some(c) = cache {
+                c[i].fresh
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(inst.id.clone(), v.clone());
+            }
             v
         })
         .collect();
@@ -244,9 +271,17 @@ fn unused_excludes(
     index: &HashMap<&str, usize>,
     inst: &Instance,
     u: &UnusedExclude,
+    cache: Option<&[FileFindings]>,
 ) -> Vec<Diagnostic> {
     let mut used = vec![false; u.entries.len()];
-    for d in findings(ws, index, inst, &u.scope_without_exclude, &|_: &str| true) {
+    for d in findings(
+        ws,
+        index,
+        inst,
+        &u.scope_without_exclude,
+        &|_: &str| true,
+        cache,
+    ) {
         if let Some(p) = d.file.as_deref()
             && index.get(p).is_some_and(|&i| !inst.in_scope[i])
         {
@@ -345,11 +380,33 @@ pub fn run(
         .filter_map(|p| index.get(p.as_str()).and_then(|&i| ws.files[i].crate_index))
         .collect();
     let keep_file = |p: &str| changed.as_ref().is_none_or(|c| c.contains(p));
+    // Only a workspace loaded through the cache has the parse keys the findings keys build on.
+    let cached: Option<Vec<FileFindings>> = opts
+        .cache
+        .as_ref()
+        .filter(|_| ws.parse_keys.len() == ws.files.len())
+        .map(|c| {
+            let config = config_key(cfg, &insts);
+            ws.files
+                .par_iter()
+                .zip(&ws.parse_keys)
+                .map(|(f, parse_key)| {
+                    let krate = f.crate_index.map(|i| &ws.crates[i]);
+                    let key = c.findings_key(&config, parse_key, f, krate);
+                    FileFindings {
+                        key,
+                        cached: c.read_findings(&key),
+                        fresh: Mutex::default(),
+                    }
+                })
+                .collect()
+        });
+    let file_cache = cached.as_deref();
 
     let mut diags: Vec<Diagnostic> = insts
         .par_iter()
         .flat_map(|inst| {
-            let mut out = findings(ws, &index, inst, &inst.in_scope, &keep_file);
+            let mut out = findings(ws, &index, inst, &inst.in_scope, &keep_file, file_cache);
             out.retain(|d| {
                 let file = d
                     .file
@@ -365,7 +422,7 @@ pub fn run(
             if changed.is_none()
                 && let Some(u) = &inst.unused_exclude
             {
-                out.extend(unused_excludes(ws, &index, inst, u));
+                out.extend(unused_excludes(ws, &index, inst, u, file_cache));
             }
             for d in &mut out {
                 d.rule.clone_from(&inst.id);
@@ -390,10 +447,49 @@ pub fn run(
             diags.push(d);
         }
     }
+    if let (Some(c), Some(files)) = (&opts.cache, cached) {
+        files.into_par_iter().for_each(|f| {
+            let fresh = f
+                .fresh
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !fresh.is_empty() {
+                let mut all = f.cached;
+                all.extend(fresh);
+                c.write_findings(&f.key, &all);
+            }
+        });
+    }
     diags.sort();
     diags.dedup();
     Ok(Report {
         diagnostics: diags,
         instances: insts.len(),
     })
+}
+
+/// What every file-scope finding of this run depends on besides the file and its crate: the
+/// `test_files` globs and each enabled instance's id and config (the file it came from aside).
+fn config_key(cfg: &AstConfig, insts: &[Instance]) -> Vec<u8> {
+    let mut out = format!("{:?}\n", cfg.test_files);
+    for inst in insts {
+        if let Some(c) = cfg.rules.get(&inst.id) {
+            let _ = writeln!(
+                out,
+                "{:?}",
+                (
+                    &inst.id,
+                    &c.kind,
+                    &c.level,
+                    &c.include,
+                    &c.exclude,
+                    c.tests,
+                    c.overridable,
+                    c.report_unused_exclude,
+                    &c.params
+                )
+            );
+        }
+    }
+    out.into_bytes()
 }

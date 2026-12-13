@@ -112,7 +112,7 @@ fn full_run() {
 fn rule_filter() {
     let d = go(&RunOptions {
         rules: vec!["no_exec_layers".into()],
-        changed: None,
+        ..RunOptions::default()
     });
     assert_eq!(
         d,
@@ -129,6 +129,7 @@ fn changed_files_only() {
     let d = go(&RunOptions {
         rules: vec![],
         changed: Some(vec!["./lib/b/src/lib.rs".into()]),
+        ..RunOptions::default()
     });
     assert_eq!(d, ["no-print:lib/b/src/lib.rs Warn"], "{d:#?}");
 }
@@ -240,6 +241,7 @@ fn unused_exclude_run(flag: bool, split: bool, changed: Option<Vec<String>>) -> 
     let opts = RunOptions {
         rules: vec![],
         changed,
+        ..RunOptions::default()
     };
     let r = run(&ws, &cfg, &RuleRegistry::with_builtins(), &opts).unwrap();
     r.diagnostics.iter().map(Diagnostic::render).collect()

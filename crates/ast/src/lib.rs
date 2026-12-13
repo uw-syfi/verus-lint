@@ -11,6 +11,7 @@
 //! `include`/`exclude` globs, test-code policy, `--rule` and `--changed`. [`check_snippet`] runs
 //! one rule over in-memory files for unit tests and negative controls.
 
+pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod diag;
@@ -23,6 +24,7 @@ pub mod runner;
 pub mod snippet;
 pub mod workspace;
 
+pub use cache::ParseCache;
 pub use config::{AstConfig, Level, RuleInstanceCfg};
 pub use diag::Diagnostic;
 pub use parse::{
