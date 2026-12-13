@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.6
+
+- New rule `forbid_trusted_producer`: no unchecked code produces a value of a listed type
+  (`types`, identifiers), so a proof token whose only producer is a verified function cannot be
+  forged. Refused: (a) a trusted function (`attributes`, default `verifier::external_body` and
+  `verifier::external_fn_specification`) whose return type mentions a listed type at any depth
+  (`Tracked<T>`, `Ghost<T>`, tuples, references, `Self` in an `impl` of the type); (b) an
+  `assume_specification` whose return type mentions one; (c) an unchecked constructor
+  (`constructors`, default `Tracked::assume_new` and `Tracked::assume_new_fallback`) whose generic
+  arguments name a listed type, or that is used in a function whose signature or any `let` type
+  annotation names one; (d) a generic forger: a trusted function, `assume_specification` or
+  function using an unchecked constructor that returns `Tracked<X>` (`wrappers`) or `tracked X`
+  for its own type parameter `X`. Renames and `type` aliases of a listed type anywhere in the
+  workspace count as the type.
+- Parsed facts: `FnInfo::type_params`, `FnInfo::output_tree`, `FnInfo::output_tracked`, and
+  `ParsedFile::assume_specs`, `ParsedFile::expr_paths`, `ParsedFile::let_types`.
+
 ## 0.8.5
 
 - `declared_reads`: two kinds of out-of-crate read need no `reads` entry, because a crate-selection
