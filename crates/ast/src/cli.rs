@@ -6,6 +6,7 @@
     reason = "the CLI's output is its stdout and stderr"
 )]
 
+use crate::cache::ParseCache;
 use crate::config::AstConfig;
 use crate::registry::RuleRegistry;
 use crate::runner::{RunOptions, instances, run};
@@ -46,6 +47,11 @@ pub struct AstArgs {
     /// List the registered rules and the configured instances, then exit.
     #[arg(long)]
     pub list_rules: bool,
+    /// Read and store parsed files in this directory, keyed by each file's path, test-file flag
+    /// and content and by this executable's own hash, so runs over near-identical trees parse
+    /// each distinct file once. Findings are the same with or without it.
+    #[arg(long, value_name = "DIR")]
+    pub parse_cache: Option<PathBuf>,
 }
 
 #[derive(Parser)]
@@ -101,7 +107,14 @@ pub fn run_args(a: &AstArgs, registry: &RuleRegistry) -> ExitCode {
 fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
     let t0 = Instant::now();
     let (cfg, root) = resolve(a)?;
-    let ws = Workspace::load(&root, &cfg.test_files, &cfg.skip_dirs)
+    let cache = a
+        .parse_cache
+        .as_deref()
+        .map(ParseCache::open)
+        .transpose()
+        .context("--parse-cache")?
+        .map(std::sync::Arc::new);
+    let ws = Workspace::load_with(&root, &cfg.test_files, &cfg.skip_dirs, cache.as_deref())
         .with_context(|| format!("loading {}", root.display()))?;
     if a.list_rules {
         println!("rules:");
@@ -129,6 +142,7 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
         &RunOptions {
             rules: a.rules.clone(),
             changed: a.changed.clone(),
+            cache: cache.clone(),
         },
     )?;
     match a.format {
@@ -140,8 +154,17 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
         }
     }
     let denied = report.denied();
+    let cached = cache.as_ref().map_or_else(String::new, |c| {
+        format!(
+            "; parse cache {} hit(s), {} miss(es); findings cache {} hit(s), {} miss(es)",
+            c.hits(),
+            c.misses(),
+            c.finding_hits(),
+            c.finding_misses()
+        )
+    });
     eprintln!(
-        "verus-lint ast: {} finding(s), {denied} at deny; {} files, {} crates, {} rule instances; parse {} ms, total {} ms",
+        "verus-lint ast: {} finding(s), {denied} at deny; {} files, {} crates, {} rule instances; parse {} ms, total {} ms{cached}",
         report.diagnostics.len(),
         ws.files.len(),
         ws.crates.len(),
