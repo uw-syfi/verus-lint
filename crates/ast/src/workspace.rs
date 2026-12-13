@@ -84,7 +84,9 @@ fn walk_rs(dir: &Path, crate_dir: &Path, skip: &[String], out: &mut Vec<PathBuf>
         let name = e.file_name().to_string_lossy().into_owned();
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
-            if name == "target" || name.starts_with('.') || skip.contains(&name) {
+            // Dot-directories are walked: a `#[path]` module may live in one, and the compiler
+            // reads it. Only `.git` (never source) is skipped.
+            if name == "target" || name == ".git" || skip.contains(&name) {
                 continue;
             }
             if p != crate_dir && p.join("Cargo.toml").exists() {

@@ -113,7 +113,7 @@ pub struct AstConfig {
     /// Globs of files that are test code as a whole.
     #[serde(default = "default_test_files")]
     pub test_files: Vec<String>,
-    /// Directory names never walked (besides `target` and hidden directories).
+    /// Directory names never walked (besides `target` and `.git`).
     #[serde(default)]
     pub skip_dirs: Vec<String>,
     /// Rule instances by id.

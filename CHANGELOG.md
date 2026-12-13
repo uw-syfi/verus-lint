@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.3
+
+- The workspace walk enters dot-directories (only `target`, `.git` and `skip_dirs` are skipped).
+  A file there is compiled when a `#[path]` module points at it, so every rule now judges it;
+  before, such a file was never read. Ignore files (`.gitignore`, `.ignore`) still hide nothing.
+
 ## 0.8.2
 
 - CI builds with the toolchain `rust-toolchain.toml` pins (1.100.1, with rustfmt and clippy), so a new
