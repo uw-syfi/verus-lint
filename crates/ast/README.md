@@ -38,8 +38,9 @@ Rule instances live in the `[ast]` section of `verus-lint.toml`. An instance nam
 | any other key | The rule's own parameter (unknown keys are errors) |
 
 `[ast] test_files` (default `["**/tests/**", "**/tests.rs", "**/test.rs"]`) and `skip_dirs`
-set what is test code and which directories are not walked; `root` sets the workspace root
-relative to the config file.
+set what is test code and which directories are not walked (besides `target` and `.git`;
+other dot-directories are walked, since a `#[path]` module may live in one, and ignore files
+such as `.gitignore` hide nothing); `root` sets the workspace root relative to the config file.
 
 ### Splitting the config across files
 
