@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.7
+
+- `no_duplicate_pub_type_name` takes `reserved`, a list of name globs (`Planted*`): a `pub struct`,
+  `enum`, `type`, `trait` or top-level `union` whose name matches one is refused even when it is
+  defined once, and the message names the pattern. Keeps names free for code a lint's negative
+  controls plant into a copy of the workspace, so a real type never collides with a planted one.
+
 ## 0.8.6
 
 - New rule `forbid_trusted_producer`: no unchecked code produces a value of a listed type

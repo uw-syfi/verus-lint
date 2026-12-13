@@ -5,17 +5,24 @@
 //! cannot tell which one a signature means.
 //!
 //! * `allow`: names that may repeat (`Error`, `Config`).
+//! * `reserved`: name globs (`Planted*`) that no `pub struct`, `enum`, `type`, `trait` or
+//!   top-level `union` may take, even in one crate: names kept free for code that a lint's own
+//!   negative controls plant into a copy of the workspace, so a real type can never collide
+//!   with a planted one.
 //!
 //! ```toml
 //! [ast.rules.one-name-one-type]
 //! kind = "no_duplicate_pub_type_name"
 //! allow = ["Error"]
+//! reserved = ["Planted*"]
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::parse::ItemKind;
 use crate::registry::{AstRule, Scope, params};
-use crate::workspace::WorkspaceCtx;
-use anyhow::Result;
+use crate::workspace::{WorkspaceCtx, globset};
+use anyhow::{Result, anyhow};
+use globset::GlobSet;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,9 +36,14 @@ pub const SUMMARY: &str = "a public type name is defined in one crate only";
 struct Params {
     #[serde(default)]
     allow: Vec<String>,
+    #[serde(default)]
+    reserved: Vec<String>,
 }
 
-struct Rule(Params);
+struct Rule {
+    p: Params,
+    reserved: GlobSet,
+}
 
 /// One definition: crate, file, keyword, line, column.
 type Site<'a> = (&'a str, &'a str, &'static str, u32, u32);
@@ -41,7 +53,57 @@ type Site<'a> = (&'a str, &'a str, &'static str, u32, u32);
 /// # Errors
 /// Unknown or malformed parameters.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    Ok(Box::new(Rule(params(ID, t)?)))
+    let p: Params = params(ID, t)?;
+    let reserved = globset(&p.reserved).map_err(|e| anyhow!("{ID} reserved: {e}"))?;
+    Ok(Box::new(Rule { p, reserved }))
+}
+
+impl Rule {
+    /// Report each public type, trait or union whose name matches a `reserved` glob.
+    fn check_reserved(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        if self.p.reserved.is_empty() {
+            return;
+        }
+        for f in ctx.files() {
+            if ctx.crate_of(f).is_none() {
+                continue;
+            }
+            let types = f
+                .types
+                .iter()
+                .map(|t| (t.kind.keyword(), &t.name, t.public, t.line, t.col));
+            let traits = f
+                .items
+                .iter()
+                .filter(|i| i.kind == ItemKind::Trait)
+                .map(|i| ("trait", &i.name, i.public, i.line, i.col));
+            let unions = f
+                .surface
+                .iter()
+                .filter(|i| i.keyword == "union")
+                .map(|i| ("union", &i.name, i.public, i.line, i.col));
+            for (kw, name, public, line, col) in types.chain(traits).chain(unions) {
+                if !public || f.is_test_line(line) {
+                    continue;
+                }
+                let Some(&k) = self.reserved.matches(name.as_str()).first() else {
+                    continue;
+                };
+                out.push(
+                    Diagnostic::at(
+                        &f.path,
+                        line,
+                        col,
+                        format!(
+                            "`pub {kw} {name}` matches reserved pattern `{}`: the name is reserved for planted lint controls",
+                            self.p.reserved[k]
+                        ),
+                    )
+                    .help("rename the type; reserved names are kept free so a planted control never collides with a real type"),
+                );
+            }
+        }
+    }
 }
 
 impl AstRule for Rule {
@@ -62,7 +124,7 @@ impl AstRule for Rule {
                 .iter()
                 .filter(|t| t.public && !f.is_test_line(t.line))
             {
-                if self.0.allow.iter().any(|a| a == &t.name) {
+                if self.p.allow.iter().any(|a| a == &t.name) {
                     continue;
                 }
                 defs.entry(&t.name).or_default().push((
@@ -74,6 +136,7 @@ impl AstRule for Rule {
                 ));
             }
         }
+        self.check_reserved(ctx, out);
         for (name, sites) in defs {
             let crates: BTreeSet<&str> = sites.iter().map(|s| s.0).collect();
             if crates.len() < 2 {
@@ -124,5 +187,48 @@ mod tests {
             "{d:#?}"
         );
         assert!(d[0].message.contains("also defined in b"), "{d:#?}");
+    }
+
+    #[test]
+    fn reserved_name_is_refused_even_when_unique() {
+        let files = [
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            (
+                "a/src/lib.rs",
+                "pub struct PlantedRank(u32);\npub trait PlantedLaw {}\npub union PlantedBits { a: u32 }\nmod m { pub type PlantedAlias = u8; }\n",
+            ),
+        ];
+        let d = check_snippet(
+            "no_duplicate_pub_type_name",
+            "reserved = [\"Planted*\"]",
+            &files,
+        )
+        .unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 2, 3, 4], "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("`pub struct PlantedRank` matches reserved pattern `Planted*`")
+                && d[0].message.contains("reserved for planted lint controls"),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn unreserved_private_and_test_names_pass() {
+        let files = [
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            (
+                "a/src/lib.rs",
+                "pub struct Plant;\npub struct XPlanted;\nstruct PlantedPrivate;\npub(crate) enum PlantedCrate { A }\n#[cfg(test)]\nmod tests { pub struct PlantedT; }\n",
+            ),
+        ];
+        let d = check_snippet(
+            "no_duplicate_pub_type_name",
+            "reserved = [\"Planted*\"]",
+            &files,
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
     }
 }
