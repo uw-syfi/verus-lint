@@ -1200,9 +1200,15 @@ fn use_paths(tree: &verus_syn::UseTree, prefix: &str, out: &mut Vec<UsePath>) {
 fn cfg_test_features(attrs: &[verus_syn::Attribute]) -> Option<Vec<String>> {
     fn feature(ts: &[TokenTree]) -> Option<String> {
         match ts {
-            [TokenTree::Ident(i), TokenTree::Punct(p), TokenTree::Literal(l)] if i == "feature" && p.as_char() == '=' => {
+            [
+                TokenTree::Ident(i),
+                TokenTree::Punct(p),
+                TokenTree::Literal(l),
+            ] if i == "feature" && p.as_char() == '=' => {
                 let s = l.to_string();
-                s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(String::from)
+                s.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(String::from)
             }
             _ => None,
         }
@@ -1211,12 +1217,16 @@ fn cfg_test_features(attrs: &[verus_syn::Attribute]) -> Option<Vec<String>> {
         if !a.path().is_ident("cfg") {
             return None;
         }
-        let verus_syn::Meta::List(l) = &a.meta else { return None };
+        let verus_syn::Meta::List(l) = &a.meta else {
+            return None;
+        };
         let ts: Vec<TokenTree> = l.tokens.clone().into_iter().collect();
         if let Some(f) = feature(&ts) {
             return Some(vec![f]);
         }
-        let [TokenTree::Ident(any), TokenTree::Group(g)] = ts.as_slice() else { return None };
+        let [TokenTree::Ident(any), TokenTree::Group(g)] = ts.as_slice() else {
+            return None;
+        };
         if any != "any" {
             return None;
         }
@@ -2623,8 +2633,18 @@ mod tests {
             ]
         );
         assert_eq!(f.test_spans, [(9, 10)]);
-        let feats: Vec<(&str, &[String])> = f.mods.iter().map(|m| (m.name.as_str(), m.cfg_features.as_slice())).collect();
-        assert_eq!(feats, [("test_support", &["test-support".to_string()][..]), ("plain", &[][..])]);
+        let feats: Vec<(&str, &[String])> = f
+            .mods
+            .iter()
+            .map(|m| (m.name.as_str(), m.cfg_features.as_slice()))
+            .collect();
+        assert_eq!(
+            feats,
+            [
+                ("test_support", &["test-support".to_string()][..]),
+                ("plain", &[][..])
+            ]
+        );
     }
 
     #[test]
