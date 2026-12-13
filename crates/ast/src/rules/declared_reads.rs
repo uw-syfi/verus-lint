@@ -9,6 +9,15 @@
 //! manifest's `reads` list (`[package.metadata.coral] reads = ["../../data"]` by default),
 //! relative to the crate directory, naming the directory read or a parent of it.
 //!
+//! Two kinds of read need no entry, because a crate-selection tool already sees them:
+//!
+//! * a read into a crate the reader depends on: the target's owning crate (the deepest workspace
+//!   crate directory holding it) is a path dependency of the reader, under `[dependencies]`,
+//!   `[dev-dependencies]`, `[build-dependencies]` or a `[target.*]` table, written as `path = ..`
+//!   or as `workspace = true` with a `path` in the root manifest's `[workspace.dependencies]`;
+//! * a read of a workspace input (`workspace_inputs`, workspace-relative paths such as
+//!   `Cargo.toml` whose change already selects every crate) that no crate directory holds.
+//!
 //! What the rule sees, per statement (the tokens between `;`, `{` and `}`):
 //!
 //! * a use of `CARGO_MANIFEST_DIR` (`env!`, `option_env!`, `std::env::var` or `var_os`) together
@@ -26,6 +35,7 @@
 //! [ast.rules.declared-reads]
 //! kind = "declared_reads"
 //! tests = true
+//! workspace_inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
 //! # defaults:
 //! table = "package.metadata.coral"
 //! key = "reads"
@@ -62,10 +72,67 @@ struct Params {
     table: String,
     #[serde(default = "default_key")]
     key: String,
+    #[serde(default)]
+    workspace_inputs: Vec<String>,
 }
 
 struct Rule {
     p: Params,
+    inputs: Vec<Vec<String>>,
+}
+
+/// What covers a crate's out-of-crate reads: its `reads` entries and the directories of its path
+/// dependencies, as normalized workspace paths.
+struct Covered {
+    reads: Vec<Vec<String>>,
+    deps: Vec<Vec<String>>,
+}
+
+const DEP_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+/// The directories (normalized workspace paths) of the path dependencies of the manifest `doc`
+/// of the crate at `dir`; `workspace = true` entries resolve through `ws_deps`, the root
+/// manifest's `[workspace.dependencies]`.
+fn dep_dirs(doc: &toml::Table, dir: &str, ws_deps: Option<&toml::Table>) -> Vec<Vec<String>> {
+    let mut tables = vec![doc];
+    if let Some(toml::Value::Table(targets)) = doc.get("target") {
+        tables.extend(targets.values().filter_map(toml::Value::as_table));
+    }
+    let mut out = Vec::new();
+    for t in tables {
+        for key in DEP_TABLES {
+            let Some(toml::Value::Table(deps)) = t.get(key) else {
+                continue;
+            };
+            for (name, spec) in deps {
+                let local = spec.get("path").and_then(toml::Value::as_str);
+                let inherited = spec
+                    .get("workspace")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                let path = match (local, inherited) {
+                    (Some(p), _) => {
+                        let mut v = components(dir);
+                        v.extend(p.split('/'));
+                        v
+                    }
+                    (None, true) => {
+                        let Some(p) = ws_deps
+                            .and_then(|w| w.get(name))
+                            .and_then(|d| d.get("path"))
+                            .and_then(toml::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        p.split('/').collect()
+                    }
+                    (None, false) => continue,
+                };
+                out.push(normalize(path));
+            }
+        }
+    }
+    out
 }
 
 /// Build the rule.
@@ -77,7 +144,18 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     if p.table.split('.').any(str::is_empty) || p.key.is_empty() {
         bail!("rule `{ID}`: `table` and `key` must be non-empty");
     }
-    Ok(Box::new(Rule { p }))
+    if p.workspace_inputs
+        .iter()
+        .any(|w| normalize(w.split('/')).is_empty())
+    {
+        bail!("rule `{ID}`: a `workspace_inputs` entry names the whole workspace");
+    }
+    let inputs = p
+        .workspace_inputs
+        .iter()
+        .map(|w| normalize(w.split('/')))
+        .collect();
+    Ok(Box::new(Rule { p, inputs }))
 }
 
 /// A `/`-separated path split into components, `.` and empty parts dropped and `..` resolved
@@ -275,14 +353,37 @@ fn declared_dir(ctx: &WorkspaceCtx<'_>, target: &[String]) -> Vec<String> {
 }
 
 impl Rule {
-    /// The crate's declared reads as normalized workspace paths, or an error message.
-    fn declared(&self, c: &CrateInfo, ctx: &WorkspaceCtx<'_>) -> Result<Vec<Vec<String>>, String> {
+    /// What covers the crate's reads, or an error message.
+    fn covered(&self, c: &CrateInfo, ctx: &WorkspaceCtx<'_>) -> Result<Covered, String> {
         let manifest = manifest_path(c);
         let Some(text) = ctx.read(&manifest) else {
-            return Ok(Vec::new());
+            return Ok(Covered {
+                reads: Vec::new(),
+                deps: Vec::new(),
+            });
         };
         let doc: toml::Table =
             toml::from_str(&text).map_err(|e| format!("{manifest} does not parse: {e}"))?;
+        let root: Option<toml::Table> =
+            ctx.read("Cargo.toml").and_then(|t| toml::from_str(&t).ok());
+        let ws_deps = root
+            .as_ref()
+            .and_then(|r| r.get("workspace"))
+            .and_then(|w| w.get("dependencies"))
+            .and_then(toml::Value::as_table);
+        Ok(Covered {
+            reads: self.reads(c, &doc, &manifest)?,
+            deps: dep_dirs(&doc, &c.dir, ws_deps),
+        })
+    }
+
+    /// The crate's `reads` entries as normalized workspace paths, or an error message.
+    fn reads(
+        &self,
+        c: &CrateInfo,
+        doc: &toml::Table,
+        manifest: &str,
+    ) -> Result<Vec<Vec<String>>, String> {
         let mut v: Option<&toml::Value> = None;
         for (n, part) in self.p.table.split('.').enumerate() {
             let next = if n == 0 {
@@ -333,7 +434,25 @@ impl AstRule for Rule {
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let mut declared: BTreeMap<&str, Result<Vec<Vec<String>>, String>> = BTreeMap::new();
+        // A root manifest without `[package]` is a workspace, not a crate holding every file.
+        let root_is_package = ctx
+            .read("Cargo.toml")
+            .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+            .is_some_and(|r| r.contains_key("package"));
+        let crate_dirs: Vec<(Vec<String>, &str)> = ctx
+            .crates()
+            .iter()
+            .filter(|c| root_is_package || !c.dir.is_empty())
+            .map(|c| (normalize(components(&c.dir)), c.name.as_str()))
+            .collect();
+        // The deepest crate directory holding a path, with the crate's name.
+        let owner = |t: &[String]| {
+            crate_dirs
+                .iter()
+                .filter(|(d, _)| under(t, d))
+                .max_by_key(|(d, _)| d.len())
+        };
+        let mut declared: BTreeMap<&str, Result<Covered, String>> = BTreeMap::new();
         for f in ctx.files() {
             let Some(c) = ctx.crate_of(f) else { continue };
             let crate_dir = normalize(components(&c.dir));
@@ -346,7 +465,7 @@ impl AstRule for Rule {
             }
             let decl = declared
                 .entry(c.dir.as_str())
-                .or_insert_with(|| self.declared(c, ctx));
+                .or_insert_with(|| self.covered(c, ctx));
             let decl = match decl {
                 Ok(d) => d,
                 Err(e) => {
@@ -355,9 +474,18 @@ impl AstRule for Rule {
                 }
             };
             for r in reads {
-                if decl.iter().any(|d| under(&r.target, d)) {
+                let own = owner(&r.target);
+                let by_dep = decl
+                    .deps
+                    .iter()
+                    .any(|d| under(&r.target, d) && own.is_none_or(|(o, _)| o.len() <= d.len()));
+                let by_input = own.is_none() && self.inputs.iter().any(|w| under(&r.target, w));
+                if by_dep || by_input || decl.reads.iter().any(|d| under(&r.target, d)) {
                     continue;
                 }
+                let depend = own.map_or_else(String::new, |(_, n)| {
+                    format!(", depend on crate `{n}` (its directory holds it)")
+                });
                 let dir = declared_dir(ctx, &r.target);
                 let rel_dir = relative(&crate_dir, &dir);
                 out.push(
@@ -377,7 +505,7 @@ impl AstRule for Rule {
                         ),
                     )
                     .help(format!(
-                        "add \"{rel_dir}\" to `{}` under `[{}]` in {}, or read data inside the crate",
+                        "add \"{rel_dir}\" to `{}` under `[{}]` in {}{depend}, or read data inside the crate",
                         self.p.key,
                         self.p.table,
                         manifest_path(c)
@@ -558,6 +686,94 @@ mod tests {
         assert!(check_snippet("declared_reads", "key = \"\"", &[]).is_err());
         assert!(check_snippet("declared_reads", "table = \"a..b\"", &[]).is_err());
         assert!(check_snippet("declared_reads", "nope = 1", &[]).is_err());
+    }
+
+    const KERN: (&str, &str) = ("std/kernels/Cargo.toml", "[package]\nname = \"kern\"\n");
+
+    fn probes(deps: &str) -> String {
+        format!("[package]\nname = \"probes\"\n{deps}")
+    }
+
+    #[test]
+    fn a_read_into_a_dependency_is_covered() {
+        let ws = "[workspace]\nmembers = [\"std/*\", \"tests/verify/probes\"]\n[workspace.dependencies]\nkern = { path = \"std/kernels\" }\nother = { path = \"std/other\" }\n";
+        for deps in [
+            "[dependencies]\nkern = { path = \"../../../std/kernels\" }\n",
+            "[dev-dependencies]\nkern.workspace = true\n",
+            "[target.'cfg(unix)'.build-dependencies]\nkernels = { path = \"../../../std/kernels\", package = \"kern\" }\n",
+        ] {
+            let m = probes(deps);
+            let files = [
+                ("Cargo.toml", ws),
+                KERN,
+                ("tests/verify/probes/Cargo.toml", m.as_str()),
+                ("tests/verify/probes/tests/t.rs", READ_DIR),
+            ];
+            let m = run_with(INST, &files);
+            assert!(m.is_empty(), "{deps}: {m:?}");
+        }
+        // a dependency on another crate covers nothing here; the help names the owning crate
+        let m = probes("[dev-dependencies]\nother.workspace = true\n");
+        let files = [
+            ("Cargo.toml", ws),
+            KERN,
+            ("std/other/Cargo.toml", "[package]\nname = \"other\"\n"),
+            ("tests/verify/probes/Cargo.toml", m.as_str()),
+            ("tests/verify/probes/tests/t.rs", READ_DIR),
+        ];
+        let m = run_with(INST, &files);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(
+            m[0].2
+                .contains("depend on crate `kern` (its directory holds it)"),
+            "{m:?}"
+        );
+        // a dependency whose directory holds the target's own crate deeper down does not cover it
+        let m = probes("[dependencies]\nstd = { path = \"../../../std\" }\n");
+        let files = [
+            ("Cargo.toml", ws),
+            ("std/Cargo.toml", "[package]\nname = \"std\"\n"),
+            KERN,
+            ("tests/verify/probes/Cargo.toml", m.as_str()),
+            ("tests/verify/probes/tests/t.rs", READ_DIR),
+        ];
+        let m = run_with(INST, &files);
+        assert_eq!(m.len(), 1, "{m:?}");
+    }
+
+    #[test]
+    fn workspace_inputs_outside_every_crate_are_covered() {
+        let inst = "tests = true\nworkspace_inputs = [\"Cargo.toml\", \"tools\"]\n";
+        let ws = "[workspace]\nmembers = [\"tools/cli\", \"tests/verify/probes\"]\n";
+        let src = "const W: &str = include_str!(\"../../../../Cargo.toml\");\nconst V: &str = include_str!(\"../../../../tools/viz/index.html\");\n";
+        let files = [
+            ("Cargo.toml", ws),
+            ("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n"),
+            (
+                "tests/verify/probes/Cargo.toml",
+                "[package]\nname = \"probes\"\n",
+            ),
+            ("tests/verify/probes/tests/t.rs", src),
+        ];
+        let m = run_with(inst, &files);
+        assert!(m.is_empty(), "{m:?}");
+        let m = run_with(INST, &files);
+        assert_eq!(m.len(), 2, "{m:?}");
+        // a crate's directory under a workspace input is that crate's, not a workspace input
+        let src = "const C: &str = include_str!(\"../../../../tools/cli/src/main.rs\");\n";
+        let files = [
+            ("Cargo.toml", ws),
+            ("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n"),
+            (
+                "tests/verify/probes/Cargo.toml",
+                "[package]\nname = \"probes\"\n",
+            ),
+            ("tests/verify/probes/tests/t.rs", src),
+        ];
+        let m = run_with(inst, &files);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].2.contains("depend on crate `cli`"), "{m:?}");
+        assert!(check_snippet("declared_reads", "workspace_inputs = [\"a/..\"]", &[]).is_err());
     }
 
     #[test]
