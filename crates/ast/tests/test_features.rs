@@ -19,7 +19,12 @@ fn ws(features: &[&str]) -> Workspace {
         &[],
     )
     .unwrap();
-    ws.apply_test_features(&features.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+    ws.apply_test_features(
+        &features
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>(),
+    );
     ws
 }
 
@@ -47,6 +52,10 @@ fn unlisted_feature_code_counts() {
         let fake = file(&ws, "tcb/a/src/test_support.rs");
         assert!(!fake.is_test_file, "{features:?}");
         assert_eq!(fake.non_test_lines, 2, "{features:?}");
-        assert_eq!(file(&ws, "tcb/a/src/lib.rs").non_test_lines, 7, "{features:?}");
+        assert_eq!(
+            file(&ws, "tcb/a/src/lib.rs").non_test_lines,
+            7,
+            "{features:?}"
+        );
     }
 }

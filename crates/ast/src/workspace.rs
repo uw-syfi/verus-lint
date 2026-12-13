@@ -338,7 +338,9 @@ impl Workspace {
             }
             f.test_spans.extend(moved);
             f.test_spans.sort_unstable();
-            f.non_test_lines = f.lines.saturating_sub(crate::parse::span_lines(&f.test_spans));
+            f.non_test_lines = f
+                .lines
+                .saturating_sub(crate::parse::span_lines(&f.test_spans));
         }
         self.mark_cfg_test_module_files();
     }
@@ -384,7 +386,10 @@ impl Workspace {
             };
             let test_mod = |m: &&crate::parse::ModDecl| {
                 m.cfg_test
-                    || (!m.cfg_features.is_empty() && m.cfg_features.iter().all(|x| self.test_features.contains(x)))
+                    || (!m.cfg_features.is_empty()
+                        && m.cfg_features
+                            .iter()
+                            .all(|x| self.test_features.contains(x)))
             };
             for m in f.mods.iter().filter(|m| m.external).filter(test_mod) {
                 if let Some(p) = &m.path_attr {
