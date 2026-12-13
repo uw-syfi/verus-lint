@@ -1,0 +1,517 @@
+//! `capability_hygiene`: a capability can be neither forged nor duplicated.
+//!
+//! A struct is a *capability* when an inherent `impl` of it in the same crate has a function
+//! with one of `type_invariant_attrs` (default `verifier::type_invariant`), or when one of its
+//! fields holds a `tracked_types` type inside one of `tracked_wrappers` (default `Tracked`):
+//! `Tracked<DevWritePerm>`, `Tracked<Option<HostPerm>>`. A capability has no `pub` field (a
+//! caller could build or edit one without the invariant) and neither derives nor implements any
+//! of `forbid_traits` (default `Copy`, `Clone`, `Default`: a copy duplicates the authority, a
+//! default forges it). `exempt` names shared-read tokens that may be copied by design.
+//!
+//! Two kinds of struct carry no authority, so copying one keeps its invariant and grants
+//! nothing:
+//!
+//! * a *plain value*: every field is one of `scalars` (the primitive integers, `bool`, `char`,
+//!   `f32`, `f64`), the struct's own type parameter, or a plain value. It may also implement
+//!   `value_traits` (default `Copy`, `Clone`).
+//! * an *owned value*: every field is a plain item, an owned value, or one of `owned_containers`
+//!   (default `Vec`) of such an item. It may also implement `owned_traits` (default `Clone`).
+//!
+//! A field of any other shape (a reference, a pointer, a path, an array, a tuple, `Option`,
+//! `Ghost`, `Tracked`) makes neither. Plainness is decided over every included file, by struct
+//! name; a name defined twice with different fields, a struct with no field and a struct with a
+//! lifetime or const parameter are not plain. A struct holding a tracked capability field is
+//! never plain or owned.
+//!
+//! ```toml
+//! [ast.rules.capability-hygiene]
+//! kind = "capability_hygiene"
+//! tracked_types = ["DevWritePerm", "HostPerm"]
+//! exempt = ["DevReadShare"]
+//! ```
+
+use crate::diag::Diagnostic;
+use crate::parse::{TypeDef, TypeKind, TypeTree};
+use crate::registry::{AstRule, Scope, params};
+use crate::workspace::WorkspaceCtx;
+use anyhow::Result;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Rule id.
+pub const ID: &str = "capability_hygiene";
+/// One-line summary.
+pub const SUMMARY: &str = "capability structs (type invariant or tracked permission) have no pub fields and are not Copy, Clone or Default";
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(ToString::to_string).collect()
+}
+fn default_inv() -> Vec<String> {
+    strings(&["verifier::type_invariant"])
+}
+fn default_wrappers() -> Vec<String> {
+    strings(&["Tracked"])
+}
+fn default_forbid() -> Vec<String> {
+    strings(&["Copy", "Clone", "Default"])
+}
+fn default_value() -> Vec<String> {
+    strings(&["Copy", "Clone"])
+}
+fn default_owned() -> Vec<String> {
+    strings(&["Clone"])
+}
+fn default_containers() -> Vec<String> {
+    strings(&["Vec"])
+}
+fn default_scalars() -> Vec<String> {
+    strings(&[
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "bool", "char", "f32", "f64",
+    ])
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    #[serde(default = "default_inv")]
+    type_invariant_attrs: Vec<String>,
+    #[serde(default = "default_wrappers")]
+    tracked_wrappers: Vec<String>,
+    #[serde(default)]
+    tracked_types: Vec<String>,
+    #[serde(default)]
+    exempt: Vec<String>,
+    #[serde(default = "default_forbid")]
+    forbid_traits: Vec<String>,
+    #[serde(default = "default_value")]
+    value_traits: Vec<String>,
+    #[serde(default = "default_owned")]
+    owned_traits: Vec<String>,
+    #[serde(default = "default_containers")]
+    owned_containers: Vec<String>,
+    #[serde(default = "default_scalars")]
+    scalars: Vec<String>,
+}
+
+struct Rule(Params);
+
+/// Build the rule.
+///
+/// # Errors
+/// Unknown or malformed parameters.
+pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
+    Ok(Box::new(Rule(params(ID, t)?)))
+}
+
+/// One field's shape, as plainness reads it.
+/// A trait derived or implemented for a struct: trait, line, column, file.
+type TraitAt<'a> = (&'a str, u32, u32, &'a str);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shape {
+    /// The struct's own type parameter.
+    Param,
+    /// One identifier (a scalar or a struct name).
+    Ident(String),
+    /// An owned container of a parameter or one identifier.
+    Container(Box<Self>),
+    /// Anything else.
+    Other,
+}
+
+impl Rule {
+    fn shape(&self, ty: &TypeTree, params: &[String]) -> Shape {
+        let item = |t: &TypeTree| match &t.ident {
+            Some(n) if t.bare && params.contains(n) => Shape::Param,
+            Some(n) if t.bare => Shape::Ident(n.clone()),
+            _ => Shape::Other,
+        };
+        if let (Some(c), [arg]) = (&ty.ident, ty.children.as_slice())
+            && self.0.owned_containers.contains(c)
+            && ty.text.starts_with(&format!("{c}<"))
+        {
+            return match item(arg) {
+                Shape::Other => Shape::Other,
+                s => Shape::Container(Box::new(s)),
+            };
+        }
+        item(ty)
+    }
+
+    /// Does the type hold a tracked capability type inside a tracked wrapper?
+    fn tracked_perm(&self, ty: &TypeTree) -> bool {
+        let wrapper = |t: &TypeTree| {
+            t.ident
+                .as_ref()
+                .is_some_and(|w| self.0.tracked_wrappers.contains(w))
+        };
+        let perm = |t: &TypeTree| {
+            t.ident
+                .as_ref()
+                .is_some_and(|p| self.0.tracked_types.contains(p))
+        };
+        (wrapper(ty) && ty.any_below(&perm))
+            || ty.any_below(&|t: &TypeTree| wrapper(t) && t.any_below(&perm))
+    }
+
+    /// The least fixpoint of structs whose every field is an item (a parameter, a scalar, a
+    /// struct in `base` or found so far) or, with `containers`, an owned container of an item.
+    fn fixpoint(
+        &self,
+        defs: &BTreeMap<&str, Option<Vec<Shape>>>,
+        base: &BTreeSet<String>,
+        containers: bool,
+    ) -> BTreeSet<String> {
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let mut changed = false;
+            for (name, fields) in defs {
+                let Some(fields) = fields else { continue };
+                if fields.is_empty() || found.contains(*name) {
+                    continue;
+                }
+                let item = |s: &Shape| match s {
+                    Shape::Param => true,
+                    Shape::Ident(n) => {
+                        self.0.scalars.contains(n) || base.contains(n) || found.contains(n)
+                    }
+                    _ => false,
+                };
+                let ok = fields.iter().all(|f| match f {
+                    Shape::Container(inner) => containers && item(inner),
+                    s => item(s),
+                });
+                if ok {
+                    found.insert((*name).to_string());
+                    changed = true;
+                }
+            }
+            if !changed {
+                return found;
+            }
+        }
+    }
+}
+
+impl AstRule for Rule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn scope(&self) -> Scope {
+        Scope::Workspace
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass: collect, decide plainness, judge"
+    )]
+    fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        // Struct shapes by name over every included file; a name defined twice differently is
+        // not plain.
+        let mut defs: BTreeMap<&str, Option<Vec<Shape>>> = BTreeMap::new();
+        let mut structs: Vec<(&str, Option<usize>, &TypeDef)> = Vec::new();
+        let mut inv: BTreeSet<(Option<usize>, &str)> = BTreeSet::new();
+        let mut impls: BTreeMap<(Option<usize>, &str), Vec<TraitAt<'_>>> = BTreeMap::new();
+        for f in ctx.files() {
+            for t in f.types.iter().filter(|t| t.kind == TypeKind::Struct) {
+                let shapes = t.type_params.as_ref().and_then(|ps| {
+                    (!t.fields.is_empty())
+                        .then(|| t.fields.iter().map(|x| self.shape(&x.tree, ps)).collect())
+                });
+                defs.entry(&t.name)
+                    .and_modify(|d| {
+                        if *d != shapes {
+                            *d = None;
+                        }
+                    })
+                    .or_insert(shapes);
+                structs.push((&f.path, f.crate_index, t));
+            }
+            for func in &f.fns {
+                if func.impl_trait.is_none()
+                    && let Some(s) = &func.impl_self
+                    && func
+                        .attrs
+                        .iter()
+                        .any(|a| self.0.type_invariant_attrs.contains(a))
+                {
+                    inv.insert((f.crate_index, s));
+                }
+            }
+            for i in &f.trait_impls {
+                if let Some(s) = &i.self_type
+                    && self.0.forbid_traits.contains(&i.trait_name)
+                {
+                    impls.entry((f.crate_index, s)).or_default().push((
+                        &i.trait_name,
+                        i.line,
+                        i.col,
+                        &f.path,
+                    ));
+                }
+            }
+        }
+        let plain = self.fixpoint(&defs, &BTreeSet::new(), false);
+        let owned: BTreeSet<String> = plain
+            .union(&self.fixpoint(&defs, &plain, true))
+            .cloned()
+            .collect();
+        let help = "a capability is moved, never copied or built from parts: keep fields private, \
+                    drop the derive or impl (or make every field a plain value)";
+        for (path, krate, t) in structs {
+            let tracked = t.fields.iter().any(|x| self.tracked_perm(&x.tree));
+            if !(tracked || inv.contains(&(krate, t.name.as_str())))
+                || self.0.exempt.contains(&t.name)
+            {
+                continue;
+            }
+            for (k, fl) in t.fields.iter().enumerate().filter(|(_, x)| x.public) {
+                let shown = fl.name.clone().unwrap_or_else(|| k.to_string());
+                out.push(
+                    Diagnostic::at(
+                        path,
+                        fl.line,
+                        fl.col,
+                        format!(
+                            "capability struct `{}` must not expose `pub` field `{shown}`",
+                            t.name
+                        ),
+                    )
+                    .help(help),
+                );
+            }
+            let copyable = !tracked && plain.contains(&t.name);
+            let cloneable = !tracked && owned.contains(&t.name);
+            let derived = t
+                .derives
+                .iter()
+                .map(|d| (d.name.as_str(), d.line, d.col, path));
+            let explicit = impls
+                .get(&(krate, t.name.as_str()))
+                .into_iter()
+                .flatten()
+                .copied();
+            for (tr, line, col, at) in derived.chain(explicit) {
+                let allowed = (copyable && self.0.value_traits.iter().any(|v| v == tr))
+                    || (cloneable && self.0.owned_traits.iter().any(|v| v == tr));
+                if self.0.forbid_traits.iter().any(|v| v == tr) && !allowed {
+                    out.push(
+                        Diagnostic::at(
+                            at,
+                            line,
+                            col,
+                            format!("capability struct `{}` must not implement `{tr}`", t.name),
+                        )
+                        .help(help),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::check_snippet;
+
+    const INST: &str = "tracked_types = [\"DevWritePerm\", \"HostPerm\", \"LaunchPerms\"]\n\
+                        exempt = [\"DevReadShare\"]";
+
+    fn run(src: &str) -> Vec<String> {
+        check_snippet(
+            "capability_hygiene",
+            INST,
+            &[("core/runtime/src/a.rs", src)],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
+    }
+
+    #[test]
+    fn clean_capability_struct_passes() {
+        let src = "verus! {\npub struct Sealed { inner: u64, pub(crate) meta: u32 }\n\
+                   impl Sealed { #[verifier::type_invariant] spec fn inv(self) -> bool { self.inner > 0 } }\n}\n";
+        assert!(run(src).is_empty());
+    }
+
+    #[test]
+    fn nested_plain_value_may_be_copy() {
+        let src = "verus! {\n#[derive(Clone, Copy)]\npub struct PosUsize { n: usize }\n\
+                   impl PosUsize { #[verifier::type_invariant] spec fn inv(self) -> bool { self.n > 0 } }\n\
+                   #[derive(Clone, Copy)]\npub struct Limits { slots: PosUsize, pages: u64, ratio: f64 }\n\
+                   impl Limits { #[verifier::type_invariant] spec fn inv(self) -> bool { self.pages >= 1 } }\n}\n";
+        assert!(run(src).is_empty(), "{:?}", run(src));
+    }
+
+    #[test]
+    fn generic_vec_container_may_be_clone() {
+        let src = "verus! {\npub struct Rows<T> { offsets: Vec<usize>, data: Vec<T> }\n\
+                   impl<T> Rows<T> { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n\
+                   impl<T: Clone> Clone for Rows<T> { fn clone(&self) -> Self { todo!() } }\n";
+        assert!(run(src).is_empty(), "{:?}", run(src));
+    }
+
+    #[test]
+    fn owned_container_is_not_copy() {
+        let src = "verus! {\n#[derive(Clone, Copy)]\npub struct Rows<T> { data: Vec<T>, n: usize }\n\
+                   impl<T> Rows<T> { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n";
+        let m = run(src);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].contains("`Copy`"), "{m:?}");
+    }
+
+    #[test]
+    fn container_of_option_or_tracked_or_borrow_is_not_clone() {
+        for body in [
+            "cells: Vec<Option<T>>, rows: usize",
+            "data: Vec<T>, perm: Tracked<HostPerm>",
+            "data: &'a [T]",
+        ] {
+            let g = if body.contains("'a") {
+                "<'a, T>"
+            } else {
+                "<T>"
+            };
+            let src = format!(
+                "verus! {{\n#[derive(Clone)]\npub struct Cells{g} {{ {body} }}\n\
+                 impl{g} Cells{g} {{ #[verifier::type_invariant] spec fn inv(self) -> bool {{ true }} }}\n}}\n"
+            );
+            let m = run(&src);
+            assert!(
+                m.iter().any(|x| x.contains("must not implement `Clone`")),
+                "{body}: {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_value_across_files() {
+        let d = check_snippet(
+            "capability_hygiene",
+            INST,
+            &[
+                ("core/a/count.rs", "pub struct Count { n: usize }\n"),
+                (
+                    "core/a/lim.rs",
+                    "#[derive(Clone, Copy)]\npub struct Lim { c: Count }\n\
+                     impl Lim { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n",
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn shared_read_token_exempt() {
+        let src = "verus! {\n#[derive(Clone)]\npub tracked struct DevReadShare { r: u64 }\n\
+                   impl DevReadShare { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n";
+        assert!(run(src).is_empty(), "{:?}", run(src));
+    }
+
+    #[test]
+    fn scalar_value_type_may_be_copy() {
+        let src = "verus! {\n#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]\n\
+                   pub struct ByteRange { start: u64, len: u64 }\n\
+                   impl ByteRange { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n";
+        assert!(run(src).is_empty(), "{:?}", run(src));
+        let tuple = src.replace(
+            "pub struct ByteRange { start: u64, len: u64 }",
+            "pub struct ByteRange(u64, pub(crate) u64);",
+        );
+        assert!(run(&tuple).is_empty(), "{:?}", run(&tuple));
+        for field in [
+            "start: DevAddr",
+            "start: Ghost<int>",
+            "start: Tracked<DevWritePerm>",
+            "start: [u64; 2]",
+        ] {
+            let m = run(&src.replace("start: u64", field));
+            assert!(
+                m.iter().any(|x| x.contains("must not implement `Copy`")),
+                "{field}: {m:?}"
+            );
+        }
+        let bad = src
+            .replace("Clone, Copy,", "Clone, Copy, Default,")
+            .replace("start: u64", "pub start: u64");
+        let m = run(&bad);
+        assert!(
+            m.iter().any(|x| x.contains("must not implement `Default`")),
+            "{m:?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("must not expose `pub` field `start`")),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_pub_fields_and_forbidden_traits() {
+        let cases = [
+            (
+                "verus! {\npub struct Bad { pub inner: u64 }\nimpl Bad { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n",
+                "must not expose `pub` field `inner`",
+            ),
+            (
+                "verus! {\n#[derive(Debug, Clone)]\npub struct Bad { inner: DevAddr }\nimpl Bad { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n",
+                "must not implement `Clone`",
+            ),
+            (
+                "verus! {\npub struct Bad { inner: DevAddr }\nimpl Copy for Bad {}\nimpl Bad { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n",
+                "must not implement `Copy`",
+            ),
+            (
+                "verus! {\npub struct Inner { v: Vec<u64> }\n#[derive(Clone, Copy)]\npub struct Bad { inner: Inner }\n\
+                 impl Bad { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n",
+                "must not implement `Copy`",
+            ),
+            (
+                "verus! {\n#[derive(Clone, Copy)]\npub struct Bad<'a> { r: &'a u64 }\n\
+                 impl<'a> Bad<'a> { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n}\n",
+                "must not implement `Clone`",
+            ),
+            (
+                "verus! {\npub struct Holder { pub p: Tracked<DevWritePerm> }\n}\n",
+                "must not expose `pub` field `p`",
+            ),
+            (
+                "verus! {\n#[derive(Default)]\npub struct Holder { p: Tracked<LaunchPerms> }\n}\n",
+                "must not implement `Default`",
+            ),
+            (
+                "verus! {\npub struct Holder(pub Tracked<Option<HostPerm>>);\n}\n",
+                "must not expose `pub` field `0`",
+            ),
+        ];
+        for (src, want) in cases {
+            let m = run(src);
+            assert!(m.iter().any(|x| x.contains(want)), "{want}: {m:?}");
+        }
+    }
+
+    #[test]
+    fn invariant_in_another_crate_does_not_count() {
+        let d = check_snippet(
+            "capability_hygiene",
+            INST,
+            &[
+                (
+                    "a/src/lib.rs",
+                    "#[derive(Clone)]\npub struct S { v: Vec<Option<u8>> }\n",
+                ),
+                (
+                    "b/src/lib.rs",
+                    "impl S { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n",
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+    }
+}

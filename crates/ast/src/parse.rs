@@ -49,6 +49,18 @@ impl Tok {
         self.kind == TokKind::Ident && (self.text == s || self.text.strip_prefix("r#") == Some(s))
     }
 
+    /// The contents of a string literal (`"..."`, `r#".."#`, `b".."`, `c".."`), escapes kept;
+    /// `None` for any other token.
+    #[must_use]
+    pub fn str_value(&self) -> Option<&str> {
+        if self.kind != TokKind::Literal {
+            return None;
+        }
+        let s = self.text.trim_start_matches(['b', 'c']);
+        let s = s.strip_prefix('r').map_or(s, |r| r.trim_matches('#'));
+        s.strip_prefix('"')?.strip_suffix('"')
+    }
+
     /// True for the punctuation character or delimiter `s`.
     #[must_use]
     pub fn is_punct(&self, s: &str) -> bool {
@@ -271,7 +283,64 @@ pub struct TypeDef {
     pub public: bool,
     /// For a struct with exactly one field: that field's type, tokens joined without spaces.
     pub single_field: Option<String>,
+    /// For a struct: every field, named or positional, in order (empty for a unit struct).
+    pub fields: Vec<StructField>,
+    /// Traits named in the item's `#[derive(..)]` attributes (last path segment), in order.
+    pub derives: Vec<DeriveInfo>,
+    /// The names of the generic parameters when every one is a type parameter; `None` when
+    /// the item has a lifetime or a const parameter.
+    pub type_params: Option<Vec<String>>,
+    /// For a `type` alias: the target type, tokens joined without spaces.
+    pub target: Option<String>,
     /// Line of the name.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// One field of a struct, named (`pub a: u64`) or positional (`pub u64` in a tuple struct).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructField {
+    /// The name; `None` for a positional field.
+    pub name: Option<String>,
+    /// The type, tokens joined without spaces.
+    pub ty: String,
+    /// The type as a tree.
+    pub tree: TypeTree,
+    /// The field itself is declared `pub` (not `pub(crate)` or private), whatever the struct's
+    /// own visibility.
+    pub public: bool,
+    /// Line of the name, or of the type for a positional field.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// A trait named in a `#[derive(..)]` attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeriveInfo {
+    /// The last path segment (`Clone` in `core::clone::Clone`).
+    pub name: String,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// A top-level item of a file (outside any module, function or impl; the items of a top-level
+/// `verus! { }` body count): what a crate root exports when the item is `pub`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceItem {
+    /// The item keyword: `mod`, `fn`, `struct`, `enum`, `union`, `type`, `trait`, `const`,
+    /// `static` or `use`.
+    pub keyword: &'static str,
+    /// The name; for `use`, one imported path (groups expanded, a glob ends in `::*`).
+    pub name: String,
+    /// For `use .. as X`: the new name.
+    pub rename: Option<String>,
+    /// Declared `pub` (not `pub(crate)` or private).
+    pub public: bool,
+    /// Line.
     pub line: u32,
     /// Column.
     pub col: u32,
@@ -369,6 +438,59 @@ pub fn type_nodes(ty: &verus_syn::Type) -> Vec<String> {
     w.0
 }
 
+/// A written type as a tree.
+///
+/// The type, and the types written directly inside it (generic arguments, the referent of a
+/// reference, slice and array elements, tuple members, ...), each a tree of its own.
+/// [`type_nodes`] lists the same types flat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeTree {
+    /// The type, tokens joined without spaces.
+    pub text: String,
+    /// For a path type (no `<T as Trait>::` qualifier): its last segment's identifier (`Vec` in
+    /// `std::vec::Vec<u8>`).
+    pub ident: Option<String>,
+    /// A path type of one segment with no generic arguments (`u64`, `T`, `Count`).
+    pub bare: bool,
+    /// The types written directly inside it.
+    pub children: Vec<Self>,
+}
+
+impl TypeTree {
+    /// Does the tree, below its root, hold a node satisfying `p`?
+    pub fn any_below(&self, p: &impl Fn(&Self) -> bool) -> bool {
+        self.children.iter().any(|c| p(c) || c.any_below(p))
+    }
+}
+
+/// The tree of a written type ([`TypeTree`]).
+#[must_use]
+pub fn type_tree(ty: &verus_syn::Type) -> TypeTree {
+    struct Kids(Vec<TypeTree>);
+    impl<'ast> Visit<'ast> for Kids {
+        fn visit_type(&mut self, t: &'ast verus_syn::Type) {
+            self.0.push(type_tree(t));
+        }
+    }
+    let mut kids = Kids(Vec::new());
+    visit::visit_type(&mut kids, ty);
+    let (ident, bare) = match ty {
+        verus_syn::Type::Path(p) if p.qself.is_none() => (
+            p.path.segments.last().map(|s| s.ident.to_string()),
+            p.path.leading_colon.is_none()
+                && p.path.segments.len() == 1
+                && p.path.segments[0].arguments.is_none(),
+        ),
+        _ => (None, false),
+    };
+    TypeTree {
+        text: compact(quote_tokens(ty)),
+        ident,
+        bare,
+        children: kids.0,
+    }
+}
+
 /// A `use` binding that renames: `use a::b::Thing as Other;`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UseRename {
@@ -426,10 +548,22 @@ pub struct AttrInfo {
     pub args: String,
     /// An inner attribute (`#![..]`).
     pub inner: bool,
+    /// For `#[cfg_attr(pred, a, b(..))]`: the attributes it applies (`a`, `b`), nested
+    /// `cfg_attr`s flattened; empty otherwise.
+    pub cfg_attr: Vec<NestedAttr>,
     /// Line.
     pub line: u32,
     /// Column.
     pub col: u32,
+}
+
+/// An attribute a `cfg_attr` applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedAttr {
+    /// Path segments joined by `::`.
+    pub path: String,
+    /// Identifiers inside the arguments.
+    pub arg_idents: Vec<String>,
 }
 
 /// A macro invocation (`println!(..)`, `verus! { }`, `assert!(..)`).
@@ -639,6 +773,8 @@ pub struct ParsedFile {
     pub type_sites: Vec<TypeSite>,
     /// Item-level `struct`, `enum` and `type` definitions.
     pub types: Vec<TypeDef>,
+    /// Top-level items, `pub` or not, in source order.
+    pub surface: Vec<SurfaceItem>,
     /// Documentable items (consts, statics, functions, types, traits, modules) with their docs.
     pub items: Vec<ItemDoc>,
     /// Trait definitions.
@@ -1021,6 +1157,154 @@ fn ghost_required(items: &[verus_syn::TraitItem]) -> Vec<String> {
         .collect()
 }
 
+/// Traits named in `#[derive(..)]` attributes.
+fn derives(attrs: &[verus_syn::Attribute]) -> Vec<DeriveInfo> {
+    let mut out = Vec::new();
+    for a in attrs.iter().filter(|a| a.path().is_ident("derive")) {
+        let Ok(paths) = a.parse_args_with(
+            verus_syn::punctuated::Punctuated::<verus_syn::Path, verus_syn::Token![,]>::parse_terminated,
+        ) else {
+            continue;
+        };
+        for p in paths {
+            if let Some(last) = p.segments.last() {
+                let (line, col) = pos(last.ident.span());
+                out.push(DeriveInfo {
+                    name: last.ident.to_string(),
+                    line,
+                    col,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The generic parameters' names when all are type parameters ([`TypeDef::type_params`]).
+fn type_params(g: &verus_syn::Generics) -> Option<Vec<String>> {
+    g.params
+        .iter()
+        .map(|p| match p {
+            verus_syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every field of a struct ([`TypeDef::fields`]).
+fn struct_fields(fields: &verus_syn::Fields) -> Vec<StructField> {
+    fields
+        .iter()
+        .map(|f| {
+            let (line, col) = f
+                .ident
+                .as_ref()
+                .map_or_else(|| pos(f.ty.span()), |i| pos(i.span()));
+            StructField {
+                name: f.ident.as_ref().map(ToString::to_string),
+                ty: compact(quote_tokens(&f.ty)),
+                tree: type_tree(&f.ty),
+                public: is_pub(&f.vis),
+                line,
+                col,
+            }
+        })
+        .collect()
+}
+
+/// The attributes a `cfg_attr`'s arguments apply, nested `cfg_attr`s flattened.
+fn cfg_attr_metas(tokens: TokenStream, out: &mut Vec<NestedAttr>) {
+    use verus_syn::parse::Parser;
+    let parser =
+        verus_syn::punctuated::Punctuated::<verus_syn::Meta, verus_syn::Token![,]>::parse_terminated;
+    let Ok(metas) = parser.parse2(tokens) else {
+        return;
+    };
+    for m in metas.into_iter().skip(1) {
+        let path = path_string(m.path());
+        let mut arg_idents = Vec::new();
+        match &m {
+            verus_syn::Meta::List(l) if path == "cfg_attr" => {
+                cfg_attr_metas(l.tokens.clone(), out);
+                continue;
+            }
+            verus_syn::Meta::List(l) => idents_in(l.tokens.clone(), &mut arg_idents),
+            verus_syn::Meta::NameValue(nv) => idents_in(quote_tokens(&nv.value), &mut arg_idents),
+            verus_syn::Meta::Path(_) => {}
+        }
+        out.push(NestedAttr { path, arg_idents });
+    }
+}
+
+/// Record the paths a `use` tree imports, with renames, as surface items.
+fn surface_use(tree: &verus_syn::UseTree, prefix: &str, public: bool, out: &mut Vec<SurfaceItem>) {
+    let join = |seg: &str| {
+        if prefix.is_empty() {
+            seg.to_string()
+        } else {
+            format!("{prefix}::{seg}")
+        }
+    };
+    let mut push = |name: String, rename: Option<String>, span: Span| {
+        let (line, col) = pos(span);
+        out.push(SurfaceItem {
+            keyword: "use",
+            name,
+            rename,
+            public,
+            line,
+            col,
+        });
+    };
+    match tree {
+        verus_syn::UseTree::Path(p) => {
+            surface_use(&p.tree, &join(&p.ident.to_string()), public, out);
+        }
+        verus_syn::UseTree::Name(n) => push(join(&n.ident.to_string()), None, n.ident.span()),
+        verus_syn::UseTree::Rename(r) => push(
+            join(&r.ident.to_string()),
+            Some(r.rename.to_string()),
+            r.ident.span(),
+        ),
+        verus_syn::UseTree::Glob(g) => push(join("*"), None, g.star_token.span),
+        verus_syn::UseTree::Group(g) => g
+            .items
+            .iter()
+            .for_each(|t| surface_use(t, prefix, public, out)),
+    }
+}
+
+/// The top-level items of a file or of a top-level `verus! { }` body ([`ParsedFile::surface`]).
+fn surface_items(items: &[verus_syn::Item], out: &mut Vec<SurfaceItem>) {
+    for it in items {
+        let (keyword, vis, ident) = match it {
+            verus_syn::Item::Use(u) => {
+                surface_use(&u.tree, "", is_pub(&u.vis), out);
+                continue;
+            }
+            verus_syn::Item::Mod(i) => ("mod", &i.vis, &i.ident),
+            verus_syn::Item::Fn(i) => ("fn", &i.vis, &i.sig.ident),
+            verus_syn::Item::Struct(i) => ("struct", &i.vis, &i.ident),
+            verus_syn::Item::Enum(i) => ("enum", &i.vis, &i.ident),
+            verus_syn::Item::Union(i) => ("union", &i.vis, &i.ident),
+            verus_syn::Item::Type(i) => ("type", &i.vis, &i.ident),
+            verus_syn::Item::Trait(i) => ("trait", &i.vis, &i.ident),
+            verus_syn::Item::Const(i) => ("const", &i.vis, &i.ident),
+            verus_syn::Item::Static(i) => ("static", &i.vis, &i.ident),
+            _ => continue,
+        };
+        let (line, col) = pos(ident.span());
+        out.push(SurfaceItem {
+            keyword,
+            name: ident.to_string(),
+            rename: None,
+            public: is_pub(vis),
+            line,
+            col,
+        });
+    }
+}
+
 fn path_attr(attrs: &[verus_syn::Attribute]) -> Option<String> {
     attrs.iter().find_map(|a| match &a.meta {
         verus_syn::Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
@@ -1253,9 +1537,14 @@ impl Collector {
         self.func.replace(ctx)
     }
 
-    fn verus_body(&mut self, body: TokenStream) {
+    /// Parse and visit a `verus! { }` body; `top`: a top-level body, whose items are the
+    /// file's surface.
+    fn verus_body(&mut self, body: TokenStream, top: bool) {
         match verus_syn::parse2::<verus_syn::File>(body) {
             Ok(f) => {
+                if top {
+                    surface_items(&f.items, &mut self.out.surface);
+                }
                 let was = std::mem::replace(&mut self.in_verus, true);
                 self.visit_file(&f);
                 self.in_verus = was;
@@ -1474,6 +1763,10 @@ impl<'ast> Visit<'ast> for Collector {
             name: i.ident.to_string(),
             public,
             single_field,
+            fields: struct_fields(&i.fields),
+            derives: derives(&i.attrs),
+            type_params: type_params(&i.generics),
+            target: None,
             line,
             col,
         });
@@ -1609,6 +1902,10 @@ impl<'ast> Visit<'ast> for Collector {
             name: i.ident.to_string(),
             public: is_pub(&i.vis),
             single_field: None,
+            fields: Vec::new(),
+            derives: derives(&i.attrs),
+            type_params: type_params(&i.generics),
+            target: None,
             line,
             col,
         });
@@ -1628,6 +1925,10 @@ impl<'ast> Visit<'ast> for Collector {
             name: i.ident.to_string(),
             public: is_pub(&i.vis),
             single_field: None,
+            fields: Vec::new(),
+            derives: Vec::new(),
+            type_params: type_params(&i.generics),
+            target: Some(compact(quote_tokens(&i.ty))),
             line,
             col,
         });
@@ -1790,6 +2091,12 @@ impl<'ast> Visit<'ast> for Collector {
             }
             verus_syn::Meta::Path(_) => String::new(),
         };
+        let mut cfg_attr = Vec::new();
+        if let verus_syn::Meta::List(l) = &a.meta
+            && a.path().is_ident("cfg_attr")
+        {
+            cfg_attr_metas(l.tokens.clone(), &mut cfg_attr);
+        }
         // A doc attribute (`///`) holds no tokens a rule reads: it is dropped from the token list.
         if !a.path().is_ident("doc") {
             self.out.literal_exempt.push(LiteralExempt {
@@ -1803,6 +2110,7 @@ impl<'ast> Visit<'ast> for Collector {
             arg_idents,
             args,
             inner: matches!(a.style, verus_syn::AttrStyle::Inner(_)),
+            cfg_attr,
             line,
             col,
         });
@@ -1860,7 +2168,7 @@ impl<'ast> Visit<'ast> for Collector {
             // A top-level body was taken out before parsing (empty here) and is parsed by
             // `verus_body`; a nested one (inside a module) is parsed now.
             if !m.tokens.is_empty() {
-                self.verus_body(m.tokens.clone());
+                self.verus_body(m.tokens.clone(), false);
             }
         } else if m.delimiter_is_brace()
             && let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.tokens.clone())
@@ -1909,14 +2217,17 @@ impl ParsedFile {
                 // token of its input once to buffer it), then each body on its own.
                 let (outer, bodies) = split_verus(ts);
                 match verus_syn::parse2::<verus_syn::File>(outer) {
-                    Ok(f) => c.visit_file(&f),
+                    Ok(f) => {
+                        surface_items(&f.items, &mut c.out.surface);
+                        c.visit_file(&f);
+                    }
                     Err(e) => {
                         let (l, col) = pos(e.span());
                         c.error = Some(format!("{l}:{col}: {e}"));
                     }
                 }
                 for body in bodies {
-                    c.verus_body(body);
+                    c.verus_body(body, true);
                 }
             }
             Err(e) => {
@@ -1939,6 +2250,7 @@ impl ParsedFile {
         out.closures.sort_by_key(|c| (c.line, c.col));
         out.reveal_targets.sort_by_key(|r| (r.line, r.col));
         out.items.sort_by_key(|i| (i.line, i.col));
+        out.surface.sort_by_key(|i| (i.line, i.col));
         out.non_test_lines = if is_test_file {
             0
         } else {

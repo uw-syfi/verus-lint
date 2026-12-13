@@ -13,6 +13,12 @@
 //! * `names`: judge only parameters and fields with one of these names (default: every one). A name may start
 //!   or end with `*` to match any prefix or suffix (`*_id`). Use it for a raw type that is wrong only in some roles,
 //!   such as an integer that names an id (`slot: usize`) while an integer length stays fine.
+//!   For a `type` alias, `const` or `static` (which have no parameter name), `names` matches the
+//!   item's own name.
+//! * `positions`: the positions judged, any of `param`, `return`, `field`, `alias`, `const`,
+//!   `static` (default: all).
+//! * `nested`: also match types nested inside the written type (default true). With `false` only
+//!   the whole written type is compared: `u32` then matches `x: u32` but not `x: Vec<u32>`.
 //! * `help`: what to use instead.
 //!
 //! ```toml
@@ -27,6 +33,14 @@
 //! names = ["slot", "group", "*_id"]
 //! fields = false
 //! help = "use the id newtype"
+//!
+//! [ast.rules.no-scalar-id-alias]
+//! kind = "forbid_type_pattern"
+//! patterns = ["u32", "u64", "usize"]
+//! names = ["*Id", "*Handle"]
+//! positions = ["alias"]
+//! nested = false
+//! help = "declare a newtype, not an alias"
 //! ```
 
 use crate::diag::Diagnostic;
@@ -55,13 +69,26 @@ struct Params {
     fields: bool,
     #[serde(default)]
     names: Vec<String>,
+    positions: Option<Vec<String>>,
+    #[serde(default = "yes")]
+    nested: bool,
     help: Option<String>,
 }
 
 struct Rule {
     p: Params,
     pats: Vec<String>,
+    positions: Vec<SiteKind>,
 }
+
+const POSITIONS: [(&str, SiteKind); 6] = [
+    ("param", SiteKind::Param),
+    ("return", SiteKind::Return),
+    ("field", SiteKind::Field),
+    ("alias", SiteKind::Alias),
+    ("const", SiteKind::Const),
+    ("static", SiteKind::Static),
+];
 
 /// Build the rule.
 ///
@@ -77,7 +104,20 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .iter()
         .map(|s| s.split_whitespace().collect())
         .collect();
-    Ok(Box::new(Rule { p, pats }))
+    let positions = match &p.positions {
+        None => POSITIONS.iter().map(|x| x.1).collect(),
+        Some(v) => v
+            .iter()
+            .map(|n| {
+                POSITIONS
+                    .iter()
+                    .find(|x| x.0 == n)
+                    .map(|x| x.1)
+                    .ok_or_else(|| anyhow::anyhow!("rule `{ID}`: unknown position `{n}` (positions: param, return, field, alias, const, static)"))
+            })
+            .collect::<Result<_>>()?,
+    };
+    Ok(Box::new(Rule { p, pats, positions }))
 }
 
 /// Does `name` match name pattern `pat` (exact, or `*` at either end standing for any prefix or suffix)?
@@ -151,14 +191,25 @@ impl AstRule for Rule {
             .as_deref()
             .unwrap_or("use a named type that says what the value means");
         for site in &f.type_sites {
+            // An alias, const or static has no parameter name: `names` matches the item.
+            let name = match site.kind {
+                SiteKind::Alias | SiteKind::Const | SiteKind::Static => Some(site.owner.as_str()),
+                _ => site.name.as_deref(),
+            };
             let judged = (!self.p.public_only || site.public)
                 && (self.p.fields || site.kind != SiteKind::Field)
-                && self.judges(site.name.as_deref());
+                && self.positions.contains(&site.kind)
+                && self.judges(name);
             if !judged {
                 continue;
             }
+            let nodes = if self.p.nested {
+                &site.nodes[..]
+            } else {
+                &site.nodes[..site.nodes.len().min(1)]
+            };
             for (pat, shown) in self.pats.iter().zip(&self.p.patterns) {
-                if site.nodes.iter().any(|n| type_matches(n, pat)) {
+                if nodes.iter().any(|n| type_matches(n, pat)) {
                     let msg = format!("`{shown}` in {}", what(site));
                     out.push(Diagnostic::at(&f.path, site.line, site.col, msg).help(help));
                 }
@@ -192,6 +243,62 @@ mod tests {
 
     fn nodes(ty: &str) -> Vec<String> {
         type_nodes(&verus_syn::parse_str(ty).unwrap())
+    }
+
+    /// Ported from coral's `no-scalar-id-alias` check: a `pub type` alias whose name says it is
+    /// an id and whose whole target is a bare integer is refused; private, restricted,
+    /// container-wrapped and differently named aliases pass, and so do parameters and fields.
+    #[test]
+    fn scalar_id_aliases() {
+        let inst = "patterns = [\"u8\", \"u16\", \"u32\", \"u64\", \"usize\", \"i64\"]\n\
+                    names = [\"*Id\", \"*Handle\", \"*Ptr\", \"*Rank\", \"*Slot\"]\n\
+                    positions = [\"alias\"]\nnested = false";
+        let src = "pub type FooId = u64;\n\
+                   pub type DevPtr = usize;\n\
+                   verus! { pub type PeerRank = u32; }\n\
+                   type PrivateId = u64;\n\
+                   pub(crate) type CrateId = u64;\n\
+                   pub type ListId = Vec<u64>;\n\
+                   pub type Count = u64;\n\
+                   pub type NewId = SegId;\n\
+                   pub fn f(SegId: u64) -> u64 { 0 }\n\
+                   pub struct S { pub SlotId: u32 }\n\
+                   pub const MaxId: u64 = 0;\n";
+        let d = check_snippet(
+            "forbid_type_pattern",
+            inst,
+            &[("engines/demo/src/ids.rs", src)],
+        )
+        .unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 2, 3], "{d:#?}");
+        assert!(d[0].message.contains("type alias `FooId`"), "{d:#?}");
+        // Negative controls: nested types match without `nested = false`; every position is
+        // judged without `positions`, and `names` matches a const by its own name.
+        let d = check_snippet(
+            "forbid_type_pattern",
+            &inst.replace("nested = false", "nested = true"),
+            &[("engines/demo/src/ids.rs", src)],
+        )
+        .unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 2, 3, 6], "{d:#?}");
+        let d = check_snippet(
+            "forbid_type_pattern",
+            &inst.replace("positions = [\"alias\"]", ""),
+            &[("engines/demo/src/ids.rs", src)],
+        )
+        .unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 2, 3, 9, 10, 11], "{d:#?}");
+        assert!(
+            check_snippet(
+                "forbid_type_pattern",
+                "patterns = [\"u8\"]\npositions = [\"arg\"]",
+                &[]
+            )
+            .is_err()
+        );
     }
 
     /// The walk reaches the type behind every wrapper; the whole-node match keeps `&mut Vec` from

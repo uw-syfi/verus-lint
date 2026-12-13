@@ -9,6 +9,11 @@
 //! * `impl_types`, `forbid_exprs`: token patterns (`Set::empty()`, `|_| 0`) not allowed in
 //!   method bodies of an `impl` whose self type or trait is listed.
 //!
+//! * `tautological_ensures`: flag `ensures` clauses that state nothing: `true`, `X == X`,
+//!   `X ==> X`, `X <==> X`, `s =~= s`, and these as the conclusion of an implication, under a
+//!   quantifier, as a conjunct or as a disjunct (default false). Function, loop and closure
+//!   `ensures` alike.
+//!
 //! A real definition that looks like a placeholder is kept with an allow comment, when the
 //! instance sets `overridable = true`: `// verus-lint: allow(<instance id>): <reason>`.
 //!
@@ -18,6 +23,10 @@
 //! include = ["spec/**"]
 //! identity_closures = true
 //! constant_closures = ["true"]
+//!
+//! [ast.rules.trivial-ensures]
+//! kind = "no_trivial_spec_body"
+//! tautological_ensures = true
 //! ```
 
 use crate::diag::Diagnostic;
@@ -45,6 +54,8 @@ struct Params {
     impl_types: Vec<String>,
     #[serde(default)]
     forbid_exprs: Vec<String>,
+    #[serde(default)]
+    tautological_ensures: bool,
     help: Option<String>,
 }
 
@@ -59,8 +70,14 @@ struct Rule {
 /// Unknown or malformed parameters, nothing to flag, or `forbid_exprs` without `impl_types`.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    if !p.identity_closures && p.constant_closures.is_empty() && p.forbid_exprs.is_empty() {
-        bail!("rule `{ID}`: set `identity_closures`, `constant_closures` or `forbid_exprs`");
+    if !p.identity_closures
+        && p.constant_closures.is_empty()
+        && p.forbid_exprs.is_empty()
+        && !p.tautological_ensures
+    {
+        bail!(
+            "rule `{ID}`: set `identity_closures`, `constant_closures`, `forbid_exprs` or `tautological_ensures`"
+        );
     }
     if p.forbid_exprs.is_empty() != p.impl_types.is_empty() {
         bail!("rule `{ID}`: `forbid_exprs` and `impl_types` go together");
@@ -107,6 +124,24 @@ impl AstRule for Rule {
                 )
                 .help(help),
             );
+        }
+        if self.p.tautological_ensures {
+            for t in super::tautology::trivial_ensures(&f.tokens) {
+                out.push(
+                    Diagnostic::at(
+                        &f.path,
+                        t.line,
+                        t.col,
+                        format!("{} (a vacuous ensures clause)", t.reason),
+                    )
+                    .help(
+                        self.p
+                            .help
+                            .as_deref()
+                            .unwrap_or("state what the function guarantees, or delete the clause"),
+                    ),
+                );
+            }
         }
         for func in &f.fns {
             let Some((a, b)) = func.body_span else {
@@ -161,6 +196,100 @@ mod tests {
         .unwrap();
         let got: Vec<_> = d.iter().map(|d| d.line).collect();
         assert_eq!(got, [2, 3], "{d:#?}");
+    }
+
+    fn ensures(src: &str) -> Vec<String> {
+        check_snippet(
+            "no_trivial_spec_body",
+            "tautological_ensures = true",
+            &[("core/runtime/src/x.rs", src)],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
+    }
+
+    /// Ported from coral's `trivial-ensures` check.
+    #[test]
+    fn legitimate_ensures_pass() {
+        let src = "verus! {\n\
+            pub proof fn lemma_ok(a: int, b: int, p: bool, q: bool, r: bool, s: Seq<int>)\n\
+                requires a == b\n\
+                ensures\n\
+                    a == b,\n\
+                    old(a) == a,\n\
+                    final(s) =~= s,\n\
+                    p && q ==> q && r,\n\
+                    p && q <==> q && r,\n\
+                    p || q ==> q || r,\n\
+                    p ==> p && q,\n\
+                    p || q && true,\n\
+                    forall|i: int| 0 <= i < s.len() ==> s[i] == s[0],\n\
+            {\n\
+                let ensures = true;\n\
+            }\n\
+            }\n";
+        let m = ensures(src);
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn rejects_trivial_tautologies() {
+        let cases = [
+            (
+                "verus! { pub proof fn f() ensures true {} }",
+                "trivial `ensures true`",
+            ),
+            (
+                "verus! { pub proof fn f(x: int) ensures x == x {} }",
+                "trivial tautology `X == X`",
+            ),
+            (
+                "verus! { pub proof fn f(msg: int, j: nat) ensures occ_of(msg, j) == occ_of(msg, j), {} }",
+                "trivial tautology `X == X`",
+            ),
+            (
+                "verus! { pub proof fn f(p: bool, x: int) ensures p ==> x == x {} }",
+                "trivial tautology `X == X`",
+            ),
+            (
+                "verus! { pub proof fn f(n: nat) ensures forall|i: nat| i < n ==> true {} }",
+                "trivial `ensures true`",
+            ),
+            (
+                "verus! { pub proof fn f(p: bool, x: int) ensures p ==> { &&& x == x } {} }",
+                "trivial tautology `X == X`",
+            ),
+            (
+                "verus! { pub proof fn f(s: Seq<int>) ensures s =~= s {} }",
+                "trivial tautology `X =~= X`",
+            ),
+            (
+                "verus! { pub proof fn f(p: bool) ensures p || true {} }",
+                "trivial `ensures true`",
+            ),
+            (
+                "verus! { pub proof fn f(p: bool) ensures p ==> p {} }",
+                "trivial tautology `X ==> X`",
+            ),
+            (
+                "verus! { pub proof fn f(p: bool) ensures p <==> p {} }",
+                "trivial tautology `X <==> X`",
+            ),
+            (
+                "verus! { pub proof fn f(x: Option<int>) ensures match x { Some(v) => v >= 0, None => false }, true {} }",
+                "trivial `ensures true`",
+            ),
+            (
+                "verus! { fn f() { let mut i = 0; while i < 3 invariant i <= 3 ensures i >= i { i += 1; } } }",
+                "trivial tautology `X >= X`",
+            ),
+        ];
+        for (src, want) in cases {
+            let m = ensures(src);
+            assert!(m.iter().any(|x| x.contains(want)), "{src}: {m:?}");
+        }
     }
 
     #[test]
