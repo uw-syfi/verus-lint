@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.5
+
+- `declared_reads`: two kinds of out-of-crate read need no `reads` entry, because a crate-selection
+  tool already sees them. A read into a crate the reader depends on: the target's owning crate (the
+  deepest workspace crate directory holding it) is a path dependency of the reader (normal, dev,
+  build or target-specific; `path = ..`, or `workspace = true` resolved through the root
+  manifest's `[workspace.dependencies]`). A read of a `workspace_inputs` path (new parameter:
+  workspace-relative files or directories, such as `Cargo.toml`, whose change already selects every
+  crate) that no crate directory holds. A finding inside another crate names that crate as the
+  alternative to an entry.
+
 ## 0.8.4
 
 - New rule `declared_reads` (workspace scope): a crate declares every file outside its directory
