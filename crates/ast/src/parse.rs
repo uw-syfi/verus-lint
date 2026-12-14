@@ -97,9 +97,9 @@ pub struct FnInfo {
     pub explicit_mode: bool,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
-    /// First line (attributes included).
+    /// Line of the `fn` keyword (attributes and doc comments above it are not included).
     pub line: u32,
-    /// Column of the `fn` keyword's line start.
+    /// Column of the function's name.
     pub col: u32,
     /// Last line.
     pub end_line: u32,

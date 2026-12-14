@@ -48,7 +48,7 @@
 
 use crate::diag::Diagnostic;
 use crate::ledger::{Ledger, backticked, count};
-use crate::parse::{ParsedFile, Tok};
+use crate::parse::{FnInfo, ParsedFile, Tok};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -585,27 +585,36 @@ impl Rule {
     }
 }
 
-/// The item a match at `t` belongs to: the innermost function whose lines (attributes included)
-/// hold it, with its impl's self type and trait; outside any function, the first documentable
-/// item starting at or below it (an attribute on a struct, say). `(name, self type, trait)`.
+/// The item a match at `t` belongs to, as `(name, self type, trait)`: the innermost function
+/// whose lines (from its `fn` keyword to its end) hold it, with its impl's self type and trait.
+/// Otherwise, the match sits in the attributes of the item that follows it: the nearest
+/// function, or documentable item (a struct, say), starting at or below it.
 fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<String>)> {
-    if let Some(func) = f
+    let of = |g: &FnInfo| (g.name.clone(), g.impl_self.clone(), g.impl_trait.clone());
+    if let Some(g) = f
         .fns
         .iter()
         .filter(|g| (g.line..=g.end_line).contains(&t.line))
         .max_by_key(|g| g.line)
     {
-        return Some((
-            func.name.clone(),
-            func.impl_self.clone(),
-            func.impl_trait.clone(),
-        ));
+        return Some(of(g));
     }
-    f.items
+    let next_fn = f
+        .fns
+        .iter()
+        .filter(|g| g.line >= t.line)
+        .min_by_key(|g| g.line);
+    let next_item = f
+        .items
         .iter()
         .filter(|i| i.line >= t.line)
-        .min_by_key(|i| i.line)
-        .map(|i| (i.name.clone(), None, None))
+        .min_by_key(|i| i.line);
+    match (next_fn, next_item) {
+        (Some(g), Some(i)) if i.line < g.line => Some((i.name.clone(), None, None)),
+        (Some(g), _) => Some(of(g)),
+        (None, Some(i)) => Some((i.name.clone(), None, None)),
+        (None, None) => None,
+    }
 }
 
 /// A backticked span reduced to the path it names: generics, an argument list and a leading
