@@ -8,6 +8,7 @@ pub mod capability_hygiene;
 pub mod crate_hygiene;
 pub mod declared_premises;
 pub mod declared_reads;
+pub mod forbid_member_or_str;
 pub mod forbid_path_in_external_body_ensures;
 pub mod forbid_trusted_producer;
 pub mod forbid_type_pattern;
@@ -38,7 +39,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 29] = [
+    let all: [(&'static str, &'static str, crate::Factory); 30] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -175,6 +176,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             declared_reads::ID,
             declared_reads::SUMMARY,
             declared_reads::factory,
+        ),
+        (
+            forbid_member_or_str::ID,
+            forbid_member_or_str::SUMMARY,
+            forbid_member_or_str::factory,
         ),
     ];
     for (id, summary, factory) in all {

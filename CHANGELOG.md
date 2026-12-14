@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.14
+
+- New rule kind `forbid_member_or_str`: configured names may not be read as a field or method
+  (`members`: `.rms_norm_eps`, `.rms_norm_eps()`; `..name` is a struct update or range, not a
+  read) nor spelled as a string literal (`strings`: `"rope_theta"`; a string a single `:` follows
+  is a map key and passes). `pending` lists workspace-relative files that still read a name:
+  their findings are not reported, and a pending file that reads none is a finding (drop it), so
+  the list only shrinks. The instance's `include`/`exclude` choose where the names may be read.
+
 ## 0.8.13
 
 - `tcb_boundary`: `require_tag` takes `items`, a list of column names (`items = ["Items",
