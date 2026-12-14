@@ -54,6 +54,10 @@ const fn default_max_inv_conjuncts() -> u32 {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "the field names are the config keys"
+)]
 struct Params {
     #[serde(default = "default_max_lines")]
     max_lines: u32,
@@ -86,7 +90,7 @@ fn is_amp(t: &Tok) -> bool {
     matches!(t.kind, TokKind::Punct { .. }) && t.text == "&"
 }
 
-fn joint(t: &Tok) -> bool {
+const fn joint(t: &Tok) -> bool {
     matches!(t.kind, TokKind::Punct { joint: true })
 }
 
@@ -317,7 +321,8 @@ mod tests {
             )
         };
         let ok = src("// verus-lint: allow(heavy_open_spec): callers unfold it to pick i");
-        assert!(run("overridable = true", &ok).is_empty());
+        let d = run("overridable = true", &ok);
+        assert!(d.is_empty(), "{d:#?}");
         let bare = src("// verus-lint: allow(heavy_open_spec)");
         let d = run("overridable = true", &bare);
         assert_eq!(d.len(), 1, "{d:#?}");
