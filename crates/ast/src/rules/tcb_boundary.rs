@@ -7,7 +7,7 @@
 //! * `require_tag`: each match of these patterns needs a tag naming a ledger row within `window`
 //!   lines above it (a trusted mint documents which trust premise it rests on). With `items`
 //!   (a list of column names), the item the match belongs to must also be listed in the cited
-//!   row: a backticked span of one of those columns names it (see [`listed`]), so a tag alone
+//!   row: a backticked span of one of those columns names it, so a tag alone
 //!   cannot trust a new function; the row's reviewed text must name it.
 //! * `loc`: caps on the lines of all included files together (non-test and total). By default
 //!   every line counts. With `count = "code"`, a line counts only if it holds something besides
