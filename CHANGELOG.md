@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.15
+
+- New rule kind `heavy_open_spec`: a `pub open spec fn` (visibility exactly `pub`, inside
+  `verus!`; `pub(crate)`, `open(crate)`, `closed`, trait and trait impl methods pass) that is not
+  `#[verifier::opaque]` is a finding when its body has a `forall` or `exists`, more than
+  `max_lines` (default 10) lines carrying code (blank and comment-only lines do not count), more
+  than `max_conjuncts` (default 4) `&&&` bullets at the top level, or, when its name is a struct
+  invariant (`wf`, `inv`, `wf_*`, `inv_*`, `*_wf`, `*_inv`), more than `max_inv_conjuncts`
+  (default 3) top-level conjuncts (`&&&` bullets, or `&&` operands in a body without bullets).
+  The message is `<file>::<fn>: heavy open spec (<criteria>)`, `<file>::<Type>::<fn>` inside an
+  `impl`, so diff-scoped runs can key findings per function. With `overridable = true`, an allow
+  comment with a reason keeps a function out.
+- `FnInfo` gains `declared_pub` (visibility written exactly `pub`) and `open` (`open spec fn`).
+
 ## 0.8.14
 
 - New rule kind `forbid_member_or_str`: configured names may not be read as a field or method
