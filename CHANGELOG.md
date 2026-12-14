@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.13
+
+- `tcb_boundary`: `require_tag` takes `items`, a list of column names (`items = ["Items",
+  "Function"]`). With it, the item a tagged match belongs to must be listed in the cited row, not
+  only the row exist: a backticked span in one of those columns of the row's tables (a directory
+  ledger's row file; in a file ledger, the rows whose first cell names the row) must name it. The
+  item is the innermost function holding the match, or, for an attribute, the function or item it
+  sits on. A method is listed by `Type::name` or `Trait::name` (or a path ending in either), or by
+  a bare `name` in a cell that also names its type or trait (the `Type` (`a`, `b`) form); a free
+  function by `name` or a path ending in `::name`. So a `Trust row` comment alone no longer trusts
+  a new function: the row's reviewed text must name it. A row with none of the columns is a
+  finding too. Each finding names the item, the row and the row's file. `FnInfo::line` is
+  documented as the `fn` keyword's line (it never included attributes).
+
 ## 0.8.12
 
 - `capability_hygiene`: an array `[T; N]` is a plain item exactly when its element `T` is one

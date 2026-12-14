@@ -5,7 +5,10 @@
 //! * `forbid`: token patterns (`unsafe`, `external_body`, `assume(`, `admit()`, ...) that may not
 //!   appear; the trusted crates are what the instance excludes.
 //! * `require_tag`: each match of these patterns needs a tag naming a ledger row within `window`
-//!   lines above it (a trusted mint documents which trust premise it rests on).
+//!   lines above it (a trusted mint documents which trust premise it rests on). With `items`
+//!   (a list of column names), the item the match belongs to must also be listed in the cited
+//!   row: a backticked span of one of those columns names it, so a tag alone
+//!   cannot trust a new function; the row's reviewed text must name it.
 //! * `loc`: caps on the lines of all included files together (non-test and total). By default
 //!   every line counts. With `count = "code"`, a line counts only if it holds something besides
 //!   whitespace and comments (`//`, `///`, `//!` and `/* */`, nested or not), so documenting
@@ -44,8 +47,8 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::ledger::{backticked, count};
-use crate::parse::ParsedFile;
+use crate::ledger::{Ledger, backticked, count};
+use crate::parse::{FnInfo, ParsedFile, Tok};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -68,6 +71,11 @@ struct TagCfg {
     window: u32,
     /// The ledger whose tables' backticked first cells are the row names.
     ledger: String,
+    /// Columns of the cited row whose backticked spans list the items it trusts (`["Items",
+    /// "Function"]`). When non-empty, the function (or, outside any function, the item) a match
+    /// belongs to must be listed in one of them.
+    #[serde(default)]
+    items: Vec<String>,
 }
 
 const fn default_window() -> u32 {
@@ -416,7 +424,14 @@ impl AstRule for Rule {
                             cfg.ledger.trim_end_matches('/')
                         )),
                     ),
-                    Some(_) => {}
+                    Some(n) => {
+                        if !cfg.items.is_empty()
+                            && let Some(l) = ctx.ledger(&cfg.ledger)
+                            && let Some(d) = unlisted(f, t, &pat.text, &n, &l, cfg)
+                        {
+                            out.push(d);
+                        }
+                    }
                 }
             }
         }
@@ -568,6 +583,169 @@ impl Rule {
             }
         }
     }
+}
+
+/// The item a match at `t` belongs to, as `(name, self type, trait)`: the innermost function
+/// whose lines (from its `fn` keyword to its end) hold it, with its impl's self type and trait.
+/// Otherwise, the match sits in the attributes of the item that follows it: the nearest
+/// function, or documentable item (a struct, say), starting at or below it.
+fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<String>)> {
+    let of = |g: &FnInfo| (g.name.clone(), g.impl_self.clone(), g.impl_trait.clone());
+    if let Some(g) = f
+        .fns
+        .iter()
+        .filter(|g| (g.line..=g.end_line).contains(&t.line))
+        .max_by_key(|g| g.line)
+    {
+        return Some(of(g));
+    }
+    let next_fn = f
+        .fns
+        .iter()
+        .filter(|g| g.line >= t.line)
+        .min_by_key(|g| g.line);
+    let next_item = f
+        .items
+        .iter()
+        .filter(|i| i.line >= t.line)
+        .min_by_key(|i| i.line);
+    match (next_fn, next_item) {
+        (Some(g), Some(i)) if i.line < g.line => Some((i.name.clone(), None, None)),
+        (Some(g), _) => Some(of(g)),
+        (None, Some(i)) => Some((i.name.clone(), None, None)),
+        (None, None) => None,
+    }
+}
+
+/// A backticked span reduced to the path it names: generics, an argument list and a leading
+/// `&` dropped (`run<E: G>` and `run()` are `run`).
+fn span_path(span: &str) -> &str {
+    let s = span.trim().trim_start_matches('&');
+    let end = s.find(['<', '(', ' ']).unwrap_or(s.len());
+    &s[..end]
+}
+
+/// Whether `cell` lists the item `name` (of `owners`, its impl's self type and trait).
+///
+/// A span lists it when it is `Owner::name` for one of the owners, or ends with `::Owner::name`
+/// (a path to it). A free function is listed by the span `name` or a path ending `::name`. A
+/// method is listed by the bare span `name` only when the same cell also holds a span naming one
+/// of its owners: the ledger's `Type` (`a`, `b`) form.
+fn listed(cell: &str, name: &str, owners: &[&str]) -> bool {
+    let spans = backticked(cell);
+    let paths: Vec<&str> = spans.iter().map(|s| span_path(s)).collect();
+    let names = |p: &str, q: &str| p == q || p.ends_with(&format!("::{q}"));
+    if owners.is_empty() {
+        return paths.iter().any(|p| names(p, name));
+    }
+    let qualified = owners.iter().any(|o| {
+        let q = format!("{o}::{name}");
+        paths.iter().any(|p| names(p, &q))
+    });
+    qualified || (paths.contains(&name) && owners.iter().any(|o| paths.contains(o)))
+}
+
+/// The cells of `columns` in the rows the ledger holds under `row` (a directory ledger's row
+/// file; in a file ledger, the rows whose first cell names `row`), or `None` when no table of
+/// those rows has any of the columns.
+fn row_cells<'a>(l: &'a Ledger, row: &str, columns: &[String]) -> Option<Vec<&'a str>> {
+    let mut out = Vec::new();
+    let mut any = false;
+    for file in &l.files {
+        if l.dir && file.row.as_deref() != Some(row) {
+            continue;
+        }
+        for table in &file.tables {
+            let cols: Vec<usize> = columns.iter().filter_map(|c| table.column(c)).collect();
+            if cols.is_empty() {
+                continue;
+            }
+            for (_, cells) in &table.rows {
+                let first = cells.first().map(|c| backticked(c));
+                if !l.dir && first.and_then(|b| b.into_iter().next()).as_deref() != Some(row) {
+                    continue;
+                }
+                any = true;
+                out.extend(
+                    cols.iter()
+                        .filter_map(|&i| cells.get(i))
+                        .map(String::as_str),
+                );
+            }
+        }
+    }
+    any.then_some(out)
+}
+
+/// The finding for a match at `t`, tagged with row `row`, whose item that row does not list.
+fn unlisted(
+    f: &ParsedFile,
+    t: &Tok,
+    what: &str,
+    row: &str,
+    l: &Ledger,
+    cfg: &TagCfg,
+) -> Option<Diagnostic> {
+    let cols = cfg
+        .items
+        .iter()
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let file = if l.dir {
+        format!("{}/{row}.md", cfg.ledger.trim_end_matches('/'))
+    } else {
+        cfg.ledger.clone()
+    };
+    let Some((name, self_ty, trait_)) = owner(f, t) else {
+        return Some(
+            Diagnostic::at(
+                &f.path,
+                t.line,
+                t.col,
+                format!("`{what}` tagged with row `{row}` belongs to no function or item to look up in {file}"),
+            )
+            .help("move it into a function the row lists"),
+        );
+    };
+    let owners: Vec<&str> = [self_ty.as_deref(), trait_.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let item = owners
+        .first()
+        .map_or_else(|| name.clone(), |o| format!("{o}::{name}"));
+    let Some(cells) = row_cells(l, row, &cfg.items) else {
+        return Some(
+            Diagnostic::at(
+                &f.path,
+                t.line,
+                t.col,
+                format!("`{what}` of `{item}` tagged with row `{row}`, whose file {file} has no {cols} column to list it in"),
+            )
+            .help("cite a row that lists the items it trusts, or add the column (a reviewed trust change)"),
+        );
+    };
+    if cells.iter().any(|c| listed(c, &name, &owners)) {
+        return None;
+    }
+    let spell = owners
+        .iter()
+        .map(|o| format!("`{o}::{name}`"))
+        .chain(owners.is_empty().then(|| format!("`{name}`")))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Some(
+        Diagnostic::at(
+            &f.path,
+            t.line,
+            t.col,
+            format!("`{what}` of `{item}` tagged with row `{row}`, but {file} does not list `{item}` in its {cols} column"),
+        )
+        .help(format!(
+            "a tag alone does not trust an item: add {spell} to the row's {cols} cell in {file} (a reviewed trust change) or remove the trusted construct"
+        )),
+    )
 }
 
 #[cfg(test)]
@@ -913,5 +1091,162 @@ mod tests {
         // Without `tests = true` the test module is not judged at all.
         let d = run(&cfg.replace("tests = true\n", ""), &tagged("nope"));
         assert!(d.is_empty(), "{d:#?}");
+    }
+
+    const ITEMS_CFG: &str = "tests = true\nrequire_tag = { patterns = [\"external_body\", \"Tracked::assume_new\"], tag = \"Trust row `{row}`\", ledger = \"T.d\", items = [\"Items\", \"Function\"] }";
+
+    fn tagged_fn(row: &str, head: &str, name: &str, tail: &str) -> String {
+        format!(
+            "{head}\n// Trust row `{row}`\n#[verifier::external_body]\nfn {name}() {{}}\n{tail}\n"
+        )
+    }
+
+    #[test]
+    fn items_listed_pass() {
+        let row = "| Row | File | Items |\n| --- | --- | --- |\n| `alloc` | x | `mint`, `Pool::take`, `Store` (`len`, `base`), `Dev::open` |\n";
+        let src = [
+            tagged_fn("alloc", "", "mint", ""),
+            tagged_fn("alloc", "impl Pool {", "take", "}"),
+            tagged_fn("alloc", "impl Store {", "len", "}"),
+            tagged_fn("alloc", "impl Dev for Io {", "open", "}"),
+        ];
+        for s in &src {
+            let d = check_snippet(
+                "tcb_boundary",
+                ITEMS_CFG,
+                &[("T.d/alloc.md", row), ("a/src/lib.rs", s)],
+            )
+            .unwrap();
+            assert!(d.is_empty(), "{s}\n{d:#?}");
+        }
+    }
+
+    #[test]
+    fn items_unlisted_refused() {
+        // Planted negative controls: a tag that names a real row, on an item the row does not list.
+        let row = "| Row | File | Items |\n| --- | --- | --- |\n| `alloc` | x | `mint`, `Store` (`len`) |\n";
+        let cases = [
+            (
+                tagged_fn("alloc", "impl DeviceIo for Io {", "set_kv_pool", "}"),
+                "`Io::set_kv_pool`",
+            ),
+            (tagged_fn("alloc", "", "sneak", ""), "`sneak`"),
+            // A bare `len` lists a method only beside its owner's span.
+            (
+                tagged_fn("alloc", "impl Other {", "len", "}"),
+                "`Other::len`",
+            ),
+            (
+                "// Trust row `alloc`\nfn grab() -> Tracked<P> { Tracked::assume_new() }\n".into(),
+                "`grab`",
+            ),
+        ];
+        for (s, item) in &cases {
+            let d = check_snippet(
+                "tcb_boundary",
+                ITEMS_CFG,
+                &[("T.d/alloc.md", row), ("a/src/lib.rs", s)],
+            )
+            .unwrap();
+            assert_eq!(d.len(), 1, "{s}\n{d:#?}");
+            let m = &d[0].message;
+            assert!(
+                m.contains(item) && m.contains("row `alloc`") && m.contains("T.d/alloc.md"),
+                "{d:#?}"
+            );
+            assert_eq!(d[0].file.as_deref(), Some("a/src/lib.rs"));
+        }
+        // Without `items`, the same tags pass: only the row's existence is checked.
+        let plain = ITEMS_CFG.replace(", items = [\"Items\", \"Function\"]", "");
+        for (s, _) in &cases {
+            let d = check_snippet(
+                "tcb_boundary",
+                &plain,
+                &[("T.d/alloc.md", row), ("a/src/lib.rs", s)],
+            )
+            .unwrap();
+            assert!(d.is_empty(), "{d:#?}");
+        }
+    }
+
+    #[test]
+    fn items_function_column_and_trait_spelling() {
+        let row = "| Row | File | Function | Authorized call sites | Premise |\n| --- | --- | --- | --- | --- |\n| `mint` | x | `RankSlot::mint_once` | y | p |\n| `mint` | x | `DeviceIo::arena_store` | y | p |\n";
+        let run = |s: &str| {
+            check_snippet(
+                "tcb_boundary",
+                ITEMS_CFG,
+                &[("T.d/mint.md", row), ("a/src/lib.rs", s)],
+            )
+            .unwrap()
+        };
+        let d = run(&tagged_fn("mint", "impl RankSlot {", "mint_once", "}"));
+        assert!(d.is_empty(), "{d:#?}");
+        // A trait method is listed by `Trait::name` as well as `Type::name`.
+        let d = run(&tagged_fn(
+            "mint",
+            "impl DeviceIo for CertifiedIo {",
+            "arena_store",
+            "}",
+        ));
+        assert!(d.is_empty(), "{d:#?}");
+        let d = run(&tagged_fn(
+            "mint",
+            "impl DeviceIo for CertifiedIo {",
+            "set_kv_pool",
+            "}",
+        ));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].help
+                .as_deref()
+                .unwrap_or("")
+                .contains("`CertifiedIo::set_kv_pool` or `DeviceIo::set_kv_pool`"),
+            "{d:#?}"
+        );
+        // The same name under another type is not listed.
+        assert_eq!(
+            run(&tagged_fn("mint", "impl PeerSlot {", "mint_once", "}")).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn items_row_without_item_column() {
+        let row = "| Premise | Statement |\n| --- | --- |\n| `kf` | s |\n";
+        let d = check_snippet(
+            "tcb_boundary",
+            ITEMS_CFG,
+            &[
+                ("T.d/kf.md", row),
+                ("a/src/lib.rs", &tagged_fn("kf", "", "f", "")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message.contains("has no `Items` or `Function` column"),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn items_in_a_file_ledger_are_per_row() {
+        let ledger = "| Row | File | Items |\n| --- | --- | --- |\n| `alloc` | x | `mint` |\n| `other` | x | `grab` |\n";
+        let cfg = ITEMS_CFG.replace("T.d", "T.md");
+        let run = |s: &str| {
+            check_snippet(
+                "tcb_boundary",
+                &cfg,
+                &[("T.md", ledger), ("a/src/lib.rs", s)],
+            )
+            .unwrap()
+        };
+        let d = run(&tagged_fn("alloc", "", "mint", ""));
+        assert!(d.is_empty(), "{d:#?}");
+        // Listed, but under another row.
+        let d = run(&tagged_fn("alloc", "", "grab", ""));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("T.md does not list `grab`"), "{d:#?}");
     }
 }
