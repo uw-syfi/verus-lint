@@ -592,7 +592,7 @@ fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<Stri
     if let Some(func) = f
         .fns
         .iter()
-        .filter(|g| g.line <= t.line && t.line <= g.end_line)
+        .filter(|g| (g.line..=g.end_line).contains(&t.line))
         .max_by_key(|g| g.line)
     {
         return Some((
