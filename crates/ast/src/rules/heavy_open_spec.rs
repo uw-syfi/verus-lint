@@ -260,7 +260,7 @@ mod tests {
         assert!(m.contains("(5 conjuncts (max 4))"), "{m}");
         let d = run(
             "",
-            "verus! {\npub open spec fn f(a: int) -> bool {\n    &&& a > 0\n    &&& a > 1\n    &&& a > 2\n    &&& (a > 3 &&& a > 4)\n}\n}\n",
+            "verus! {\npub open spec fn f(a: int) -> bool {\n    &&& a > 0\n    &&& a > 1\n    &&& a > 2\n    &&& { &&& a > 3 &&& a > 4 }\n}\n}\n",
         );
         assert!(d.is_empty(), "nested bullets are not top level: {d:#?}");
     }
