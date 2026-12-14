@@ -97,6 +97,7 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `forbid_type_pattern` | file | `patterns` (`ISet<int>`, `Map<int, _>`, `_` one type argument) in no public signature or public struct field (`public_only`, `fields`; `names` judges only parameters and fields so named, or aliases, consts and statics by their own name, `*` a prefix or suffix wildcard; `positions` selects `param`, `return`, `field`, `alias`, `const`, `static`; `nested = false` compares only the whole written type) |
 | `restrict_reveal` | file | `symbols`: each name is `reveal`ed only in its allowed globs |
 | `forbid_use_path` | file | `paths` (`std::net`) neither imported nor named inline |
+| `forbid_member_or_str` | file | `members` (`.name`) and `strings` (`"name"`, not a map key) outside the instance's files; `pending` files pass until they read none |
 | `require_main_call` | file | The entry point (`function`, default `main`) calls one of `calls` (`run_server`) |
 | `no_cfg_on_ghost_stmt` | file | No `cfg`/`cfg_attr` attribute on a `proof { }` block, `let ghost` or `let tracked` (Verus ignores it; attributes on items and exec `let` are allowed) |
 | `no_duplicate_pub_type_name` | workspace | A `pub struct`/`enum`/`type` name is defined in one crate only (`allow` for names that may repeat; `reserved` name globs no public type, trait or union may take; test code not counted) |
