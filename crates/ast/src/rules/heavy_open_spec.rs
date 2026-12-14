@@ -39,7 +39,8 @@ use serde::Deserialize;
 /// Rule id.
 pub const ID: &str = "heavy_open_spec";
 /// One-line summary.
-pub const SUMMARY: &str = "a pub open spec fn with a quantifier, a long body or many conjuncts is closed or opaque";
+pub const SUMMARY: &str =
+    "a pub open spec fn with a quantifier, a long body or many conjuncts is closed or opaque";
 
 const fn default_max_lines() -> u32 {
     10
@@ -136,7 +137,10 @@ impl Rule {
         }
         let (bullets, ands) = top_level_conjunctions(body);
         if bullets > self.0.max_conjuncts {
-            hit.push(format!("{bullets} conjuncts (max {})", self.0.max_conjuncts));
+            hit.push(format!(
+                "{bullets} conjuncts (max {})",
+                self.0.max_conjuncts
+            ));
         }
         let conjuncts = if bullets > 0 {
             bullets
@@ -213,10 +217,7 @@ mod tests {
         let m = one(
             "verus! {\npub open spec fn all_pos(s: Seq<int>) -> bool {\n    forall|i: int| 0 <= i < s.len() ==> s[i] > 0\n}\n}\n",
         );
-        assert_eq!(
-            m,
-            "std/a/src/lib.rs::all_pos: heavy open spec (quantifier)"
-        );
+        assert_eq!(m, "std/a/src/lib.rs::all_pos: heavy open spec (quantifier)");
         let m = one(
             "verus! {\npub open spec fn some(s: Seq<int>) -> bool { exists|i: int| s[i] == 0 }\n}\n",
         );
@@ -283,9 +284,7 @@ mod tests {
             "verus! {{\npub open spec fn inv_s(s: Seq<int>) -> bool {{\n{body}}}\n}}\n"
         ));
         assert!(
-            m.contains(
-                "(quantifier, 5 conjuncts (max 4), invariant, 5 conjuncts (max 3))"
-            ),
+            m.contains("(quantifier, 5 conjuncts (max 4), invariant, 5 conjuncts (max 3))"),
             "{m}"
         );
     }
