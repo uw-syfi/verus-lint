@@ -1,6 +1,8 @@
-//! `forbid_member_or_str`: configured names may not be read as a field or method (`.rms_norm_eps()`,
-//! `cfg.rope_theta`) nor spelled as a string literal (`"rope_theta"`), except where the instance's
-//! `include`/`exclude` let them, so one module stays the only reader of a value.
+//! `forbid_member_or_str`: configured names may not be read as a member nor spelled as a string.
+//!
+//! A read is a field or method (`.rms_norm_eps()`, `cfg.rope_theta`) or a string literal
+//! (`"rope_theta"`); the instance's `include`/`exclude` say where the names may be read, so one
+//! module stays the only reader of a value.
 //!
 //! * `members`: names read after a `.` (a field or a method call); `rms_norm_eps` matches
 //!   `.rms_norm_eps` and `.rms_norm_eps()`, not `.rms_norm_eps_inv` (list that name too).
@@ -58,7 +60,12 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     if p.members.is_empty() && p.strings.is_empty() {
         bail!("rule `{ID}`: neither `members` nor `strings` names anything");
     }
-    if p.members.iter().chain(&p.strings).chain(&p.pending).any(|s| s.trim().is_empty()) {
+    if p.members
+        .iter()
+        .chain(&p.strings)
+        .chain(&p.pending)
+        .any(|s| s.trim().is_empty())
+    {
         bail!("rule `{ID}`: an empty name or path");
     }
     Ok(Box::new(Rule { p }))
@@ -102,7 +109,7 @@ impl AstRule for Rule {
 
     fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let reads = self.reads(f);
-        if self.p.pending.iter().any(|p| *p == f.path) {
+        if self.p.pending.contains(&f.path) {
             if reads.is_empty() {
                 out.push(
                     Diagnostic::at(
@@ -169,13 +176,19 @@ mod tests {
     fn a_pending_file_passes_until_it_reads_nothing() {
         let cfg = format!("{CFG}\npending = [\"std/a/src/old.rs\"]");
         let reads = "fn f(c: &C) -> f64 { c.rms_norm_eps() }\n";
-        let d = check_snippet("forbid_member_or_str", &cfg, &[("std/a/src/old.rs", reads)]).unwrap();
+        let d =
+            check_snippet("forbid_member_or_str", &cfg, &[("std/a/src/old.rs", reads)]).unwrap();
         assert!(d.is_empty(), "a pending entry passes: {d:#?}");
         let clean = "fn f() {}\n";
-        let d = check_snippet("forbid_member_or_str", &cfg, &[("std/a/src/old.rs", clean)]).unwrap();
+        let d =
+            check_snippet("forbid_member_or_str", &cfg, &[("std/a/src/old.rs", clean)]).unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].message.contains("listed in `pending` but reads none"), "{d:#?}");
-        let d = check_snippet("forbid_member_or_str", &cfg, &[("std/a/src/new.rs", reads)]).unwrap();
+        assert!(
+            d[0].message.contains("listed in `pending` but reads none"),
+            "{d:#?}"
+        );
+        let d =
+            check_snippet("forbid_member_or_str", &cfg, &[("std/a/src/new.rs", reads)]).unwrap();
         assert_eq!(d.len(), 1, "a file not listed is refused: {d:#?}");
     }
 
