@@ -1180,17 +1180,16 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(run(&tagged_fn("mint", "impl RankSlot {", "mint_once", "}")).is_empty());
+        let d = run(&tagged_fn("mint", "impl RankSlot {", "mint_once", "}"));
+        assert!(d.is_empty(), "{d:#?}");
         // A trait method is listed by `Trait::name` as well as `Type::name`.
-        assert!(
-            run(&tagged_fn(
-                "mint",
-                "impl DeviceIo for CertifiedIo {",
-                "arena_store",
-                "}"
-            ))
-            .is_empty()
-        );
+        let d = run(&tagged_fn(
+            "mint",
+            "impl DeviceIo for CertifiedIo {",
+            "arena_store",
+            "}",
+        ));
+        assert!(d.is_empty(), "{d:#?}");
         let d = run(&tagged_fn(
             "mint",
             "impl DeviceIo for CertifiedIo {",
@@ -1243,7 +1242,8 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(run(&tagged_fn("alloc", "", "mint", "")).is_empty());
+        let d = run(&tagged_fn("alloc", "", "mint", ""));
+        assert!(d.is_empty(), "{d:#?}");
         // Listed, but under another row.
         let d = run(&tagged_fn("alloc", "", "grab", ""));
         assert_eq!(d.len(), 1, "{d:#?}");
