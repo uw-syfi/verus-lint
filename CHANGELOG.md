@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.16
+
+- New rule kind `repr_c_mirror`: a host struct that mirrors a device table or an FFI struct pins
+  its layout. Mirrors are listed in `structs` (`"<workspace-relative file>.rs::<Name>"`; an entry
+  naming no struct is a finding, so the list stays exact) or are every struct in a file matching
+  a `require_all_in` glob. Each needs `#[repr(C)]` (`repr(C, align(N))` counts) and a size
+  assertion in a `const _` item of its file (`const _: () = assert!(core::mem::size_of::<Name>()
+  == N);`, any path to `size_of`; a `const _: () = { .. };` block may hold several asserts); with
+  `offsets = true`, an `offset_of!(Name, field)` inside such an `assert!` for every field (tuple
+  fields `0`, `1`, ...).
+- `TypeDef` gains `repr`: the identifiers inside the item's `#[repr(..)]` attributes.
+
 ## 0.8.15
 
 - New rule kind `heavy_open_spec`: a `pub open spec fn` (visibility exactly `pub`, inside
