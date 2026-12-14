@@ -5,7 +5,10 @@
 //! * `forbid`: token patterns (`unsafe`, `external_body`, `assume(`, `admit()`, ...) that may not
 //!   appear; the trusted crates are what the instance excludes.
 //! * `require_tag`: each match of these patterns needs a tag naming a ledger row within `window`
-//!   lines above it (a trusted mint documents which trust premise it rests on).
+//!   lines above it (a trusted mint documents which trust premise it rests on). With `items`
+//!   (a list of column names), the item the match belongs to must also be listed in the cited
+//!   row: a backticked span of one of those columns names it (see [`listed`]), so a tag alone
+//!   cannot trust a new function; the row's reviewed text must name it.
 //! * `loc`: caps on the lines of all included files together (non-test and total). By default
 //!   every line counts. With `count = "code"`, a line counts only if it holds something besides
 //!   whitespace and comments (`//`, `///`, `//!` and `/* */`, nested or not), so documenting
@@ -44,8 +47,8 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::ledger::{backticked, count};
-use crate::parse::ParsedFile;
+use crate::ledger::{Ledger, backticked, count};
+use crate::parse::{ParsedFile, Tok};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -68,6 +71,11 @@ struct TagCfg {
     window: u32,
     /// The ledger whose tables' backticked first cells are the row names.
     ledger: String,
+    /// Columns of the cited row whose backticked spans list the items it trusts (`["Items",
+    /// "Function"]`). When non-empty, the function (or, outside any function, the item) a match
+    /// belongs to must be listed in one of them.
+    #[serde(default)]
+    items: Vec<String>,
 }
 
 const fn default_window() -> u32 {
@@ -416,7 +424,14 @@ impl AstRule for Rule {
                             cfg.ledger.trim_end_matches('/')
                         )),
                     ),
-                    Some(_) => {}
+                    Some(n) => {
+                        if !cfg.items.is_empty()
+                            && let Some(l) = ctx.ledger(&cfg.ledger)
+                            && let Some(d) = unlisted(f, t, &pat.text, &n, &l, cfg)
+                        {
+                            out.push(d);
+                        }
+                    }
                 }
             }
         }
@@ -568,6 +583,156 @@ impl Rule {
             }
         }
     }
+}
+
+/// The item a match at `t` belongs to: the innermost function whose lines (attributes included)
+/// hold it, with its impl's self type and trait; outside any function, the first documentable
+/// item starting at or below it (an attribute on a struct, say). `(name, self type, trait)`.
+fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<String>)> {
+    if let Some(func) = f
+        .fns
+        .iter()
+        .filter(|g| g.line <= t.line && t.line <= g.end_line)
+        .max_by_key(|g| g.line)
+    {
+        return Some((
+            func.name.clone(),
+            func.impl_self.clone(),
+            func.impl_trait.clone(),
+        ));
+    }
+    f.items
+        .iter()
+        .filter(|i| i.line >= t.line)
+        .min_by_key(|i| i.line)
+        .map(|i| (i.name.clone(), None, None))
+}
+
+/// A backticked span reduced to the path it names: generics, an argument list and a leading
+/// `&` dropped (`run<E: G>` and `run()` are `run`).
+fn span_path(span: &str) -> &str {
+    let s = span.trim().trim_start_matches('&');
+    let end = s.find(['<', '(', ' ']).unwrap_or(s.len());
+    &s[..end]
+}
+
+/// Whether `cell` lists the item `name` (of `owners`, its impl's self type and trait).
+///
+/// A span lists it when it is `Owner::name` for one of the owners, or ends with `::Owner::name`
+/// (a path to it). A free function is listed by the span `name` or a path ending `::name`. A
+/// method is listed by the bare span `name` only when the same cell also holds a span naming one
+/// of its owners: the ledger's `Type` (`a`, `b`) form.
+fn listed(cell: &str, name: &str, owners: &[&str]) -> bool {
+    let spans = backticked(cell);
+    let paths: Vec<&str> = spans.iter().map(|s| span_path(s)).collect();
+    let names = |p: &str, q: &str| p == q || p.ends_with(&format!("::{q}"));
+    if owners.is_empty() {
+        return paths.iter().any(|p| names(p, name));
+    }
+    let qualified = owners.iter().any(|o| {
+        let q = format!("{o}::{name}");
+        paths.iter().any(|p| names(p, &q))
+    });
+    qualified || (paths.contains(&name) && owners.iter().any(|o| paths.contains(o)))
+}
+
+/// The cells of `columns` in the rows the ledger holds under `row` (a directory ledger's row
+/// file; in a file ledger, the rows whose first cell names `row`), or `None` when no table of
+/// those rows has any of the columns.
+fn row_cells<'a>(l: &'a Ledger, row: &str, columns: &[String]) -> Option<Vec<&'a str>> {
+    let mut out = Vec::new();
+    let mut any = false;
+    for file in &l.files {
+        if l.dir && file.row.as_deref() != Some(row) {
+            continue;
+        }
+        for table in &file.tables {
+            let cols: Vec<usize> = columns.iter().filter_map(|c| table.column(c)).collect();
+            if cols.is_empty() {
+                continue;
+            }
+            for (_, cells) in &table.rows {
+                let first = cells.first().map(|c| backticked(c));
+                if !l.dir && first.and_then(|b| b.into_iter().next()).as_deref() != Some(row) {
+                    continue;
+                }
+                any = true;
+                out.extend(cols.iter().filter_map(|&i| cells.get(i)).map(String::as_str));
+            }
+        }
+    }
+    any.then_some(out)
+}
+
+/// The finding for a match at `t`, tagged with row `row`, whose item that row does not list.
+fn unlisted(
+    f: &ParsedFile,
+    t: &Tok,
+    what: &str,
+    row: &str,
+    l: &Ledger,
+    cfg: &TagCfg,
+) -> Option<Diagnostic> {
+    let cols = cfg
+        .items
+        .iter()
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let file = if l.dir {
+        format!("{}/{row}.md", cfg.ledger.trim_end_matches('/'))
+    } else {
+        cfg.ledger.clone()
+    };
+    let Some((name, self_ty, trait_)) = owner(f, t) else {
+        return Some(
+            Diagnostic::at(
+                &f.path,
+                t.line,
+                t.col,
+                format!("`{what}` tagged with row `{row}` belongs to no function or item to look up in {file}"),
+            )
+            .help("move it into a function the row lists"),
+        );
+    };
+    let owners: Vec<&str> = [self_ty.as_deref(), trait_.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let item = owners
+        .first()
+        .map_or_else(|| name.clone(), |o| format!("{o}::{name}"));
+    let Some(cells) = row_cells(l, row, &cfg.items) else {
+        return Some(
+            Diagnostic::at(
+                &f.path,
+                t.line,
+                t.col,
+                format!("`{what}` of `{item}` tagged with row `{row}`, whose file {file} has no {cols} column to list it in"),
+            )
+            .help("cite a row that lists the items it trusts, or add the column (a reviewed trust change)"),
+        );
+    };
+    if cells.iter().any(|c| listed(c, &name, &owners)) {
+        return None;
+    }
+    let spell = owners
+        .iter()
+        .map(|o| format!("`{o}::{name}`"))
+        .chain(owners.is_empty().then(|| format!("`{name}`")))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Some(
+        Diagnostic::at(
+            &f.path,
+            t.line,
+            t.col,
+            format!("`{what}` of `{item}` tagged with row `{row}`, but {file} does not list `{item}` in its {cols} column"),
+        )
+        .help(format!(
+            "a tag alone does not trust an item: add {spell} to the row's {cols} cell in {file} (a reviewed trust change) or remove the trusted construct"
+        )),
+    )
 }
 
 #[cfg(test)]
