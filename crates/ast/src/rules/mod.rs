@@ -28,6 +28,7 @@ pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
 pub mod public_surface;
 pub mod quarantined_syntax;
+pub mod repr_c_mirror;
 pub mod require_item_docs;
 pub mod require_main_call;
 pub mod restrict_reveal;
@@ -40,7 +41,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 31] = [
+    let all: [(&'static str, &'static str, crate::Factory); 32] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -187,6 +188,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             heavy_open_spec::ID,
             heavy_open_spec::SUMMARY,
             heavy_open_spec::factory,
+        ),
+        (
+            repr_c_mirror::ID,
+            repr_c_mirror::SUMMARY,
+            repr_c_mirror::factory,
         ),
     ];
     for (id, summary, factory) in all {

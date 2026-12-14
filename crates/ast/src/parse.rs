@@ -359,6 +359,9 @@ pub struct TypeDef {
     pub fields: Vec<StructField>,
     /// Traits named in the item's `#[derive(..)]` attributes (last path segment), in order.
     pub derives: Vec<DeriveInfo>,
+    /// The identifiers inside the item's `#[repr(..)]` attributes (`C`, `align` in
+    /// `#[repr(C, align(8))]`), in order.
+    pub repr: Vec<String>,
     /// The names of the generic parameters when every one is a type parameter; `None` when
     /// the item has a lifetime or a const parameter.
     pub type_params: Option<Vec<String>>,
@@ -1056,6 +1059,19 @@ fn idents_in(ts: TokenStream, out: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// The identifiers inside every `#[repr(..)]` among `attrs`.
+fn repr_idents(attrs: &[verus_syn::Attribute]) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in attrs {
+        if a.path().is_ident("repr")
+            && let verus_syn::Meta::List(l) = &a.meta
+        {
+            idents_in(l.tokens.clone(), &mut out);
+        }
+    }
+    out
 }
 
 fn path_string(p: &verus_syn::Path) -> String {
@@ -1899,6 +1915,7 @@ impl<'ast> Visit<'ast> for Collector {
             single_field,
             fields: struct_fields(&i.fields),
             derives: derives(&i.attrs),
+            repr: repr_idents(&i.attrs),
             type_params: type_params(&i.generics),
             target: None,
             line,
@@ -2047,6 +2064,7 @@ impl<'ast> Visit<'ast> for Collector {
             single_field: None,
             fields: Vec::new(),
             derives: derives(&i.attrs),
+            repr: repr_idents(&i.attrs),
             type_params: type_params(&i.generics),
             target: None,
             line,
@@ -2070,6 +2088,7 @@ impl<'ast> Visit<'ast> for Collector {
             single_field: None,
             fields: Vec::new(),
             derives: Vec::new(),
+            repr: Vec::new(),
             type_params: type_params(&i.generics),
             target: Some(compact(quote_tokens(&i.ty))),
             line,
