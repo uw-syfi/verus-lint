@@ -15,6 +15,7 @@ pub mod forbid_type_pattern;
 pub mod forbid_use_path;
 pub mod ghost_cfg_allowlist;
 pub mod ghost_trait_impl;
+pub mod heavy_open_spec;
 pub mod lint_policy;
 pub mod modes;
 pub mod no_cfg_on_ghost_stmt;
@@ -39,7 +40,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 30] = [
+    let all: [(&'static str, &'static str, crate::Factory); 31] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -181,6 +182,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             forbid_member_or_str::ID,
             forbid_member_or_str::SUMMARY,
             forbid_member_or_str::factory,
+        ),
+        (
+            heavy_open_spec::ID,
+            heavy_open_spec::SUMMARY,
+            heavy_open_spec::factory,
         ),
     ];
     for (id, summary, factory) in all {

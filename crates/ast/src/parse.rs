@@ -113,6 +113,10 @@ pub struct FnInfo {
     pub has_body: bool,
     /// Declared `pub` (a trait method, or a method of a trait impl, counts as public too).
     pub public: bool,
+    /// Declared with visibility exactly `pub` (not `pub(crate)`, not inherited from a trait).
+    pub declared_pub: bool,
+    /// Declared `open` (`open spec fn`; not `open(crate)`, `closed` or unmarked).
+    pub open: bool,
     /// The last identifier of the enclosing `impl`'s self type (`Foo` in `impl<T> Trait for a::Foo<T>`).
     pub impl_self: Option<String>,
     /// The last identifier of the trait an enclosing `impl` implements.
@@ -1595,6 +1599,7 @@ impl Collector {
         }
         let (impl_self, impl_trait) = self.impl_ctx.clone().unwrap_or((None, None));
         let in_trait_impl = impl_trait.is_some();
+        let declared_pub = public && !self.in_trait;
         let public = public || self.in_trait || in_trait_impl;
         self.fn_sites(sig, &params, public, (line, col));
         let (output_tree, output_tracked) = output_facts(&sig.output);
@@ -1603,6 +1608,8 @@ impl Collector {
             output_tree,
             output_tracked,
             public,
+            declared_pub,
+            open: matches!(sig.publish, verus_syn::Publish::Open(_)),
             impl_self,
             impl_trait,
             in_trait: self.in_trait,
