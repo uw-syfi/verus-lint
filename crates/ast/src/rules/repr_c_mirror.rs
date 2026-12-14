@@ -68,7 +68,9 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     for e in &p.structs {
         match e.rsplit_once("::") {
             Some((file, name))
-                if file.ends_with(".rs")
+                if std::path::Path::new(file)
+                    .extension()
+                    .is_some_and(|x| x == "rs")
                     && !name.is_empty()
                     && name.chars().all(|c| c.is_alphanumeric() || c == '_') =>
             {
@@ -327,7 +329,8 @@ mod tests {
         let src = "#[repr(C)]\npub struct Row { a: u32, b: u32, c: u32 }\n\
                    const _: () = assert!(size_of::<Row>() == 12);\n\
                    const _: () = assert!(offset_of!(Row, b) == 4);\n";
-        assert!(run(LISTED, src).is_empty());
+        let d = run(LISTED, src);
+        assert!(d.is_empty(), "{d:#?}");
         let d = run(&format!("{LISTED}\noffsets = true"), src);
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(
