@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.20
+
+- `crate_hygiene` gains `verified_needs_verus`: a crate whose manifest sets
+  `[package.metadata.verus] verify = true` must hold, outside test code, a `verus!` block or an
+  item compiled only for Verus (`#[cfg(verus_keep_ghost)]`, a facade's ghost re-exports). A crate
+  with neither counts as verified while `cargo verus` checks nothing in it; the finding names the
+  crate and its manifest. The planted-control guard `cfg(all(feature = "mutant",
+  not(verus_keep_ghost)))` names the flag only negatively and does not count.
+- `CrateInfo` gains `verified` (the manifest's `[package.metadata.verus] verify = true`).
+
 ## 0.8.19
 
 - `require_witness` gains `assumed` (default none): premises the witness may require instead of
