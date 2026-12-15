@@ -19,6 +19,8 @@ pub struct CrateInfo {
     pub dir: String,
     /// Indices into [`Workspace::files`] of the crate's `.rs` files.
     pub files: Vec<usize>,
+    /// Its manifest sets `[package.metadata.verus] verify = true`: `cargo verus` verifies it.
+    pub verified: bool,
 }
 
 /// Every crate and parsed file, plus the non-Rust files rules read (ledgers).
@@ -70,10 +72,24 @@ fn rel(root: &Path, p: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn package_name(manifest: &Path) -> Option<String> {
+/// A manifest's package name, and whether it sets `[package.metadata.verus] verify = true`.
+fn package(manifest: &Path) -> Option<(String, bool)> {
     let text = std::fs::read_to_string(manifest).ok()?;
     let doc: toml::Table = toml::from_str(&text).ok()?;
-    doc.get("package")?.get("name")?.as_str().map(String::from)
+    Some((
+        doc.get("package")?.get("name")?.as_str()?.to_string(),
+        verified(&doc),
+    ))
+}
+
+/// `[package.metadata.verus] verify = true` in a parsed manifest.
+fn verified(doc: &toml::Table) -> bool {
+    doc.get("package")
+        .and_then(|p| p.get("metadata"))
+        .and_then(|m| m.get("verus"))
+        .and_then(|v| v.get("verify"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
 }
 
 fn walk_rs(dir: &Path, crate_dir: &Path, skip: &[String], out: &mut Vec<PathBuf>) {
@@ -163,7 +179,7 @@ impl Workspace {
         let mut crates: Vec<(CrateInfo, Vec<PathBuf>)> = dirs
             .iter()
             .filter_map(|d| {
-                let name = package_name(&d.join("Cargo.toml"))?;
+                let (name, verified) = package(&d.join("Cargo.toml"))?;
                 let mut files = Vec::new();
                 walk_rs(d, d, skip_dirs, &mut files);
                 Some((
@@ -171,6 +187,7 @@ impl Workspace {
                         name,
                         dir: rel(&root, d),
                         files: Vec::new(),
+                        verified,
                     },
                     files,
                 ))
@@ -233,12 +250,16 @@ impl Workspace {
     pub fn from_memory(files: &[(&str, &str)], test_files: &[String]) -> Result<Self> {
         let tests = globset(test_files)?;
         let mut named: BTreeMap<String, String> = BTreeMap::new();
+        let mut verified_dirs: BTreeSet<String> = BTreeSet::new();
         let mut virtual_files = BTreeMap::new();
         for (p, text) in files {
             if let Some(dir) = p.strip_suffix("Cargo.toml") {
                 let dir = dir.trim_end_matches('/').to_string();
-                let name = toml::from_str::<toml::Table>(text)
-                    .ok()
+                let doc = toml::from_str::<toml::Table>(text).ok();
+                if doc.as_ref().is_some_and(verified) {
+                    verified_dirs.insert(dir.clone());
+                }
+                let name = doc
                     .and_then(|d| d.get("package")?.get("name")?.as_str().map(String::from))
                     .unwrap_or_else(|| dir.replace('/', "-"));
                 named.insert(dir, name);
@@ -281,6 +302,7 @@ impl Workspace {
             .into_iter()
             .map(|(dir, name)| CrateInfo {
                 name,
+                verified: verified_dirs.contains(&dir),
                 dir,
                 files: Vec::new(),
             })
