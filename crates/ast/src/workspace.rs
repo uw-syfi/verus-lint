@@ -19,6 +19,8 @@ pub struct CrateInfo {
     pub dir: String,
     /// Indices into [`Workspace::files`] of the crate's `.rs` files.
     pub files: Vec<usize>,
+    /// Its manifest sets `[package.metadata.verus] verify = true`: `cargo verus` verifies it.
+    pub verified: bool,
 }
 
 /// Every crate and parsed file, plus the non-Rust files rules read (ledgers).
@@ -79,10 +81,60 @@ fn rel(root: &Path, p: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn package_name(manifest: &Path) -> Option<String> {
+/// A manifest's package name, and whether it sets `[package.metadata.verus] verify = true`.
+fn package(manifest: &Path) -> Option<(String, bool)> {
     let text = std::fs::read_to_string(manifest).ok()?;
     let doc: toml::Table = toml::from_str(&text).ok()?;
-    doc.get("package")?.get("name")?.as_str().map(String::from)
+    Some((
+        doc.get("package")?.get("name")?.as_str()?.to_string(),
+        verified(&doc),
+    ))
+}
+
+/// `[package.metadata.verus] verify = true` in a parsed manifest.
+fn verified(doc: &toml::Table) -> bool {
+    doc.get("package")
+        .and_then(|p| p.get("metadata"))
+        .and_then(|m| m.get("verus"))
+        .and_then(|v| v.get("verify"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+}
+
+/// The workspace's crate directories: the root when it is a package, then each `members` glob
+/// match holding a `Cargo.toml` that no `exclude` glob names.
+fn member_dirs(root: &Path, doc: &toml::Table) -> Result<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if doc.contains_key("package") {
+        dirs.push(root.to_path_buf());
+    }
+    let ws = doc.get("workspace");
+    let list = |k: &str| -> Vec<String> {
+        ws.and_then(|w| w.get(k))
+            .and_then(toml::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let excluded = globset(&list("exclude"))?;
+    for m in list("members") {
+        let pat = root.join(&m).to_string_lossy().into_owned();
+        for p in glob::glob(&pat)
+            .with_context(|| format!("bad member glob `{m}`"))?
+            .flatten()
+        {
+            if p.join("Cargo.toml").is_file()
+                && !excluded.is_match(rel(root, &p))
+                && !dirs.contains(&p)
+            {
+                dirs.push(p);
+            }
+        }
+    }
+    Ok(dirs)
 }
 
 fn walk_rs(dir: &Path, crate_dir: &Path, skip: &[String], out: &mut Vec<PathBuf>) {
@@ -139,40 +191,11 @@ impl Workspace {
             .with_context(|| format!("reading {}", manifest.display()))?;
         let doc: toml::Table =
             toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if doc.contains_key("package") {
-            dirs.push(root.clone());
-        }
-        let ws = doc.get("workspace");
-        let list = |k: &str| -> Vec<String> {
-            ws.and_then(|w| w.get(k))
-                .and_then(toml::Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let excluded = globset(&list("exclude"))?;
-        for m in list("members") {
-            let pat = root.join(&m).to_string_lossy().into_owned();
-            for p in glob::glob(&pat)
-                .with_context(|| format!("bad member glob `{m}`"))?
-                .flatten()
-            {
-                if p.join("Cargo.toml").is_file()
-                    && !excluded.is_match(rel(&root, &p))
-                    && !dirs.contains(&p)
-                {
-                    dirs.push(p);
-                }
-            }
-        }
+        let dirs = member_dirs(&root, &doc)?;
         let mut crates: Vec<(CrateInfo, Vec<PathBuf>)> = dirs
             .iter()
             .filter_map(|d| {
-                let name = package_name(&d.join("Cargo.toml"))?;
+                let (name, verified) = package(&d.join("Cargo.toml"))?;
                 let mut files = Vec::new();
                 walk_rs(d, d, skip_dirs, &mut files);
                 Some((
@@ -180,6 +203,7 @@ impl Workspace {
                         name,
                         dir: rel(&root, d),
                         files: Vec::new(),
+                        verified,
                     },
                     files,
                 ))
@@ -243,12 +267,16 @@ impl Workspace {
     pub fn from_memory(files: &[(&str, &str)], test_files: &[String]) -> Result<Self> {
         let tests = globset(test_files)?;
         let mut named: BTreeMap<String, String> = BTreeMap::new();
+        let mut verified_dirs: BTreeSet<String> = BTreeSet::new();
         let mut virtual_files = BTreeMap::new();
         for (p, text) in files {
             if let Some(dir) = p.strip_suffix("Cargo.toml") {
                 let dir = dir.trim_end_matches('/').to_string();
-                let name = toml::from_str::<toml::Table>(text)
-                    .ok()
+                let doc = toml::from_str::<toml::Table>(text).ok();
+                if doc.as_ref().is_some_and(verified) {
+                    verified_dirs.insert(dir.clone());
+                }
+                let name = doc
                     .and_then(|d| d.get("package")?.get("name")?.as_str().map(String::from))
                     .unwrap_or_else(|| dir.replace('/', "-"));
                 named.insert(dir, name);
@@ -291,6 +319,7 @@ impl Workspace {
             .into_iter()
             .map(|(dir, name)| CrateInfo {
                 name,
+                verified: verified_dirs.contains(&dir),
                 dir,
                 files: Vec::new(),
             })

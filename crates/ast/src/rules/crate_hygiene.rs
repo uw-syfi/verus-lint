@@ -18,12 +18,20 @@
 //! test_modules_gated = true          # `mod tests;` needs `#[cfg(test)]`
 //! forbid_verus = true                # no `verus!` and no `proof fn` (a data-only layer)
 //! max_rlimit = 10                    # no `#[verifier::rlimit(N)]` above N (or `infinity`)
+//! verified_needs_verus = true         # a crate with `[package.metadata.verus] verify = true` verifies something
 //! ```
+//!
+//! `verified_needs_verus`: a crate whose manifest sets `[package.metadata.verus] verify = true` must
+//! hold something Verus sees, outside test code: a `verus!` block, or an item compiled only for
+//! Verus (`#[cfg(verus_keep_ghost)]`, such as a facade's ghost re-exports). A crate with neither is
+//! counted as verified while `cargo verus` checks nothing in it, so it is a finding, named by
+//! crate. The planted-control guard `#[cfg(all(feature = "mutant", not(verus_keep_ghost)))]` names
+//! the flag only negatively and does not count.
 
 use crate::diag::Diagnostic;
 use crate::parse::{FnMode, ParsedFile, TokKind};
 use crate::registry::{AstRule, Scope, params};
-use crate::workspace::WorkspaceCtx;
+use crate::workspace::{CrateInfo, WorkspaceCtx};
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -62,6 +70,8 @@ struct Params {
     #[serde(default)]
     forbid_verus: bool,
     max_rlimit: Option<f64>,
+    #[serde(default)]
+    verified_needs_verus: bool,
 }
 
 struct Rule {
@@ -93,6 +103,25 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     }))
 }
 
+/// `f` holds something Verus sees, outside test code (test code too when `in_tests`): a `verus!`
+/// block, or an attribute that names `verus_keep_ghost` other than as `not(verus_keep_ghost)` (an
+/// item compiled only for Verus).
+fn checks_something(f: &ParsedFile, in_tests: bool) -> bool {
+    let judged = |line: u32| in_tests || !f.is_test_line(line);
+    let ghost_only = |a: &str| {
+        a.replace(' ', "")
+            .replace("not(verus_keep_ghost)", "")
+            .contains("verus_keep_ghost")
+    };
+    (in_tests || !f.is_test_file)
+        && (f.macros.iter().any(|m| m.name == "verus" && judged(m.line))
+            || f.attrs.iter().any(|a| {
+                !f.is_test_line(a.line)
+                    && (a.path == "cfg" || a.path == "cfg_attr")
+                    && ghost_only(&a.args)
+            }))
+}
+
 /// The contents of a string literal token (`"..."`, `r#".."#`, `b".."`); `None` for other literals.
 fn string_body(lit: &str) -> Option<&str> {
     let s = lit.trim_start_matches(['b', 'c']);
@@ -110,6 +139,7 @@ impl AstRule for Rule {
         if p.max_crate_lines.is_some()
             || p.max_crate_non_test_lines.is_some()
             || p.forbid_crate_names.is_some()
+            || p.verified_needs_verus
         {
             Scope::Crate
         } else {
@@ -282,8 +312,35 @@ impl Rule {
         }
     }
 
+    /// `verified_needs_verus` for the verified crate `c`, over every file of the crate (the whole
+    /// crate is what `cargo verus` verifies, so `include`, `exclude` and `tests` do not narrow it).
+    /// A crate of test files only (an integration-test crate) is judged on its test code.
+    fn verified_crate(c: &CrateInfo, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let files: Vec<&ParsedFile> = c.files.iter().map(|&i| &ctx.ws.files[i]).collect();
+        let test_crate = files.iter().all(|f| f.is_test_file);
+        if files.iter().any(|f| checks_something(f, test_crate)) {
+            return;
+        }
+        let at = if c.dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{}/Cargo.toml", c.dir)
+        };
+        out.push(
+            Diagnostic::workspace(format!(
+                "{at}: crate `{}` sets [package.metadata.verus] verify = true but has no `verus!` block and no \
+                 `cfg(verus_keep_ghost)` item (Verus checks nothing in it)",
+                c.name
+            ))
+            .help("prove something in it, or set verify = false so its files count as trusted plain Rust"),
+        );
+    }
+
     fn crates(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         for c in ctx.crates() {
+            if self.p.verified_needs_verus && c.verified {
+                Self::verified_crate(c, ctx, out);
+            }
             let mut files = ctx.crate_files(c).peekable();
             if files.peek().is_none() {
                 continue;
@@ -337,6 +394,91 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use crate::check_snippet;
+
+    const VERIFIED: &str = "[package]\nname = \"a\"\n[package.metadata.verus]\nverify = true\n";
+
+    #[test]
+    fn a_verified_crate_verus_never_sees_is_refused() {
+        let cfg = "verified_needs_verus = true";
+        let plain = "pub fn f() -> u8 { 1 }\n";
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", VERIFIED), ("a/src/lib.rs", plain)],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("crate `a` sets [package.metadata.verus] verify = true"),
+            "{d:#?}"
+        );
+        // Verus code only in test code, and the planted-control guard (the flag named only negatively): still
+        // nothing Verus sees.
+        let empty = "#[cfg(all(feature = \"mutant\", not(verus_keep_ghost)))]\n::core::compile_error!(\"x\");\n\
+                     #[cfg(test)]\nmod t {\nverus! {\nfn k() {}\n}\n}\n";
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", VERIFIED), ("a/src/lib.rs", empty)],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+    }
+
+    #[test]
+    fn a_verified_crate_with_verus_code_a_facade_or_an_unverified_crate_passes() {
+        let cfg = "verified_needs_verus = true";
+        let one = "verus! {\npub fn f() -> (r: u8) ensures r == 1 { 1 }\n}\n";
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", VERIFIED), ("a/src/lib.rs", one)],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // A facade: no `verus!` of its own, but ghost re-exports compiled only for Verus.
+        let facade = "pub use b::f;\n#[cfg(verus_keep_ghost)]\npub use b::spec_f;\n";
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", VERIFIED), ("a/src/lib.rs", facade)],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // An integration-test crate (test files only) is judged on its test code: with `verus!` it passes,
+        // without it is refused.
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", VERIFIED), ("a/tests/t.rs", one)],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", VERIFIED), ("a/tests/t.rs", "fn t() {}\n")],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        let unverified = "[package]\nname = \"a\"\n";
+        let plain = "pub fn f() -> u8 { 1 }\n";
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", unverified), ("a/src/lib.rs", plain)],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        let d = check_snippet(
+            "crate_hygiene",
+            "max_file_lines = 100",
+            &[("a/Cargo.toml", VERIFIED), ("a/src/lib.rs", plain)],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "off unless asked: {d:#?}");
+    }
 
     #[test]
     fn rlimit_cap() {
