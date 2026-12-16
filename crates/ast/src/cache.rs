@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Header of every entry, before its 32-byte key.
-const MAGIC: &[u8] = b"verus-lint-ast parse cache 1\n";
+const MAGIC: &[u8] = b"verus-lint-ast parse cache 2\n";
 /// Header of every file-scope findings entry, before its 32-byte key.
 const FINDINGS_MAGIC: &[u8] = b"verus-lint-ast findings cache 1\n";
 

@@ -38,6 +38,15 @@ pub struct Workspace {
     ledgers: Mutex<BTreeMap<String, Option<Arc<Ledger>>>>,
     /// Per file, its [`ParseCache`] key when loaded through one (empty otherwise).
     pub(crate) parse_keys: Vec<[u8; 32]>,
+    /// The `[ast] test_features` (`<crate>/<feature>` or `<feature>`): an item or `mod` gated only
+    /// by them (with or without `test`) is test code ([`Workspace::apply_test_features`]).
+    pub test_features: BTreeSet<String>,
+}
+
+/// Whether feature `x` of the crate named `krate` is in `[ast] test_features`: listed as
+/// `<krate>/<x>`, or as `<x>` for every crate. A file in no crate matches only the bare form.
+fn listed(set: &BTreeSet<String>, krate: Option<&str>, x: &str) -> bool {
+    set.contains(x) || krate.is_some_and(|k| set.contains(&format!("{k}/{x}")))
 }
 
 /// Compile workspace-relative globs: `*` stays inside one directory, `**` crosses them.
@@ -218,6 +227,7 @@ impl Workspace {
             test_files: tests,
             ledgers: Mutex::default(),
             parse_keys,
+            test_features: BTreeSet::new(),
         };
         ws.mark_cfg_test_module_files();
         Ok(ws)
@@ -305,9 +315,46 @@ impl Workspace {
             test_files: tests,
             ledgers: Mutex::default(),
             parse_keys: Vec::new(),
+            test_features: BTreeSet::new(),
         };
         ws.mark_cfg_test_module_files();
         Ok(ws)
+    }
+
+    /// Treat code gated only by these features (each `<crate>/<feature>`, that crate's feature, or
+    /// `<feature>`, the feature of every crate) (`#[cfg(feature = "x")]`, `#[cfg(any(test, feature =
+    /// "x"))]`) as test code: such items join their file's test spans, and a file declared by such a
+    /// `mod` (and every file under its directory) is a test file. Features a build never enables
+    /// outside tests (development-only test support) belong here; listing any other makes its code
+    /// uncounted.
+    pub fn apply_test_features(&mut self, features: &[String]) {
+        self.test_features = features.iter().cloned().collect();
+        if self.test_features.is_empty() {
+            return;
+        }
+        let set = self.test_features.clone();
+        let names: Vec<Option<String>> = self
+            .files
+            .iter()
+            .map(|f| f.crate_index.map(|i| self.crates[i].name.clone()))
+            .collect();
+        for (f, name) in self.files.iter_mut().zip(&names) {
+            let moved: Vec<(u32, u32)> = f
+                .feature_spans
+                .iter()
+                .filter(|(_, _, fs)| fs.iter().all(|x| listed(&set, name.as_deref(), x)))
+                .map(|&(a, b, _)| (a, b))
+                .collect();
+            if moved.is_empty() || f.is_test_file {
+                continue;
+            }
+            f.test_spans.extend(moved);
+            f.test_spans.sort_unstable();
+            f.non_test_lines = f
+                .lines
+                .saturating_sub(crate::parse::span_lines(&f.test_spans));
+        }
+        self.mark_cfg_test_module_files();
     }
 
     /// A file compiled only under `#[cfg(test)] mod name;` is test code as a whole, exactly like a
@@ -349,7 +396,15 @@ impl Workspace {
             } else {
                 join(parent, file.trim_end_matches(".rs"))
             };
-            for m in f.mods.iter().filter(|m| m.external && m.cfg_test) {
+            let name = f.crate_index.map(|i| self.crates[i].name.as_str());
+            let test_mod = |m: &&crate::parse::ModDecl| {
+                m.cfg_test
+                    || (!m.cfg_features.is_empty()
+                        && m.cfg_features
+                            .iter()
+                            .all(|x| listed(&self.test_features, name, x)))
+            };
+            for m in f.mods.iter().filter(|m| m.external).filter(test_mod) {
                 if let Some(p) = &m.path_attr {
                     roots.push(join(parent, p));
                 } else {

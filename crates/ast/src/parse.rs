@@ -606,6 +606,9 @@ pub struct ModDecl {
     pub external: bool,
     /// Carries `#[cfg(test)]`.
     pub cfg_test: bool,
+    /// The features of a `#[cfg(feature = "x")]` or `#[cfg(any(test, feature = "x", ..))]` it carries
+    /// (empty for any other cfg): test code when every one is in `[ast] test_features`.
+    pub cfg_features: Vec<String>,
     /// The value of `#[path = ".."]`, if any.
     pub path_attr: Option<String>,
     /// Lines of the module's own (outer) attributes.
@@ -818,6 +821,10 @@ pub struct ParsedFile {
     pub is_test_file: bool,
     /// Line spans `(first, last)` of `#[cfg(test)]` items.
     pub test_spans: Vec<(u32, u32)>,
+    /// Line spans `(first, last, features)` of items gated by `#[cfg(feature = "x")]` or
+    /// `#[cfg(any(test, feature = "x", ..))]`: test code when every feature is in `[ast] test_features`
+    /// ([`crate::Workspace::apply_test_features`] moves them into `test_spans`).
+    pub feature_spans: Vec<(u32, u32, Vec<String>)>,
     /// Lines in the file.
     pub lines: u32,
     /// Lines outside test code: 0 for a test file, else `lines` minus the lines of `test_spans`.
@@ -1219,6 +1226,54 @@ fn use_paths(tree: &verus_syn::UseTree, prefix: &str, out: &mut Vec<UsePath>) {
         }
         verus_syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_paths(t, prefix, out)),
     }
+}
+
+/// The features of a `#[cfg(feature = "x")]`, or of a `#[cfg(any(..))]` whose every alternative is
+/// `test` or `feature = ".."` and names at least one feature; `None` for any other cfg (or none).
+fn cfg_test_features(attrs: &[verus_syn::Attribute]) -> Option<Vec<String>> {
+    fn feature(ts: &[TokenTree]) -> Option<String> {
+        match ts {
+            [
+                TokenTree::Ident(i),
+                TokenTree::Punct(p),
+                TokenTree::Literal(l),
+            ] if i == "feature" && p.as_char() == '=' => {
+                let s = l.to_string();
+                s.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(String::from)
+            }
+            _ => None,
+        }
+    }
+    attrs.iter().find_map(|a| {
+        if !a.path().is_ident("cfg") {
+            return None;
+        }
+        let verus_syn::Meta::List(l) = &a.meta else {
+            return None;
+        };
+        let ts: Vec<TokenTree> = l.tokens.clone().into_iter().collect();
+        if let Some(f) = feature(&ts) {
+            return Some(vec![f]);
+        }
+        let [TokenTree::Ident(any), TokenTree::Group(g)] = ts.as_slice() else {
+            return None;
+        };
+        if any != "any" {
+            return None;
+        }
+        let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+        let mut out = Vec::new();
+        for alt in inner.split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ',')) {
+            match alt {
+                [] => {}
+                [TokenTree::Ident(i)] if i == "test" => {}
+                _ => out.push(feature(alt)?),
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    })
 }
 
 fn is_cfg_test(attrs: &[verus_syn::Attribute]) -> bool {
@@ -1751,12 +1806,15 @@ impl Collector {
 
     /// Record a `#[cfg(test)]` item from its first attribute to `end` (its last token).
     fn test_item(&mut self, attrs: &[verus_syn::Attribute], end: impl FnOnce() -> Span) {
-        if is_cfg_test(attrs)
-            && let Some(first) = attrs.first()
-        {
+        let Some(first) = attrs.first() else { return };
+        if is_cfg_test(attrs) {
             self.out
                 .test_spans
                 .push((pos(first.pound_token.span).0, end_line(end())));
+        } else if let Some(features) = cfg_test_features(attrs) {
+            self.out
+                .feature_spans
+                .push((pos(first.pound_token.span).0, end_line(end()), features));
         }
     }
 }
@@ -2051,6 +2109,7 @@ impl<'ast> Visit<'ast> for Collector {
             name: i.ident.to_string(),
             external: i.content.is_none(),
             cfg_test: is_cfg_test(&i.attrs),
+            cfg_features: cfg_test_features(&i.attrs).unwrap_or_default(),
             path_attr: path_attr(&i.attrs),
             attr_lines: i.attrs.iter().map(|a| pos(a.pound_token.span).0).collect(),
             line,
@@ -2477,6 +2536,7 @@ impl ParsedFile {
         out.lines = lines;
         out.tokens = tokens;
         out.test_spans.sort_unstable();
+        out.feature_spans.sort_unstable();
         out.fns.sort_by_key(|f| f.line);
         out.mods.sort_by_key(|m| m.line);
         out.attrs.sort_by_key(|a| a.line);
@@ -2532,7 +2592,7 @@ impl ParsedFile {
 }
 
 /// Lines covered by possibly nested or overlapping spans.
-fn span_lines(spans: &[(u32, u32)]) -> u32 {
+pub(crate) fn span_lines(spans: &[(u32, u32)]) -> u32 {
     let mut total = 0;
     let mut cur: Option<(u32, u32)> = None;
     for &(a, b) in spans {
@@ -2589,6 +2649,41 @@ mod tests {
         assert_eq!(f.lines, 11);
         assert_eq!(f.non_test_lines, 7);
         assert!(f.is_test_line(10));
+    }
+
+    /// Items gated by a feature alone, or by `any(test, feature ..)`, are recorded with their
+    /// features; any other cfg (an `all`, a non-feature alternative, `cfg(test)` itself) is not.
+    #[test]
+    fn feature_gated_items_are_recorded_with_their_features() {
+        let src = "#[cfg(feature = \"test-support\")]\npub fn a() {}\n\
+                   #[cfg(any(test, feature = \"test-support\", feature = \"fake\"))]\nfn b() {}\n\
+                   #[cfg(all(test, feature = \"x\"))]\nfn c() {}\n\
+                   #[cfg(any(feature = \"x\", unix))]\nfn d() {}\n\
+                   #[cfg(test)]\nfn e() {}\n\
+                   #[cfg(any(test, feature = \"test-support\"))]\npub mod test_support;\n\
+                   #[cfg(unix)]\nmod plain;\n";
+        let f = ParsedFile::parse("x.rs", src.into(), false);
+        assert_eq!(
+            f.feature_spans,
+            [
+                (1, 2, vec!["test-support".to_string()]),
+                (3, 4, vec!["test-support".to_string(), "fake".to_string()]),
+                (11, 12, vec!["test-support".to_string()]),
+            ]
+        );
+        assert_eq!(f.test_spans, [(9, 10)]);
+        let feats: Vec<(&str, &[String])> = f
+            .mods
+            .iter()
+            .map(|m| (m.name.as_str(), m.cfg_features.as_slice()))
+            .collect();
+        assert_eq!(
+            feats,
+            [
+                ("test_support", &["test-support".to_string()][..]),
+                ("plain", &[][..])
+            ]
+        );
     }
 
     #[test]
