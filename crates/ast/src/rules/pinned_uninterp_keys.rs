@@ -55,8 +55,8 @@ fn default_attrs() -> Vec<String> {
 
 fn default_ints() -> Vec<String> {
     [
-        "nat", "int", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128",
-        "isize",
+        "nat", "int", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+        "i128", "isize",
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -119,7 +119,9 @@ struct Note {
 
 impl Rule {
     fn trusted(&self, f: &FnInfo) -> bool {
-        f.axiom || (f.in_trait && !f.has_body) || f.attrs.iter().any(|a| self.p.attributes.contains(a))
+        f.axiom
+            || (f.in_trait && !f.has_body)
+            || f.attrs.iter().any(|a| self.p.attributes.contains(a))
     }
 
     fn notes(&self, ctx: &WorkspaceCtx<'_>) -> BTreeMap<String, Vec<Note>> {
@@ -156,7 +158,13 @@ impl Rule {
             .collect()
     }
 
-    fn check_origin(&self, name: &str, p: &str, origin: Option<&String>, fns: &BTreeSet<String>) -> Option<String> {
+    fn check_origin(
+        &self,
+        name: &str,
+        p: &str,
+        origin: Option<&String>,
+        fns: &BTreeSet<String>,
+    ) -> Option<String> {
         let Some(o) = origin else {
             return Some(format!(
                 "key `{p}` of `{name}` names no origin (one of: minted by `Item`, content, index, caller-chosen (open: ..))"
@@ -198,7 +206,11 @@ impl AstRule for Rule {
         // The integer-keyed uninterpreted functions of the instance's files: name -> (file, fn).
         let mut keyed: BTreeMap<&str, (&ParsedFile, &FnInfo)> = BTreeMap::new();
         for f in ctx.files() {
-            for func in f.fns.iter().filter(|x| is_uninterp(x) && !f.is_test_line(x.line)) {
+            for func in f
+                .fns
+                .iter()
+                .filter(|x| is_uninterp(x) && !f.is_test_line(x.line))
+            {
                 if func.params.iter().any(|p| ints.contains(p.ty.as_str())) {
                     keyed.entry(func.name.as_str()).or_insert((f, func));
                 }
@@ -215,7 +227,9 @@ impl AstRule for Rule {
                 }
                 for n in called(&func.ensures) {
                     if let Some((k, _)) = keyed.get_key_value(n) {
-                        pinned.entry(k).or_insert_with(|| (f.path.clone(), func.line, func.name.clone()));
+                        pinned
+                            .entry(k)
+                            .or_insert_with(|| (f.path.clone(), func.line, func.name.clone()));
                     }
                 }
             }
@@ -223,7 +237,11 @@ impl AstRule for Rule {
         let notes = self.notes(ctx);
         for (name, (site_file, site_line, site_fn)) in &pinned {
             let (file, func) = keyed[name];
-            let want: Vec<String> = func.params.iter().map(|p| p.name.clone().unwrap_or_else(|| "_".into())).collect();
+            let want: Vec<String> = func
+                .params
+                .iter()
+                .map(|p| p.name.clone().unwrap_or_else(|| "_".into()))
+                .collect();
             let Some(mine) = notes.get(*name) else {
                 out.push(
                     Diagnostic::at(
@@ -247,7 +265,12 @@ impl AstRule for Rule {
                     &mine[1].path,
                     mine[1].line,
                     0,
-                    format!("`{name}` has {} key notes (first at {}:{}): keep one", mine.len(), mine[0].path, mine[0].line),
+                    format!(
+                        "`{name}` has {} key notes (first at {}:{}): keep one",
+                        mine.len(),
+                        mine[0].path,
+                        mine[0].line
+                    ),
                 ));
             }
             let n = &mine[0];
@@ -322,7 +345,10 @@ mod tests {
 
     #[test]
     fn a_minted_key_passes() {
-        let d = run("Key `sent(comm, step)`: comm minted by `open_comm`; step index.", TRUSTED);
+        let d = run(
+            "Key `sent(comm, step)`: comm minted by `open_comm`; step index.",
+            TRUSTED,
+        );
         assert!(d.is_empty(), "{d:#?}");
     }
 
@@ -330,37 +356,76 @@ mod tests {
     fn a_pinned_function_without_a_note_is_refused() {
         let d = run("", TRUSTED);
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].contains("uninterpreted `sent` is pinned by trusted `send`"), "{d:#?}");
+        assert!(
+            d[0].contains("uninterpreted `sent` is pinned by trusted `send`"),
+            "{d:#?}"
+        );
     }
 
     #[test]
     fn a_caller_chosen_key_is_refused_unless_its_fix_is_named() {
-        let d = run("Key `sent(comm, step)`: comm caller-chosen; step index.", TRUSTED);
+        let d = run(
+            "Key `sent(comm, step)`: comm caller-chosen; step index.",
+            TRUSTED,
+        );
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].contains("key `comm` of `sent` is caller-chosen"), "{d:#?}");
-        let d = run("Key `sent(comm, step)`: comm caller-chosen (open: w3, Thu); step index.", TRUSTED);
+        assert!(
+            d[0].contains("key `comm` of `sent` is caller-chosen"),
+            "{d:#?}"
+        );
+        let d = run(
+            "Key `sent(comm, step)`: comm caller-chosen (open: w3, Thu); step index.",
+            TRUSTED,
+        );
         assert!(d.is_empty(), "{d:#?}");
     }
 
     #[test]
     fn missing_unknown_and_unnamed_origins_are_refused() {
-        let d = run("Key `sent(comm, step)`: comm minted by `open_comm`.", TRUSTED);
-        assert!(d.iter().any(|m| m.contains("key `step` of `sent` names no origin")), "{d:#?}");
+        let d = run(
+            "Key `sent(comm, step)`: comm minted by `open_comm`.",
+            TRUSTED,
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.contains("key `step` of `sent` names no origin")),
+            "{d:#?}"
+        );
         let d = run("Key `sent(comm, step)`: comm unique; step index.", TRUSTED);
-        assert!(d.iter().any(|m| m.contains("has origin `unique`")), "{d:#?}");
-        let d = run("Key `sent(comm, step)`: comm minted by `no_such_fn`; step index.", TRUSTED);
-        assert!(d.iter().any(|m| m.contains("names no function of the workspace")), "{d:#?}");
+        assert!(
+            d.iter().any(|m| m.contains("has origin `unique`")),
+            "{d:#?}"
+        );
+        let d = run(
+            "Key `sent(comm, step)`: comm minted by `no_such_fn`; step index.",
+            TRUSTED,
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.contains("names no function of the workspace")),
+            "{d:#?}"
+        );
     }
 
     #[test]
     fn other_parameters_duplicates_and_stale_notes_are_refused() {
         let d = run("Key `sent(step, comm)`: comm index; step index.", TRUSTED);
-        assert!(d.iter().any(|m| m.contains("names (step, comm), its parameters are (comm, step)")), "{d:#?}");
+        assert!(
+            d.iter()
+                .any(|m| m.contains("names (step, comm), its parameters are (comm, step)")),
+            "{d:#?}"
+        );
         let ok = "Key `sent(comm, step)`: comm minted by `open_comm`; step index.";
         let d = run(&format!("{ok}\n{ok}"), TRUSTED);
-        assert!(d.iter().any(|m| m.contains("`sent` has 2 key notes")), "{d:#?}");
+        assert!(
+            d.iter().any(|m| m.contains("`sent` has 2 key notes")),
+            "{d:#?}"
+        );
         let d = run(&format!("{ok}\nKey `blob(b)`: b content."), TRUSTED);
-        assert!(d.iter().any(|m| m.contains("stale key note for `blob`")), "{d:#?}");
+        assert!(
+            d.iter().any(|m| m.contains("stale key note for `blob`")),
+            "{d:#?}"
+        );
     }
 
     #[test]
@@ -369,13 +434,16 @@ mod tests {
         assert!(run("", &verified).is_empty());
         let tr = "verus! {\npub trait Ffi {\n    fn put(&self, comm: u64) -> (r: bool)\n        ensures r ==> sent(comm as nat, 0) == Seq::<u8>::empty();\n}\n}\n";
         assert_eq!(run("", tr).len(), 1);
-        let ax = "verus! {\npub axiom fn ax(c: nat)\n    ensures sent(c, 0) == Seq::<u8>::empty();\n}\n";
+        let ax =
+            "verus! {\npub axiom fn ax(c: nat)\n    ensures sent(c, 0) == Seq::<u8>::empty();\n}\n";
         assert_eq!(run("", ax).len(), 1);
     }
 
     #[test]
     fn test_code_neither_defines_nor_pins() {
-        let t = TRUSTED.replace("verus! {\n", "verus! {\n#[cfg(test)]\nmod t {\n").replace("\n}\n", "\n}\n}\n");
+        let t = TRUSTED
+            .replace("verus! {\n", "verus! {\n#[cfg(test)]\nmod t {\n")
+            .replace("\n}\n", "\n}\n}\n");
         assert!(run("", &t).is_empty(), "{:#?}", run("", &t));
     }
 }
