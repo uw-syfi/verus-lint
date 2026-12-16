@@ -1,0 +1,382 @@
+//! `pinned_uninterp_keys`: every integer key of an uninterpreted function that trusted code pins
+//! names where it comes from.
+//!
+//! An `uninterp spec fn` is one function for the whole program: two calls with equal arguments
+//! are equal. When a trusted declaration pins it to a value (`ensures sent(comm, step) == bytes`),
+//! each integer argument is a key. A key the caller chooses, or one that repeats (two
+//! communicators given one number, two runtimes issuing one registry id), lets a proof carry a
+//! fact pinned for one key holder over to the other. This rule makes each key's origin explicit
+//! in a ledger and refuses a caller-chosen one.
+//!
+//! * The uninterpreted functions read are those in the instance's files (`include`/`exclude`),
+//!   outside test code. One is integer-keyed when a parameter's type is in `int_types` (default
+//!   the primitive integers and `nat`/`int`).
+//! * A trusted declaration is a function, anywhere in the workspace outside test code, carrying
+//!   one of `attributes` (default `verifier::external_body`), an `axiom fn`, or a trait method
+//!   without a body (its `ensures` binds every implementation, the trusted ones too). It pins each
+//!   integer-keyed function its `ensures` calls.
+//! * Each pinned function needs exactly one key note in a `ledger` file (or directory of `.md`
+//!   files): a line
+//!   ``Key `name(p1, p2)`: p1 minted by `Item`; p2 index.``
+//!   naming its parameters in order and, for every integer parameter, one origin: `minted by
+//!   `Item`` (issued once per process and never reused; the last segment of `Item` must name a
+//!   function of the workspace), `content` (the value itself is what is keyed), `index` (a
+//!   position inside the keys before it), or `caller-chosen (open: ..)` (a known defect with its
+//!   fix named; reported as a warning-free note only by the text, never passed silently: without
+//!   `(open: ..)` it is a finding).
+//! * Findings: a pinned function without a note, two notes for one function, a note naming other
+//!   parameters, an integer parameter with no or an unknown origin, `caller-chosen` without
+//!   `(open: ..)`, `minted by` naming no function, and a note for a function nothing trusted pins.
+//!
+//! ```toml
+//! [ast.rules.uninterp-keys]
+//! kind = "pinned_uninterp_keys"
+//! include = ["core/**"]
+//! ledger = "tcb/TRUSTED.d"
+//! ```
+
+use crate::diag::Diagnostic;
+use crate::ledger::logical_lines;
+use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
+use crate::registry::{AstRule, Scope, params};
+use crate::workspace::WorkspaceCtx;
+use anyhow::{Result, anyhow};
+use regex::Regex;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Rule id.
+pub const ID: &str = "pinned_uninterp_keys";
+/// One-line summary.
+pub const SUMMARY: &str = "each integer key of an uninterpreted function trusted code pins has a ledger note naming its origin; a caller-chosen key is refused";
+
+fn default_attrs() -> Vec<String> {
+    vec!["verifier::external_body".into()]
+}
+
+fn default_ints() -> Vec<String> {
+    [
+        "nat", "int", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128",
+        "isize",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    ledger: String,
+    #[serde(default = "default_attrs")]
+    attributes: Vec<String>,
+    #[serde(default = "default_ints")]
+    int_types: Vec<String>,
+}
+
+struct Rule {
+    p: Params,
+    note: Regex,
+    clause: Regex,
+    minted: Regex,
+    open: Regex,
+}
+
+/// Build the rule.
+///
+/// # Errors
+/// Unknown or malformed parameters.
+pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
+    let p: Params = params(ID, t)?;
+    let re = |s: &str| Regex::new(s).map_err(|e| anyhow!("rule `{ID}`: {e}"));
+    Ok(Box::new(Rule {
+        p,
+        note: re(r"^\s*(?:[-*]\s+)?Key\s+`(\w+)\(([^)]*)\)`\s*:\s*(.*)$")?,
+        clause: re(r"^(\w+)\s+(.*)$")?,
+        minted: re(r"^minted by `([\w:]+)`")?,
+        open: re(r"\(open:[^)]+\)")?,
+    }))
+}
+
+/// An uninterpreted function: a `spec fn` with no body outside a trait.
+fn is_uninterp(f: &FnInfo) -> bool {
+    f.mode == FnMode::Spec && !f.has_body && !f.in_trait
+}
+
+/// Each identifier in `toks` immediately followed by `(`.
+fn called(toks: &[Tok]) -> BTreeSet<&str> {
+    toks.windows(2)
+        .filter(|w| w[0].kind == TokKind::Ident && w[1].text == "(")
+        .map(|w| w[0].text.as_str())
+        .collect()
+}
+
+struct Note {
+    path: String,
+    line: u32,
+    params: Vec<String>,
+    rest: String,
+}
+
+impl Rule {
+    fn trusted(&self, f: &FnInfo) -> bool {
+        f.axiom || (f.in_trait && !f.has_body) || f.attrs.iter().any(|a| self.p.attributes.contains(a))
+    }
+
+    fn notes(&self, ctx: &WorkspaceCtx<'_>) -> BTreeMap<String, Vec<Note>> {
+        let mut out: BTreeMap<String, Vec<Note>> = BTreeMap::new();
+        let Some(ledger) = ctx.ledger(&self.p.ledger) else {
+            return out;
+        };
+        for f in &ledger.files {
+            for (line, text) in logical_lines(&f.text) {
+                if let Some(c) = self.note.captures(&text) {
+                    out.entry(c[1].to_string()).or_default().push(Note {
+                        path: f.path.clone(),
+                        line,
+                        params: c[2]
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect(),
+                        rest: c[3].trim().trim_end_matches('.').to_string(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn origins(&self, rest: &str) -> BTreeMap<String, String> {
+        rest.split(';')
+            .filter_map(|part| {
+                let c = self.clause.captures(part.trim())?;
+                Some((c[1].to_string(), c[2].trim().to_string()))
+            })
+            .collect()
+    }
+
+    fn check_origin(&self, name: &str, p: &str, origin: Option<&String>, fns: &BTreeSet<String>) -> Option<String> {
+        let Some(o) = origin else {
+            return Some(format!(
+                "key `{p}` of `{name}` names no origin (one of: minted by `Item`, content, index, caller-chosen (open: ..))"
+            ));
+        };
+        if o.starts_with("content") || o.starts_with("index") {
+            return None;
+        }
+        if o.starts_with("caller-chosen") {
+            return (!self.open.is_match(o)).then(|| {
+                format!(
+                    "key `{p}` of `{name}` is caller-chosen: two callers can give it one value, so a fact pinned for one is derivable for the other"
+                )
+            });
+        }
+        if let Some(c) = self.minted.captures(o) {
+            let last = c[1].rsplit("::").next().unwrap_or_default();
+            return (!fns.contains(last)).then(|| {
+                format!("key `{p}` of `{name}` is `minted by `{}``, which names no function of the workspace", &c[1])
+            });
+        }
+        Some(format!(
+            "key `{p}` of `{name}` has origin `{o}`, not one of: minted by `Item`, content, index, caller-chosen (open: ..)"
+        ))
+    }
+}
+
+impl AstRule for Rule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn scope(&self) -> Scope {
+        Scope::Workspace
+    }
+
+    fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let ints: BTreeSet<&str> = self.p.int_types.iter().map(String::as_str).collect();
+        // The integer-keyed uninterpreted functions of the instance's files: name -> (file, fn).
+        let mut keyed: BTreeMap<&str, (&ParsedFile, &FnInfo)> = BTreeMap::new();
+        for f in ctx.files() {
+            for func in f.fns.iter().filter(|x| is_uninterp(x) && !f.is_test_line(x.line)) {
+                if func.params.iter().any(|p| ints.contains(p.ty.as_str())) {
+                    keyed.entry(func.name.as_str()).or_insert((f, func));
+                }
+            }
+        }
+        // Their trusted pinning sites, over the whole workspace; and every function name.
+        let mut pinned: BTreeMap<&str, (String, u32, String)> = BTreeMap::new();
+        let mut fns: BTreeSet<String> = BTreeSet::new();
+        for f in &ctx.ws.files {
+            for func in &f.fns {
+                fns.insert(func.name.clone());
+                if f.is_test_line(func.line) || !self.trusted(func) {
+                    continue;
+                }
+                for n in called(&func.ensures) {
+                    if let Some((k, _)) = keyed.get_key_value(n) {
+                        pinned.entry(k).or_insert_with(|| (f.path.clone(), func.line, func.name.clone()));
+                    }
+                }
+            }
+        }
+        let notes = self.notes(ctx);
+        for (name, (site_file, site_line, site_fn)) in &pinned {
+            let (file, func) = keyed[name];
+            let want: Vec<String> = func.params.iter().map(|p| p.name.clone().unwrap_or_else(|| "_".into())).collect();
+            let Some(mine) = notes.get(*name) else {
+                out.push(
+                    Diagnostic::at(
+                        &file.path,
+                        func.line,
+                        func.col,
+                        format!(
+                            "uninterpreted `{name}` is pinned by trusted `{site_fn}` ({site_file}:{site_line}) and keyed by integers, but {} has no key note for it",
+                            self.p.ledger
+                        ),
+                    )
+                    .help(format!(
+                        "add `Key `{name}({})`: ..` to the row that pins it, naming each integer key's origin",
+                        want.join(", ")
+                    )),
+                );
+                continue;
+            };
+            if mine.len() > 1 {
+                out.push(Diagnostic::at(
+                    &mine[1].path,
+                    mine[1].line,
+                    0,
+                    format!("`{name}` has {} key notes (first at {}:{}): keep one", mine.len(), mine[0].path, mine[0].line),
+                ));
+            }
+            let n = &mine[0];
+            if n.params != want {
+                out.push(Diagnostic::at(
+                    &n.path,
+                    n.line,
+                    0,
+                    format!(
+                        "the key note of `{name}` names ({}), its parameters are ({})",
+                        n.params.join(", "),
+                        want.join(", ")
+                    ),
+                ));
+                continue;
+            }
+            let og = self.origins(&n.rest);
+            for p in func.params.iter().filter(|p| ints.contains(p.ty.as_str())) {
+                let pn = p.name.clone().unwrap_or_else(|| "_".into());
+                if let Some(msg) = self.check_origin(name, &pn, og.get(&pn), &fns) {
+                    out.push(
+                        Diagnostic::at(&n.path, n.line, 0, msg)
+                            .help("key it by a minted identity, or name the open fix: `caller-chosen (open: owner, date)`"),
+                    );
+                }
+            }
+        }
+        for (name, mine) in &notes {
+            if pinned.contains_key(name.as_str()) {
+                continue;
+            }
+            let why = if keyed.contains_key(name.as_str()) {
+                "no trusted declaration pins it"
+            } else {
+                "it is no integer-keyed uninterpreted function"
+            };
+            out.push(Diagnostic::at(
+                &mine[0].path,
+                mine[0].line,
+                0,
+                format!("stale key note for `{name}`: {why}"),
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::check_snippet;
+
+    const INST: &str = "include = [\"core/**\"]\nledger = \"tcb/TRUSTED.d\"";
+    const SPEC: &str = "verus! {\npub uninterp spec fn sent(comm: nat, step: nat) -> Seq<u8>;\npub uninterp spec fn blob(b: Seq<u8>) -> nat;\n}\n";
+    const TRUSTED: &str = "verus! {\n#[verifier::external_body]\npub fn send(comm: u64, step: u64, b: &[u8]) -> (r: bool)\n    ensures r ==> sent(comm as nat, step as nat) == b@,\n{ true }\npub fn open_comm() -> u64 { 7 }\n}\n";
+    const ROW: &str = "| Row | File |\n| --- | --- |\n| `send` | `core/x/src/lib.rs` |\n";
+
+    fn run(note: &str, trusted: &str) -> Vec<String> {
+        let row = format!("{ROW}\n{note}\n");
+        check_snippet(
+            "pinned_uninterp_keys",
+            INST,
+            &[
+                ("core/spec/src/lib.rs", SPEC),
+                ("core/x/src/lib.rs", trusted),
+                ("tcb/TRUSTED.d/send.md", &row),
+            ],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
+    }
+
+    #[test]
+    fn a_minted_key_passes() {
+        let d = run("Key `sent(comm, step)`: comm minted by `open_comm`; step index.", TRUSTED);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn a_pinned_function_without_a_note_is_refused() {
+        let d = run("", TRUSTED);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].contains("uninterpreted `sent` is pinned by trusted `send`"), "{d:#?}");
+    }
+
+    #[test]
+    fn a_caller_chosen_key_is_refused_unless_its_fix_is_named() {
+        let d = run("Key `sent(comm, step)`: comm caller-chosen; step index.", TRUSTED);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].contains("key `comm` of `sent` is caller-chosen"), "{d:#?}");
+        let d = run("Key `sent(comm, step)`: comm caller-chosen (open: w3, Thu); step index.", TRUSTED);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn missing_unknown_and_unnamed_origins_are_refused() {
+        let d = run("Key `sent(comm, step)`: comm minted by `open_comm`.", TRUSTED);
+        assert!(d.iter().any(|m| m.contains("key `step` of `sent` names no origin")), "{d:#?}");
+        let d = run("Key `sent(comm, step)`: comm unique; step index.", TRUSTED);
+        assert!(d.iter().any(|m| m.contains("has origin `unique`")), "{d:#?}");
+        let d = run("Key `sent(comm, step)`: comm minted by `no_such_fn`; step index.", TRUSTED);
+        assert!(d.iter().any(|m| m.contains("names no function of the workspace")), "{d:#?}");
+    }
+
+    #[test]
+    fn other_parameters_duplicates_and_stale_notes_are_refused() {
+        let d = run("Key `sent(step, comm)`: comm index; step index.", TRUSTED);
+        assert!(d.iter().any(|m| m.contains("names (step, comm), its parameters are (comm, step)")), "{d:#?}");
+        let ok = "Key `sent(comm, step)`: comm minted by `open_comm`; step index.";
+        let d = run(&format!("{ok}\n{ok}"), TRUSTED);
+        assert!(d.iter().any(|m| m.contains("`sent` has 2 key notes")), "{d:#?}");
+        let d = run(&format!("{ok}\nKey `blob(b)`: b content."), TRUSTED);
+        assert!(d.iter().any(|m| m.contains("stale key note for `blob`")), "{d:#?}");
+    }
+
+    #[test]
+    fn axioms_and_bodiless_trait_methods_pin_verified_code_does_not() {
+        let verified = TRUSTED.replace("#[verifier::external_body]\n", "");
+        assert!(run("", &verified).is_empty());
+        let tr = "verus! {\npub trait Ffi {\n    fn put(&self, comm: u64) -> (r: bool)\n        ensures r ==> sent(comm as nat, 0) == Seq::<u8>::empty();\n}\n}\n";
+        assert_eq!(run("", tr).len(), 1);
+        let ax = "verus! {\npub axiom fn ax(c: nat)\n    ensures sent(c, 0) == Seq::<u8>::empty();\n}\n";
+        assert_eq!(run("", ax).len(), 1);
+    }
+
+    #[test]
+    fn test_code_neither_defines_nor_pins() {
+        let t = TRUSTED.replace("verus! {\n", "verus! {\n#[cfg(test)]\nmod t {\n").replace("\n}\n", "\n}\n}\n");
+        assert!(run("", &t).is_empty(), "{:#?}", run("", &t));
+    }
+}

@@ -7,6 +7,7 @@ pub mod attributes;
 pub mod capability_hygiene;
 pub mod crate_hygiene;
 pub mod declared_premises;
+pub mod pinned_uninterp_keys;
 pub mod declared_reads;
 pub mod forbid_item_names;
 pub mod forbid_member_or_str;
@@ -185,6 +186,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             declared_reads::ID,
             declared_reads::SUMMARY,
             declared_reads::factory,
+        ),
+        (
+            pinned_uninterp_keys::ID,
+            pinned_uninterp_keys::SUMMARY,
+            pinned_uninterp_keys::factory,
         ),
         (
             forbid_member_or_str::ID,
