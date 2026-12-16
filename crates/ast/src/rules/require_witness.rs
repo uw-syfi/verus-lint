@@ -188,9 +188,12 @@ fn close_of(t: &[Tok], i: usize) -> Option<usize> {
     None
 }
 
+/// Conjuncts, and clauses that state none.
+type Conjuncts<'a> = (Vec<&'a [Tok]>, Vec<&'a [Tok]>);
+
 /// The top-level conjuncts of a clause list (`requires` or `ensures` tokens), and the clauses
 /// that state no conjunct (a top-level `==>`, `<==`, `<==>`, `||` or `|||`).
-fn conjuncts(t: &[Tok]) -> (Vec<&[Tok]>, Vec<&[Tok]>) {
+fn conjuncts(t: &[Tok]) -> Conjuncts<'_> {
     let mut out = (Vec::new(), Vec::new());
     for c in split_top(t, &[","]) {
         conj_clause(c, &mut out);
@@ -198,7 +201,7 @@ fn conjuncts(t: &[Tok]) -> (Vec<&[Tok]>, Vec<&[Tok]>) {
     out
 }
 
-fn conj_clause<'a>(t: &'a [Tok], out: &mut (Vec<&'a [Tok]>, Vec<&'a [Tok]>)) {
+fn conj_clause<'a>(t: &'a [Tok], out: &mut Conjuncts<'a>) {
     if t.is_empty() {
         return;
     }
@@ -230,20 +233,12 @@ fn conj_clause<'a>(t: &'a [Tok], out: &mut (Vec<&'a [Tok]>, Vec<&'a [Tok]>)) {
 
 /// `t` as a whole call `a::b::name::<..>(args)`: the name and the argument tokens.
 fn call_head(t: &[Tok]) -> Option<(&str, &[Tok])> {
-    let mut i = 0;
-    let mut name = None;
-    loop {
-        let tok = t.get(i)?;
-        if tok.kind != TokKind::Ident {
-            return None;
-        }
-        name = Some(tok.text.as_str());
-        i += 1;
-        if op_at(t, i) == "::" && t.get(i + 2).is_some_and(|n| n.kind == TokKind::Ident) {
-            i += 2;
-            continue;
-        }
-        break;
+    let first = t.first().filter(|x| x.kind == TokKind::Ident)?;
+    let mut name = first.text.as_str();
+    let mut i = 1;
+    while op_at(t, i) == "::" && t.get(i + 2).is_some_and(|n| n.kind == TokKind::Ident) {
+        name = t[i + 2].text.as_str();
+        i += 3;
     }
     let op = op_at(t, i);
     if op == "::<" || (op == "::" && t.get(i + 2).is_some_and(|n| n.is_punct("<"))) {
@@ -261,7 +256,7 @@ fn call_head(t: &[Tok]) -> Option<(&str, &[Tok])> {
     if !t.get(i)?.is_punct("(") || close_of(t, i)? != t.len() - 1 {
         return None;
     }
-    Some((name?, &t[i + 1..t.len() - 1]))
+    Some((name, &t[i + 1..t.len() - 1]))
 }
 
 /// The first identifier of an operand, through leading `(`, `*` and `&`.
@@ -323,7 +318,11 @@ fn find<'a>(ctx: &WorkspaceCtx<'a>, name: &str) -> Result<(&'a ParsedFile, &'a F
 
 impl Rule {
     fn missing(&self, what: &str, name: &str, n: usize) -> Diagnostic {
-        let what = if what == "theorem" { format!("theorem `{name}`") } else { format!("witness `{name}` of theorem `{}`", self.0.theorem) };
+        let what = if what == "theorem" {
+            format!("theorem `{name}`")
+        } else {
+            format!("witness `{name}` of theorem `{}`", self.0.theorem)
+        };
         let msg = if n == 0 {
             format!("{what} is not defined in the included files")
         } else {
@@ -368,71 +367,107 @@ impl Rule {
         names
     }
 
-    fn check_witness(&self, f: &ParsedFile, w: &FnInfo, premises: &[String], out: &mut Vec<Diagnostic>) {
-        let mut bad = |msg: String| {
-            out.push(
-                Diagnostic::at(&f.path, w.line, w.col, format!("witness `{}` of theorem `{}` {msg}", self.0.witness, self.0.theorem))
-                    .help(format!(
-                        "a free, fully checked `proof fn {}() ensures <each premise call>, x != {}()` with x an argument of a premise",
-                        self.0.witness, self.0.distinct_from
-                    )),
-            );
-        };
+    /// Findings about the witness's form: its mode, place, attributes, parameters, `requires`
+    /// and assumed steps.
+    fn form_problems(f: &ParsedFile, w: &FnInfo) -> Vec<String> {
+        let mut bad = Vec::new();
         if w.mode != FnMode::Proof || !w.explicit_mode || w.axiom || !w.in_verus {
-            bad("is not a `proof fn` inside `verus!`".into());
+            bad.push("is not a `proof fn` inside `verus!`".to_string());
         }
         if w.impl_self.is_some() || w.in_trait || w.impl_trait.is_some() {
-            bad("is a method, not a free function".into());
+            bad.push("is a method, not a free function".to_string());
         }
         if !w.has_body {
-            bad("has no body".into());
+            bad.push("has no body".to_string());
         }
         for a in &w.attrs {
-            if a.starts_with("verifier::external") || a == "verifier::assume_specification" || a == "cfg" || a == "cfg_attr" {
-                bad(format!("has attribute `{a}`, so Verus does not check it on every build"));
+            if a.starts_with("verifier::external")
+                || a == "verifier::assume_specification"
+                || a == "cfg"
+                || a == "cfg_attr"
+            {
+                bad.push(format!(
+                    "has attribute `{a}`, so Verus does not check it on every build"
+                ));
             }
         }
         if !w.type_params.is_empty() {
-            bad(format!("has type parameters ({}): a witness is one concrete value", w.type_params.join(", ")));
+            bad.push(format!(
+                "has type parameters ({}): a witness is one concrete value",
+                w.type_params.join(", ")
+            ));
         }
         if !w.params.is_empty() {
-            bad("has parameters: a witness takes nothing it could assume".into());
+            bad.push("has parameters: a witness takes nothing it could assume".to_string());
         }
         if !w.requires.is_empty() {
-            bad(format!("has requires `{}`: a witness assumes nothing", text(&w.requires)));
+            bad.push(format!(
+                "has requires `{}`: a witness assumes nothing",
+                text(&w.requires)
+            ));
         }
         if let Some((a, b)) = w.body_span {
             let body = f.tokens_between(a, b);
             for (k, tok) in body.iter().enumerate() {
-                let call = body.get(k + 1).is_some_and(|n| n.is_punct("(") || n.is_punct("!"));
-                if (tok.is_ident("admit") || tok.is_ident("assume")) && call || tok.is_ident("assume_specification") {
-                    bad(format!("calls `{}` at line {}: an assumed step proves nothing", tok.text, tok.line));
+                let call = body
+                    .get(k + 1)
+                    .is_some_and(|n| n.is_punct("(") || n.is_punct("!"));
+                if ((tok.is_ident("admit") || tok.is_ident("assume")) && call)
+                    || tok.is_ident("assume_specification")
+                {
+                    bad.push(format!(
+                        "calls `{}` at line {}: an assumed step proves nothing",
+                        tok.text, tok.line
+                    ));
                 }
             }
         }
+        bad
+    }
+
+    /// Findings about the witness's `ensures`: each premise a top-level conjunct call, none of a
+    /// value built from `distinct_from`, and a `x != distinct_from()` conjunct with `x` an
+    /// argument of a premise call.
+    fn ensures_problems(&self, w: &FnInfo, premises: &[String]) -> Vec<String> {
+        let mut bad = Vec::new();
         let (conj, _) = conjuncts(&w.ensures);
-        let calls: Vec<(&str, &[Tok])> = conj.iter().filter_map(|c| call_head(c)).collect();
+        let calls: Vec<(&str, &[Tok])> = conj.iter().copied().filter_map(call_head).collect();
         let d = self.0.distinct_from.as_str();
         let is_d = |t: &[Tok]| call_head(t).is_some_and(|(n, a)| n == d && a.is_empty());
         for p in premises {
             match calls.iter().find(|(n, _)| n == p) {
-                None => bad(format!("does not state premise `{p}(..)` as a top-level conjunct of its ensures")),
+                None => bad.push(format!(
+                    "does not state premise `{p}(..)` as a top-level conjunct of its ensures"
+                )),
                 Some((_, args)) if args.iter().any(|t| t.is_ident(d)) => {
-                    bad(format!("states premise `{p}` of a value built from `{d}`"));
+                    bad.push(format!("states premise `{p}` of a value built from `{d}`"));
                 }
                 Some(_) => {}
             }
         }
-        let prem_args: Vec<&[Tok]> = calls.iter().filter(|(n, _)| premises.iter().any(|p| p == n)).map(|(_, a)| *a).collect();
+        let prem_args: Vec<&[Tok]> = calls
+            .iter()
+            .filter(|(n, _)| premises.iter().any(|p| p == n))
+            .map(|(_, a)| *a)
+            .collect();
         let mut distinct = false;
         for c in &conj {
             if let Some((l, r)) = sides(c, "==")
                 && (is_d(l) || is_d(r))
             {
-                bad(format!("states `{}`: the premises are witnessed at `{d}()`", text(c)));
+                bad.push(format!(
+                    "states `{}`: the premises are witnessed at `{d}()`",
+                    text(c)
+                ));
             }
             if let Some((l, r)) = sides(c, "!=") {
-                let other = if is_d(r) { Some(l) } else if is_d(l) { Some(r) } else { None };
+                let other = if is_d(r) {
+                    Some(l)
+                } else if is_d(l) {
+                    Some(r)
+                } else {
+                    None
+                };
                 if let Some(x) = other.and_then(root)
                     && prem_args.iter().any(|a| a.iter().any(|t| t.is_ident(x)))
                 {
@@ -441,9 +476,38 @@ impl Rule {
             }
         }
         if !distinct {
-            bad(format!(
+            bad.push(format!(
                 "does not state `x != {d}()` as a top-level conjunct of its ensures, with x an argument of a premise call"
             ));
+        }
+        bad
+    }
+
+    fn check_witness(
+        &self,
+        f: &ParsedFile,
+        w: &FnInfo,
+        premises: &[String],
+        out: &mut Vec<Diagnostic>,
+    ) {
+        let mut bad = Self::form_problems(f, w);
+        bad.extend(self.ensures_problems(w, premises));
+        for msg in bad {
+            out.push(
+                Diagnostic::at(
+                    &f.path,
+                    w.line,
+                    w.col,
+                    format!(
+                        "witness `{}` of theorem `{}` {msg}",
+                        self.0.witness, self.0.theorem
+                    ),
+                )
+                .help(format!(
+                    "a free, fully checked `proof fn {}() ensures <each premise call>, x != {}()` with x an argument of a premise",
+                    self.0.witness, self.0.distinct_from
+                )),
+            );
         }
     }
 }
@@ -483,7 +547,8 @@ impl AstRule for Rule {
 mod tests {
     use crate::check_snippet;
 
-    const CFG: &str = "theorem = \"served\"\nwitness = \"lemma_witness\"\ndistinct_from = \"exact\"";
+    const CFG: &str =
+        "theorem = \"served\"\nwitness = \"lemma_witness\"\ndistinct_from = \"exact\"";
 
     const THEOREM: &str = "pub proof fn served<S: Rules>(sd: Deploy, recs: Seq<Rec>)\n\
         requires\n    deploy_ok::<S, Q>(sd),\n    &&& all_ranks(recs, sd.world)\n    &&& covered(sd.kset),\n\
@@ -496,59 +561,146 @@ mod tests {
 
     #[test]
     fn concrete_witness_passes() {
-        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures\n        deploy_ok::<Tp2, Req>(sd),\n        all_ranks(seq![r0(), r1()], sd.world) && covered(sd.kset),\n        sd.rho != exact(),\n{ lemma_build() }");
+        let d = run(
+            "proof fn lemma_witness() -> (sd: Deploy)\n    ensures\n        deploy_ok::<Tp2, Req>(sd),\n        all_ranks(seq![r0(), r1()], sd.world) && covered(sd.kset),\n        sd.rho != exact(),\n{ lemma_build() }",
+        );
         assert!(d.is_empty(), "{d:#?}");
-        let d = run("proof fn lemma_witness()\n    ensures exists|sd: Deploy<A, B>| (deploy_ok::<Tp2, Req>(sd) && all_ranks(rs(), sd.world)) && covered(sd.kset) && rel::exact() != sd.d.rho,\n{ lemma_build() }");
+        let d = run(
+            "proof fn lemma_witness()\n    ensures exists|sd: Deploy<A, B>| (deploy_ok::<Tp2, Req>(sd) && all_ranks(rs(), sd.world)) && covered(sd.kset) && rel::exact() != sd.d.rho,\n{ lemma_build() }",
+        );
         assert!(d.is_empty(), "{d:#?}");
     }
 
     #[test]
     fn exact_family_is_refused() {
-        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho == exact(),\n{ lemma_build() }");
-        assert!(d.iter().any(|x| x.message.contains("witnessed at `exact()`")), "{d:#?}");
-        assert!(d.iter().any(|x| x.message.contains("does not state `x != exact()`")), "{d:#?}");
+        let d = run(
+            "proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho == exact(),\n{ lemma_build() }",
+        );
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("witnessed at `exact()`")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("does not state `x != exact()`")),
+            "{d:#?}"
+        );
         // A premise of a value built from the exact family, beside an unrelated distinct fact.
-        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(with(exact())), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{ lemma_build() }");
-        assert!(d.iter().any(|x| x.message.contains("built from `exact`")), "{d:#?}");
+        let d = run(
+            "proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(with(exact())), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{ lemma_build() }",
+        );
+        assert!(
+            d.iter().any(|x| x.message.contains("built from `exact`")),
+            "{d:#?}"
+        );
         // The distinct fact about a value no premise reads.
-        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), other().rho != exact(),\n{ lemma_build() }");
+        let d = run(
+            "proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), other().rho != exact(),\n{ lemma_build() }",
+        );
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].message.contains("does not state `x != exact()`"), "{d:#?}");
+        assert!(
+            d[0].message.contains("does not state `x != exact()`"),
+            "{d:#?}"
+        );
     }
 
     #[test]
     fn trusted_or_assumed_witness_is_refused() {
         let ens = "ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),";
-        let d = run(&format!("#[verifier::external_body]\nproof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ unimplemented!() }}"));
-        assert!(d.iter().any(|x| x.message.contains("verifier::external_body")), "{d:#?}");
-        let d = run(&format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ admit(); }}"));
-        assert!(d.iter().any(|x| x.message.contains("calls `admit`")), "{d:#?}");
-        let d = run(&format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let x = mk(); assume(x.ok()); x }}"));
-        assert!(d.iter().any(|x| x.message.contains("calls `assume`")), "{d:#?}");
-        let d = run(&format!("axiom fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ mk() }}"));
-        assert!(d.iter().any(|x| x.message.contains("not a `proof fn`")), "{d:#?}");
-        let d = run(&format!("proof fn lemma_witness(t: Tok) -> (sd: Deploy)\n    requires t.ok(),\n    {ens}\n{{ mk() }}"));
-        assert!(d.iter().any(|x| x.message.contains("has parameters")), "{d:#?}");
-        assert!(d.iter().any(|x| x.message.contains("has requires")), "{d:#?}");
-        let d = run(&format!("proof fn lemma_witness<B: Bad>() -> (sd: Deploy)\n    {ens}\n{{ B::boom() }}"));
-        assert!(d.iter().any(|x| x.message.contains("type parameters")), "{d:#?}");
+        let d = run(&format!(
+            "#[verifier::external_body]\nproof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ unimplemented!() }}"
+        ));
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("verifier::external_body")),
+            "{d:#?}"
+        );
+        let d = run(&format!(
+            "proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ admit(); }}"
+        ));
+        assert!(
+            d.iter().any(|x| x.message.contains("calls `admit`")),
+            "{d:#?}"
+        );
+        let d = run(&format!(
+            "proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let x = mk(); assume(x.ok()); x }}"
+        ));
+        assert!(
+            d.iter().any(|x| x.message.contains("calls `assume`")),
+            "{d:#?}"
+        );
+        let d = run(&format!(
+            "axiom fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ mk() }}"
+        ));
+        assert!(
+            d.iter().any(|x| x.message.contains("not a `proof fn`")),
+            "{d:#?}"
+        );
+        let d = run(&format!(
+            "proof fn lemma_witness(t: Tok) -> (sd: Deploy)\n    requires t.ok(),\n    {ens}\n{{ mk() }}"
+        ));
+        assert!(
+            d.iter().any(|x| x.message.contains("has parameters")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter().any(|x| x.message.contains("has requires")),
+            "{d:#?}"
+        );
+        let d = run(&format!(
+            "proof fn lemma_witness<B: Bad>() -> (sd: Deploy)\n    {ens}\n{{ B::boom() }}"
+        ));
+        assert!(
+            d.iter().any(|x| x.message.contains("type parameters")),
+            "{d:#?}"
+        );
     }
 
     #[test]
     fn premise_under_an_implication_does_not_count() {
-        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures sd.rho != exact(), sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world) || false, covered(sd.kset),\n{ mk() }");
-        assert!(d.iter().any(|x| x.message.contains("premise `deploy_ok(..)`")), "{d:#?}");
-        assert!(d.iter().any(|x| x.message.contains("premise `all_ranks(..)`")), "{d:#?}");
-        assert!(!d.iter().any(|x| x.message.contains("premise `covered(..)`")), "{d:#?}");
+        let d = run(
+            "proof fn lemma_witness() -> (sd: Deploy)\n    ensures sd.rho != exact(), sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world) || false, covered(sd.kset),\n{ mk() }",
+        );
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("premise `deploy_ok(..)`")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("premise `all_ranks(..)`")),
+            "{d:#?}"
+        );
+        assert!(
+            !d.iter()
+                .any(|x| x.message.contains("premise `covered(..)`")),
+            "{d:#?}"
+        );
     }
 
     #[test]
     fn missing_witness_or_theorem_is_a_finding() {
         let d = run("proof fn lemma_other() ensures true {}");
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].message.contains("witness `lemma_witness` of theorem `served` is not defined"), "{d:#?}");
-        let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", "verus! { proof fn lemma_witness() ensures true {} }")]).unwrap();
-        assert!(d[0].message.contains("theorem `served` is not defined"), "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("witness `lemma_witness` of theorem `served` is not defined"),
+            "{d:#?}"
+        );
+        let d = check_snippet(
+            "require_witness",
+            CFG,
+            &[(
+                "a/src/lib.rs",
+                "verus! { proof fn lemma_witness() ensures true {} }",
+            )],
+        )
+        .unwrap();
+        assert!(
+            d[0].message.contains("theorem `served` is not defined"),
+            "{d:#?}"
+        );
     }
 
     #[test]
@@ -557,6 +709,19 @@ mod tests {
             proof fn lemma_witness() -> (sd: Deploy) ensures deploy_ok(sd), sd.rho != exact(), { mk() }\n}\n";
         let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", src)]).unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].message.contains("requires conjunct `sd.rho==exact()` is not a call"), "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("requires conjunct `sd.rho==exact()` is not a call"),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn implication_in_theorem_requires_is_a_finding() {
+        let src = "verus! {\npub proof fn served(sd: Deploy)\n    requires deploy_ok(sd), sd.big() ==> covered(sd),\n{}\n\
+            proof fn lemma_witness() -> (sd: Deploy) ensures deploy_ok(sd), sd.rho != exact(), { mk() }\n}\n";
+        let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", src)]).unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("has a top-level `==>`"), "{d:#?}");
     }
 }
