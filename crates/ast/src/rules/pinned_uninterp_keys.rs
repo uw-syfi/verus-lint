@@ -16,13 +16,16 @@
 //!   without a body (its `ensures` binds every implementation, the trusted ones too). It pins each
 //!   integer-keyed function its `ensures` calls.
 //! * Each pinned function needs exactly one key note in a `ledger` file (or directory of `.md`
-//!   files): a line
-//!   ``Key `name(p1, p2)`: p1 minted by `Item`; p2 index.``
-//!   naming its parameters in order and, for every integer parameter, one origin: `minted by
-//!   `Item`` (issued once per process and never reused; the last segment of `Item` must name a
-//!   function of the workspace), `content` (the value itself is what is keyed), `index` (a
-//!   position inside the keys before it), or `caller-chosen (open: ..)` (a known defect whose fix
-//!   the note names, so it stays visible in the ledger; without `(open: ..)` it is a finding).
+//!   files), one line naming its parameters in order and, for every integer parameter, one
+//!   origin: `minted by` an item (issued once per process and never reused; the item's last path
+//!   segment must name a function of the workspace), `content` (the value itself is what is
+//!   keyed), `index` (a position inside the keys before it), or `caller-chosen (open: ..)` (a
+//!   known defect whose fix the note names, so it stays visible; without `(open: ..)` it is a
+//!   finding). For example:
+//!
+//!   ```text
+//!   Key `name(p1, p2)`: p1 minted by `Item`; p2 index.
+//!   ```
 //! * Findings: a pinned function without a note, two notes for one function, a note naming other
 //!   parameters, an integer parameter with no or an unknown origin, `caller-chosen` without
 //!   `(open: ..)`, `minted by` naming no function, and a note for a function nothing trusted pins.
@@ -203,100 +206,11 @@ impl AstRule for Rule {
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let ints: BTreeSet<&str> = self.p.int_types.iter().map(String::as_str).collect();
-        // The integer-keyed uninterpreted functions of the instance's files: name -> (file, fn).
-        let mut keyed: BTreeMap<&str, (&ParsedFile, &FnInfo)> = BTreeMap::new();
-        for f in ctx.files() {
-            for func in f
-                .fns
-                .iter()
-                .filter(|x| is_uninterp(x) && !f.is_test_line(x.line))
-            {
-                if func.params.iter().any(|p| ints.contains(p.ty.as_str())) {
-                    keyed.entry(func.name.as_str()).or_insert((f, func));
-                }
-            }
-        }
-        // Their trusted pinning sites, over the whole workspace; and every function name.
-        let mut pinned: BTreeMap<&str, (String, u32, String)> = BTreeMap::new();
-        let mut fns: BTreeSet<String> = BTreeSet::new();
-        for f in &ctx.ws.files {
-            for func in &f.fns {
-                fns.insert(func.name.clone());
-                if f.is_test_line(func.line) || !self.trusted(func) {
-                    continue;
-                }
-                for n in called(&func.ensures) {
-                    if let Some((k, _)) = keyed.get_key_value(n) {
-                        pinned
-                            .entry(k)
-                            .or_insert_with(|| (f.path.clone(), func.line, func.name.clone()));
-                    }
-                }
-            }
-        }
+        let keyed = keyed(ctx, &ints);
+        let (pinned, fns) = self.pinned(ctx, &keyed);
         let notes = self.notes(ctx);
-        for (name, (site_file, site_line, site_fn)) in &pinned {
-            let (file, func) = keyed[name];
-            let want: Vec<String> = func
-                .params
-                .iter()
-                .map(|p| p.name.clone().unwrap_or_else(|| "_".into()))
-                .collect();
-            let Some(mine) = notes.get(*name) else {
-                out.push(
-                    Diagnostic::at(
-                        &file.path,
-                        func.line,
-                        func.col,
-                        format!(
-                            "uninterpreted `{name}` is pinned by trusted `{site_fn}` ({site_file}:{site_line}) and keyed by integers, but {} has no key note for it",
-                            self.p.ledger
-                        ),
-                    )
-                    .help(format!(
-                        "add `Key `{name}({})`: ..` to the row that pins it, naming each integer key's origin",
-                        want.join(", ")
-                    )),
-                );
-                continue;
-            };
-            if mine.len() > 1 {
-                out.push(Diagnostic::at(
-                    &mine[1].path,
-                    mine[1].line,
-                    0,
-                    format!(
-                        "`{name}` has {} key notes (first at {}:{}): keep one",
-                        mine.len(),
-                        mine[0].path,
-                        mine[0].line
-                    ),
-                ));
-            }
-            let n = &mine[0];
-            if n.params != want {
-                out.push(Diagnostic::at(
-                    &n.path,
-                    n.line,
-                    0,
-                    format!(
-                        "the key note of `{name}` names ({}), its parameters are ({})",
-                        n.params.join(", "),
-                        want.join(", ")
-                    ),
-                ));
-                continue;
-            }
-            let og = self.origins(&n.rest);
-            for p in func.params.iter().filter(|p| ints.contains(p.ty.as_str())) {
-                let pn = p.name.clone().unwrap_or_else(|| "_".into());
-                if let Some(msg) = self.check_origin(name, &pn, og.get(&pn), &fns) {
-                    out.push(
-                        Diagnostic::at(&n.path, n.line, 0, msg)
-                            .help("key it by a minted identity, or name the open fix: `caller-chosen (open: owner, date)`"),
-                    );
-                }
-            }
+        for (name, site) in &pinned {
+            self.check_one(name, keyed[name], site, notes.get(*name), &ints, &fns, out);
         }
         for (name, mine) in &notes {
             if pinned.contains_key(name.as_str()) {
@@ -313,6 +227,133 @@ impl AstRule for Rule {
                 0,
                 format!("stale key note for `{name}`: {why}"),
             ));
+        }
+    }
+}
+
+/// The integer-keyed uninterpreted functions of the instance's files: name -> (file, fn).
+fn keyed<'a>(
+    ctx: &WorkspaceCtx<'a>,
+    ints: &BTreeSet<&str>,
+) -> BTreeMap<&'a str, (&'a ParsedFile, &'a FnInfo)> {
+    let mut keyed = BTreeMap::new();
+    for f in ctx.files() {
+        for func in f
+            .fns
+            .iter()
+            .filter(|x| is_uninterp(x) && !f.is_test_line(x.line))
+        {
+            if func.params.iter().any(|p| ints.contains(p.ty.as_str())) {
+                keyed.entry(func.name.as_str()).or_insert((f, func));
+            }
+        }
+    }
+    keyed
+}
+
+/// A trusted pinning site: file, line, function.
+type Site = (String, u32, String);
+
+impl Rule {
+    /// Each keyed function's first trusted pinning site over the whole workspace, and every
+    /// function name of the workspace.
+    fn pinned<'k>(
+        &self,
+        ctx: &WorkspaceCtx<'_>,
+        keyed: &BTreeMap<&'k str, (&ParsedFile, &FnInfo)>,
+    ) -> (BTreeMap<&'k str, Site>, BTreeSet<String>) {
+        let mut pinned = BTreeMap::new();
+        let mut fns = BTreeSet::new();
+        for f in &ctx.ws.files {
+            for func in &f.fns {
+                fns.insert(func.name.clone());
+                if f.is_test_line(func.line) || !self.trusted(func) {
+                    continue;
+                }
+                for n in called(&func.ensures) {
+                    if let Some((k, _)) = keyed.get_key_value(n) {
+                        pinned
+                            .entry(*k)
+                            .or_insert_with(|| (f.path.clone(), func.line, func.name.clone()));
+                    }
+                }
+            }
+        }
+        (pinned, fns)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per fact the check reads"
+    )]
+    fn check_one(
+        &self,
+        name: &str,
+        (file, func): (&ParsedFile, &FnInfo),
+        (site_file, site_line, site_fn): &Site,
+        notes: Option<&Vec<Note>>,
+        ints: &BTreeSet<&str>,
+        fns: &BTreeSet<String>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        let want: Vec<String> = func
+            .params
+            .iter()
+            .map(|p| p.name.clone().unwrap_or_else(|| "_".into()))
+            .collect();
+        let Some(mine) = notes else {
+            out.push(
+                Diagnostic::at(
+                    &file.path,
+                    func.line,
+                    func.col,
+                    format!(
+                        "uninterpreted `{name}` is pinned by trusted `{site_fn}` ({site_file}:{site_line}) and keyed by integers, but {} has no key note for it",
+                        self.p.ledger
+                    ),
+                )
+                .help(format!(
+                    "add `Key `{name}({})`: ..` to the row that pins it, naming each integer key's origin",
+                    want.join(", ")
+                )),
+            );
+            return;
+        };
+        if mine.len() > 1 {
+            out.push(Diagnostic::at(
+                &mine[1].path,
+                mine[1].line,
+                0,
+                format!(
+                    "`{name}` has {} key notes (first at {}:{}): keep one",
+                    mine.len(),
+                    mine[0].path,
+                    mine[0].line
+                ),
+            ));
+        }
+        let n = &mine[0];
+        if n.params != want {
+            out.push(Diagnostic::at(
+                &n.path,
+                n.line,
+                0,
+                format!(
+                    "the key note of `{name}` names ({}), its parameters are ({})",
+                    n.params.join(", "),
+                    want.join(", ")
+                ),
+            ));
+            return;
+        }
+        let og = self.origins(&n.rest);
+        for p in func.params.iter().filter(|p| ints.contains(p.ty.as_str())) {
+            let pn = p.name.clone().unwrap_or_else(|| "_".into());
+            if let Some(msg) = self.check_origin(name, &pn, og.get(&pn), fns) {
+                out.push(Diagnostic::at(&n.path, n.line, 0, msg).help(
+                    "key it by a minted identity, or name the open fix: `caller-chosen (open: owner, date)`",
+                ));
+            }
         }
     }
 }
