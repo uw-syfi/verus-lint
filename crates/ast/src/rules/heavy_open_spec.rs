@@ -224,7 +224,8 @@ mod tests {
     #[test]
     fn open_crate_is_judged_only_when_asked() {
         let src = "verus! {\npub open(crate) spec fn all_pos(s: Seq<int>) -> bool {\n    forall|i: int| 0 <= i < s.len() ==> s[i] > 0\n}\n}\n";
-        assert!(run("", src).is_empty());
+        let off = run("", src);
+        assert_eq!(off.len(), 0, "{off:#?}");
         let d = run("open_crate = true", src);
         assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(
@@ -233,7 +234,8 @@ mod tests {
         );
         // A closed one stays out either way.
         let closed = src.replace("open(crate)", "closed");
-        assert!(run("open_crate = true", &closed).is_empty());
+        let kept = run("open_crate = true", &closed);
+        assert_eq!(kept.len(), 0, "{kept:#?}");
     }
 
     #[test]
