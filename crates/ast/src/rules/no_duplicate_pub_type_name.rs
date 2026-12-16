@@ -5,6 +5,8 @@
 //! cannot tell which one a signature means.
 //!
 //! * `allow`: names that may repeat (`Error`, `Config`).
+//! * `traits`: also count `pub trait` definitions (default `false`), so a trait cannot take the name of a type
+//!   or another trait defined in another crate (one name, one meaning, whatever the kind of item).
 //! * `reserved`: name globs (`Planted*`) that no `pub struct`, `enum`, `type`, `trait` or
 //!   top-level `union` may take, even in one crate: names kept free for code that a lint's own
 //!   negative controls plant into a copy of the workspace, so a real type can never collide
@@ -15,6 +17,7 @@
 //! kind = "no_duplicate_pub_type_name"
 //! allow = ["Error"]
 //! reserved = ["Planted*"]
+//! traits = true
 //! ```
 
 use crate::diag::Diagnostic;
@@ -38,6 +41,8 @@ struct Params {
     allow: Vec<String>,
     #[serde(default)]
     reserved: Vec<String>,
+    #[serde(default)]
+    traits: bool,
 }
 
 struct Rule {
@@ -119,21 +124,22 @@ impl AstRule for Rule {
         let mut defs: BTreeMap<&str, Vec<Site<'_>>> = BTreeMap::new();
         for f in ctx.files() {
             let Some(c) = ctx.crate_of(f) else { continue };
-            for t in f
+            let types = f
                 .types
                 .iter()
-                .filter(|t| t.public && !f.is_test_line(t.line))
-            {
-                if self.p.allow.iter().any(|a| a == &t.name) {
+                .map(|t| (t.kind.keyword(), &t.name, t.public, t.line, t.col));
+            let traits = f
+                .items
+                .iter()
+                .filter(|i| self.p.traits && i.kind == ItemKind::Trait)
+                .map(|i| ("trait", &i.name, i.public, i.line, i.col));
+            for (kw, name, public, line, col) in types.chain(traits) {
+                if !public || f.is_test_line(line) || self.p.allow.iter().any(|a| a == name) {
                     continue;
                 }
-                defs.entry(&t.name).or_default().push((
-                    &c.name,
-                    &f.path,
-                    t.kind.keyword(),
-                    t.line,
-                    t.col,
-                ));
+                defs.entry(name)
+                    .or_default()
+                    .push((&c.name, &f.path, kw, line, col));
             }
         }
         self.check_reserved(ctx, out);
@@ -187,6 +193,50 @@ mod tests {
             "{d:#?}"
         );
         assert!(d[0].message.contains("also defined in b"), "{d:#?}");
+    }
+
+    /// With `traits = true` a public trait counts like a type: a trait named like a (ghost) struct of another
+    /// crate is reported at both definitions; without it (the default) traits are not counted. A private trait and a
+    /// trait in test code never count.
+    #[test]
+    fn traits_count_when_enabled() {
+        let files = [
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            (
+                "a/src/lib.rs",
+                "verus! {\npub ghost struct ByteSpan { pub base: int }\n}\npub struct Clean;\n",
+            ),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            (
+                "b/src/lib.rs",
+                "pub trait ByteSpan {}\ntrait Clean {}\n#[cfg(test)]\nmod tests { pub trait Other {} }\n",
+            ),
+            ("c/Cargo.toml", "[package]\nname = \"c\"\n"),
+            ("c/src/lib.rs", "pub trait Other {}\npub trait Shared {}\n"),
+            ("d/Cargo.toml", "[package]\nname = \"d\"\n"),
+            ("d/src/lib.rs", "pub trait Shared {}\n"),
+        ];
+        let d = check_snippet("no_duplicate_pub_type_name", "traits = true", &files).unwrap();
+        let mut got: Vec<_> = d
+            .iter()
+            .map(|d| (d.file.clone().unwrap(), d.line))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("a/src/lib.rs".to_string(), 2),
+                ("b/src/lib.rs".to_string(), 1),
+                ("c/src/lib.rs".to_string(), 2),
+                ("d/src/lib.rs".to_string(), 1)
+            ],
+            "{d:#?}"
+        );
+        let off = check_snippet("no_duplicate_pub_type_name", "", &files).unwrap();
+        assert!(
+            off.is_empty(),
+            "traits are not counted by default: {off:#?}"
+        );
     }
 
     #[test]

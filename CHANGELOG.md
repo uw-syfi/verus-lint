@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.22
+
+- `no_duplicate_pub_type_name` takes `traits` (default `false`): when set, a `pub trait` counts like a `pub
+  struct`/`enum`/`type`, so a trait cannot share a name with a type or trait of another crate (Verus `ghost`
+  structs were already counted as structs). Off by default, so existing configs report nothing new.
+
 ## 0.8.21
 
 - New rule `forbid_item_names`: functions whose name matches a glob (`fns = [{ name = "lemma_*_def",
