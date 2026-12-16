@@ -21,9 +21,8 @@
 //!   naming its parameters in order and, for every integer parameter, one origin: `minted by
 //!   `Item`` (issued once per process and never reused; the last segment of `Item` must name a
 //!   function of the workspace), `content` (the value itself is what is keyed), `index` (a
-//!   position inside the keys before it), or `caller-chosen (open: ..)` (a known defect with its
-//!   fix named; reported as a warning-free note only by the text, never passed silently: without
-//!   `(open: ..)` it is a finding).
+//!   position inside the keys before it), or `caller-chosen (open: ..)` (a known defect whose fix
+//!   the note names, so it stays visible in the ledger; without `(open: ..)` it is a finding).
 //! * Findings: a pinned function without a note, two notes for one function, a note naming other
 //!   parameters, an integer parameter with no or an unknown origin, `caller-chosen` without
 //!   `(open: ..)`, `minted by` naming no function, and a note for a function nothing trusted pins.
