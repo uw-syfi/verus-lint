@@ -10,6 +10,11 @@
 //!   no parameters and no `requires` (each of these could hide an unsatisfiable premise), no
 //!   `external*` or `cfg`/`cfg_attr` attribute, and no `admit(..)`, `assume(..)` or
 //!   `assume_specification` in its body.
+//! * `assumed` (default none): premises the witness may require instead of stating: named facts
+//!   no proof can discharge but the release discloses (a fact about mathematics, such as the
+//!   exponential's, that the verifier cannot define). Each conjunct of the witness's `requires`
+//!   must then be a call to one of these names; any other `requires` conjunct, or a clause with a
+//!   top-level `==>` or `||`, is still a finding. An assumed name is not asked of the `ensures`.
 //! * Its `ensures` states each premise as a top-level conjunct: a call `p(..)` (any path, any
 //!   turbofish) for every conjunct of the theorem's `requires` and every name in `premises`.
 //!   Conjuncts split at `,`, `&&` and `&&&`, through parentheses and into the body of an
@@ -55,6 +60,8 @@ struct Params {
     distinct_from: String,
     #[serde(default)]
     premises: Vec<String>,
+    #[serde(default)]
+    assumed: Vec<String>,
 }
 
 struct Rule(Params);
@@ -362,6 +369,7 @@ impl Rule {
             );
         }
         names.extend(self.0.premises.iter().cloned());
+        names.retain(|n| !self.0.assumed.contains(n));
         names.sort();
         names.dedup();
         names
@@ -369,7 +377,7 @@ impl Rule {
 
     /// Findings about the witness's form: its mode, place, attributes, parameters, `requires`
     /// and assumed steps.
-    fn form_problems(f: &ParsedFile, w: &FnInfo) -> Vec<String> {
+    fn form_problems(&self, f: &ParsedFile, w: &FnInfo) -> Vec<String> {
         let mut bad = Vec::new();
         if w.mode != FnMode::Proof || !w.explicit_mode || w.axiom || !w.in_verus {
             bad.push("is not a `proof fn` inside `verus!`".to_string());
@@ -401,10 +409,21 @@ impl Rule {
             bad.push("has parameters: a witness takes nothing it could assume".to_string());
         }
         if !w.requires.is_empty() {
-            bad.push(format!(
-                "has requires `{}`: a witness assumes nothing",
-                text(&w.requires)
-            ));
+            let (conj, opaque) = conjuncts(&w.requires);
+            let unlisted = conj.iter().any(|c| {
+                !call_head(c).is_some_and(|(n, _)| self.0.assumed.iter().any(|a| a == n))
+            });
+            if unlisted || !opaque.is_empty() {
+                let allowed = if self.0.assumed.is_empty() {
+                    String::new()
+                } else {
+                    format!(" but the rule's `assumed` ({})", self.0.assumed.join(", "))
+                };
+                bad.push(format!(
+                    "has requires `{}`: a witness assumes nothing{allowed}",
+                    text(&w.requires)
+                ));
+            }
         }
         if let Some((a, b)) = w.body_span {
             let body = f.tokens_between(a, b);
@@ -490,7 +509,7 @@ impl Rule {
         premises: &[String],
         out: &mut Vec<Diagnostic>,
     ) {
-        let mut bad = Self::form_problems(f, w);
+        let mut bad = self.form_problems(f, w);
         bad.extend(self.ensures_problems(w, premises));
         for msg in bad {
             out.push(
@@ -655,6 +674,34 @@ mod tests {
             d.iter().any(|x| x.message.contains("type parameters")),
             "{d:#?}"
         );
+    }
+
+    #[test]
+    fn assumed_premise_may_be_required() {
+        let cfg = format!("{CFG}\nassumed = [\"exp_facts\"]");
+        let theorem = "pub proof fn served(sd: Deploy)\n    requires exp_facts(), deploy_ok(sd),\n{}\n";
+        let ok = format!(
+            "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires exp_facts(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
+        );
+        let d = check_snippet("require_witness", &cfg, &[("a/src/lib.rs", &ok)]).unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // Without the `assumed` entry the same witness is refused.
+        let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", &ok)]).unwrap();
+        assert!(d.iter().any(|x| x.message.contains("has requires")), "{d:#?}");
+        // Any other requires conjunct is still refused.
+        let other = format!(
+            "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires exp_facts(), sd.ok(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
+        );
+        let d = check_snippet("require_witness", &cfg, &[("a/src/lib.rs", &other)]).unwrap();
+        assert!(
+            d.iter().any(|x| x.message.contains("has requires") && x.message.contains("but the rule's `assumed` (exp_facts)")),
+            "{d:#?}"
+        );
+        let other = format!(
+            "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires lowering_laws(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
+        );
+        let d = check_snippet("require_witness", &cfg, &[("a/src/lib.rs", &other)]).unwrap();
+        assert!(d.iter().any(|x| x.message.contains("has requires")), "{d:#?}");
     }
 
     #[test]
