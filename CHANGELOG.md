@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.21
+
+- New rule `forbid_item_names`: functions whose name matches a glob (`fns = [{ name = "lemma_*_def",
+  broadcast = true }]`, optionally only `broadcast` ones) and `broadcast use` items whose path's last
+  segment matches a glob (`broadcast_uses = [{ path = "group_*_defs", module_scope = true }]`,
+  optionally only outside a function body). Each message starts with a stable per-item key
+  (`<file>::<fn>`, `<file>::broadcast use <path>`), so a diff-scoped run matches findings per item.
+- `heavy_open_spec` gains `open_crate = true`: also judge `pub open(crate) spec fn` (its body
+  unfolds in every proof of its crate). Default off.
+- `FnInfo` gains `open_crate` and `broadcast`; `ParsedFile` gains `broadcast_use_items`
+  (`BroadcastUseInfo`: line, column, paths, whether inside a function body).
+
 ## 0.8.20
 
 - `crate_hygiene` gains `verified_needs_verus`: a crate whose manifest sets
