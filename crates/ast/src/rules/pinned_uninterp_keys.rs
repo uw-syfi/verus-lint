@@ -100,9 +100,25 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     }))
 }
 
-/// An uninterpreted function: a `spec fn` with no body outside a trait.
-fn is_uninterp(f: &FnInfo) -> bool {
-    f.mode == FnMode::Spec && !f.has_body && !f.in_trait
+/// An uninterpreted function: a `spec fn` declared `uninterp` (a free function, or a method of an
+/// inherent impl, whose parsed body is empty), found by the keyword among the tokens of its
+/// declaration before the name.
+fn is_uninterp(f: &ParsedFile, func: &FnInfo) -> bool {
+    if func.mode != FnMode::Spec || func.in_trait {
+        return false;
+    }
+    let Some(i) = f
+        .tokens
+        .iter()
+        .position(|t| t.line == func.line && t.col == func.col && t.text == func.name)
+    else {
+        return false;
+    };
+    f.tokens[..i]
+        .iter()
+        .rev()
+        .take_while(|t| !matches!(t.text.as_str(), ";" | "{" | "}"))
+        .any(|t| t.text == "uninterp")
 }
 
 /// Each identifier in `toks` immediately followed by `(`.
@@ -478,6 +494,28 @@ mod tests {
         let ax =
             "verus! {\npub axiom fn ax(c: nat)\n    ensures sent(c, 0) == Seq::<u8>::empty();\n}\n";
         assert_eq!(run("", ax).len(), 1);
+    }
+
+    #[test]
+    fn an_uninterp_method_of_an_impl_is_keyed() {
+        let spec = "verus! {\npub struct B { x: u8 }\nimpl B {\n    pub uninterp spec fn byte(&self, i: int) -> u8;\n    pub open spec fn plain(&self, i: int) -> u8 { 0 }\n}\n}\n";
+        let tr = "verus! {\n#[verifier::external_body]\npub fn mk() -> (b: B)\n    ensures b.byte(0) == 0 && b.plain(0) == 0,\n{ B { x: 0 } }\n}\n";
+        let d = check_snippet(
+            "pinned_uninterp_keys",
+            INST,
+            &[
+                ("core/b/src/lib.rs", spec),
+                ("core/x/src/lib.rs", tr),
+                ("tcb/TRUSTED.d/send.md", ROW),
+            ],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("uninterpreted `byte` is pinned by trusted `mk`"),
+            "{d:#?}"
+        );
     }
 
     #[test]
