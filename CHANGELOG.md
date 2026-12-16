@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.24
+
+- New rule `pinned_uninterp_keys` (workspace): an `uninterp spec fn` of the instance's files with a parameter whose
+  type is in `int_types` (default the primitive integers, `nat` and `int`) that a trusted declaration's `ensures`
+  calls (a function with one of `attributes`, default `verifier::external_body`; an `axiom fn`; a trait method with
+  no body), outside test code, needs exactly one key note in `ledger`: a line ``Key `f(p1, ..)`: p1 minted by
+  `Item`; p2 index.`` naming its parameters in order and, for each integer one, its origin (`minted by `Item``,
+  whose last segment names a function of the workspace; `content`; `index`; `caller-chosen (open: ..)`). A missing,
+  duplicate, mismatched or stale note, an integer parameter with no or an unknown origin, `caller-chosen` without
+  `(open: ..)` and `minted by` naming no function are findings.
+
 ## 0.8.23
 
 - `quarantined_syntax` takes `allow = [{ file, item }]`: a `patterns` finding inside the function `item`
