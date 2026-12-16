@@ -4,6 +4,10 @@
 //! * `patterns`: token patterns anywhere in code (`choose|`, `nonlinear_arith`, `integer_ring`).
 //! * `spec_signature_types`: types that may not appear in a `spec fn` signature (`Seq<u8>`:
 //!   raw bytes stay at the byte boundary).
+//! * `allow`: per-item exceptions, `[{ file = "a/src/x.rs", item = "f" }]`: a `patterns` finding
+//!   inside the function `item` of `file` (the innermost function whose lines hold it; a method is
+//!   `Type::name` or its bare name) is kept out. An entry that keeps out no finding of its file is
+//!   itself a finding, so the list only shrinks as the sites go.
 //!
 //! ```toml
 //! [ast.rules.bytes]
@@ -14,7 +18,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::{FnMode, ParsedFile};
+use crate::parse::{FnInfo, FnMode, ParsedFile};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
@@ -29,9 +33,18 @@ pub const SUMMARY: &str =
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Allow {
+    file: String,
+    item: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Params {
     #[serde(default)]
     patterns: Vec<String>,
+    #[serde(default)]
+    allow: Vec<Allow>,
     #[serde(default)]
     spec_signature_types: Vec<String>,
     reason: Option<String>,
@@ -80,14 +93,39 @@ impl AstRule for Rule {
         let help = self.p.help.as_deref().unwrap_or(
             "keep this construct in the allowlisted layers; express the code without it here",
         );
+        let allows: Vec<&Allow> = self.p.allow.iter().filter(|a| a.file == f.path).collect();
+        let mut used = vec![false; allows.len()];
         for pat in &self.pats {
             for i in pat.find_all(&f.tokens) {
                 let t = &f.tokens[i];
+                if let Some(func) = enclosing_fn(f, t.line) {
+                    let qualified = func
+                        .impl_self
+                        .as_ref()
+                        .map(|s| format!("{s}::{}", func.name));
+                    if let Some(k) = allows.iter().position(|a| {
+                        a.item == func.name || qualified.as_deref() == Some(a.item.as_str())
+                    }) {
+                        used[k] = true;
+                        continue;
+                    }
+                }
                 out.push(
                     Diagnostic::at(&f.path, t.line, t.col, format!("`{}` {reason}", pat.text))
                         .help(help),
                 );
             }
+        }
+        for (a, _) in allows.iter().zip(&used).filter(|(_, u)| !**u) {
+            out.push(
+                Diagnostic::at(
+                    &f.path,
+                    1,
+                    1,
+                    format!("allow entry `{}` keeps out no finding", a.item),
+                )
+                .help("remove the entry: the item has no quarantined construct left (or is gone)"),
+            );
         }
         for func in f.fns.iter().filter(|x| x.mode == FnMode::Spec) {
             for (ty, shown) in self.types.iter().zip(&self.p.spec_signature_types) {
@@ -108,6 +146,14 @@ impl AstRule for Rule {
             }
         }
     }
+}
+
+/// The innermost function of `f` whose lines hold `line`.
+fn enclosing_fn(f: &ParsedFile, line: u32) -> Option<&FnInfo> {
+    f.fns
+        .iter()
+        .filter(|x| x.line <= line && line <= x.end_line)
+        .min_by_key(|x| x.end_line - x.line)
 }
 
 /// `sig` contains the type `ty` as whole tokens (`Seq<u8>` is not in `MySeq<u8>`).
@@ -148,6 +194,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
+    }
+
+    #[test]
+    fn allow_keeps_out_one_item_and_reports_an_unused_entry() {
+        let src = "verus! {\nfn named(x: u8)\n    requires x > 0,\n{\n}\n\nfn other(x: u8)\n    requires x > 0,\n{\n}\n\n\
+                   impl S {\nfn m(x: u8)\n    requires x > 0,\n{\n}\n}\n}\n";
+        let cfg = "patterns = [\"requires\"]\nallow = [{ file = \"lib/a/src/lib.rs\", item = \"named\" }, \
+                   { file = \"lib/a/src/lib.rs\", item = \"S::m\" }, { file = \"lib/a/src/lib.rs\", item = \"gone\" }, \
+                   { file = \"lib/b/src/lib.rs\", item = \"other\" }]";
+        let d = check_snippet("quarantined_syntax", cfg, &[("lib/a/src/lib.rs", src)]).unwrap();
+        let msgs: Vec<&str> = d.iter().map(|x| x.message.as_str()).collect();
+        // `other` is allowed only in lib/b, so its site in lib/a stays; `gone` keeps out nothing.
+        assert_eq!(msgs.len(), 2, "{d:#?}");
+        assert!(msgs.iter().any(|m| m.contains("`requires`")), "{d:#?}");
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("allow entry `gone` keeps out no finding")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter().any(|x| x.line == 8),
+            "the `other` site stays: {d:#?}"
+        );
     }
 
     #[test]
