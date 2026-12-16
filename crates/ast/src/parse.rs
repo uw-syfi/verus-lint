@@ -130,6 +130,10 @@ pub struct FnInfo {
     pub params: Vec<Param>,
     /// The tokens of the `ensures` clause (empty without one).
     pub ensures: Vec<Tok>,
+    /// The tokens of the `requires` clause (empty without one).
+    pub requires: Vec<Tok>,
+    /// Declared `axiom fn`: a proof function Verus trusts without a body to check.
+    pub axiom: bool,
     /// Position `(line, col)` of the parameter list's closing parenthesis.
     pub params_end: (u32, u32),
     /// Positions of the body's braces (`None` without a body).
@@ -1613,6 +1617,11 @@ impl Collector {
         if let Some(e) = &sig.spec.ensures {
             flatten(quote_tokens(&e.exprs), &mut ensures);
         }
+        let mut requires = Vec::new();
+        if let Some(r) = &sig.spec.requires {
+            flatten(quote_tokens(&r.exprs), &mut requires);
+        }
+        let axiom = matches!(sig.mode, verus_syn::FnMode::ProofAxiom(_));
         let (impl_self, impl_trait) = self.impl_ctx.clone().unwrap_or((None, None));
         let in_trait_impl = impl_trait.is_some();
         let declared_pub = public && !self.in_trait;
@@ -1632,6 +1641,8 @@ impl Collector {
             attrs: attrs.iter().flat_map(attr_names).collect(),
             params,
             ensures,
+            requires,
+            axiom,
             params_end: pos(sig.paren_token.span.close()),
             body_span: block.map(|b| {
                 (

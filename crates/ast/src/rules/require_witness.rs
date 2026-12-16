@@ -1,0 +1,562 @@
+//! `require_witness`: a theorem counts only with a concrete witness that its premises can hold.
+//!
+//! A theorem whose premises no real input satisfies proves nothing. This rule asks for a proof
+//! function, the witness, that states the theorem's premises of one concrete value whose family
+//! differs from a named degenerate one, and that Verus checks in full:
+//!
+//! * `theorem`: the theorem's function name. It must be defined once in the included files.
+//! * `witness`: the witness's function name. It must be defined once in the included files, as a
+//!   free `proof fn` (not `axiom fn`, not in an `impl` or trait) with a body, no type parameters,
+//!   no parameters and no `requires` (each of these could hide an unsatisfiable premise), no
+//!   `external*` or `cfg`/`cfg_attr` attribute, and no `admit(..)`, `assume(..)` or
+//!   `assume_specification` in its body.
+//! * Its `ensures` states each premise as a top-level conjunct: a call `p(..)` (any path, any
+//!   turbofish) for every conjunct of the theorem's `requires` and every name in `premises`.
+//!   Conjuncts split at `,`, `&&` and `&&&`, through parentheses and into the body of an
+//!   `exists|..|`; a clause with a top-level `==>`, `<==`, `<==>`, `||` or `|||` states no
+//!   conjunct. A `requires` conjunct that is not such a call is itself a finding: a witness can
+//!   only be checked against named premises.
+//! * Its `ensures` also has a top-level conjunct `x != d()` (or `d() != x`) with `d` the
+//!   `distinct_from` name, where the first identifier of `x` is an argument of one of the premise
+//!   calls: the premises hold of a value whose family is not `d`. A conjunct `x == d()`, or `d`
+//!   inside a premise call's arguments, is a finding.
+//!
+//! The rule is syntactic; Verus checks that the witness's body proves its `ensures`. Not seen: a
+//! witness whose body calls another function that is itself trusted (the trusted boundary's own
+//! rules cover those), and a witness inside a module gated by `cfg`.
+//!
+//! ```toml
+//! [ast.rules.session-witness]
+//! kind = "require_witness"
+//! include = ["engine/**"]
+//! theorem = "session_served_ok"
+//! witness = "lemma_session_witness"
+//! distinct_from = "exact"
+//! ```
+
+use crate::diag::Diagnostic;
+use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
+use crate::registry::{AstRule, Scope, params};
+use crate::workspace::WorkspaceCtx;
+use anyhow::{Result, bail};
+use serde::Deserialize;
+
+/// Rule id.
+pub const ID: &str = "require_witness";
+/// One-line summary.
+pub const SUMMARY: &str =
+    "a theorem has a checked witness stating its premises for a non-degenerate value";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    theorem: String,
+    witness: String,
+    distinct_from: String,
+    #[serde(default)]
+    premises: Vec<String>,
+}
+
+struct Rule(Params);
+
+/// Build the rule.
+///
+/// # Errors
+/// Unknown or malformed parameters, or an empty name.
+pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
+    let p: Params = params(ID, t)?;
+    if p.theorem.is_empty() || p.witness.is_empty() || p.distinct_from.is_empty() {
+        bail!("rule `{ID}`: `theorem`, `witness` and `distinct_from` must be non-empty");
+    }
+    Ok(Box::new(Rule(p)))
+}
+
+/// Logical operators whose presence at depth 0 makes a clause state no conjunct.
+const NOT_CONJUNCTIVE: [&str; 5] = ["==>", "<==", "<==>", "||", "|||"];
+
+/// The operator starting at punctuation token `i`: the run of joint punctuation characters.
+fn op_at(t: &[Tok], i: usize) -> String {
+    let mut s = String::new();
+    let mut j = i;
+    while let Some(tok) = t.get(j) {
+        let TokKind::Punct { joint } = tok.kind else {
+            break;
+        };
+        s.push_str(&tok.text);
+        j += 1;
+        if !joint {
+            break;
+        }
+    }
+    s
+}
+
+/// Walk `t` at depth 0 (outside groups, turbofish `::<..>` and quantifier binders `|..|`),
+/// calling `f(i, op)` for each depth-0 operator starting at `i`; `f` returns false to stop.
+fn walk_top(t: &[Tok], mut f: impl FnMut(usize, &str) -> bool) {
+    let mut depth = 0usize;
+    let mut angle = 0usize;
+    let mut i = 0;
+    while i < t.len() {
+        let tok = &t[i];
+        match tok.kind {
+            TokKind::Open => depth += 1,
+            TokKind::Close => depth = depth.saturating_sub(1),
+            TokKind::Ident
+                if depth == 0
+                    && angle == 0
+                    && ["exists", "forall", "choose"].contains(&tok.text.as_str())
+                    && t.get(i + 1).is_some_and(|n| n.is_punct("|")) =>
+            {
+                // Skip the binder list to its closing `|`.
+                let mut j = i + 2;
+                while j < t.len() && !t[j].is_punct("|") {
+                    j += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+            TokKind::Punct { .. } => {
+                let op = op_at(t, i);
+                let n = op.chars().count();
+                let after_path = i >= 2 && t[i - 1].is_punct(":") && t[i - 2].is_punct(":");
+                if angle > 0 || op.ends_with("::<") || (after_path && op.starts_with('<')) {
+                    // Inside a turbofish every `<` opens and every `>` closes.
+                    for ch in op.chars() {
+                        match ch {
+                            '<' => angle += 1,
+                            '>' => angle = angle.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                } else if depth == 0 && !f(i, &op) {
+                    return;
+                }
+                i += n;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// `t` split at depth-0 operators in `seps`.
+fn split_top<'a>(t: &'a [Tok], seps: &[&str]) -> Vec<&'a [Tok]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut cuts = Vec::new();
+    walk_top(t, |i, op| {
+        if seps.contains(&op) {
+            cuts.push((i, op.chars().count()));
+        }
+        true
+    });
+    for (i, n) in cuts {
+        out.push(&t[start..i]);
+        start = i + n;
+    }
+    out.push(&t[start..]);
+    out.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+/// Whether `t` has a depth-0 operator in `ops`.
+fn has_top(t: &[Tok], ops: &[&str]) -> bool {
+    let mut hit = false;
+    walk_top(t, |_, op| {
+        hit = ops.contains(&op);
+        !hit
+    });
+    hit
+}
+
+/// Index of the group close matching the open at `i`.
+fn close_of(t: &[Tok], i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (j, tok) in t.iter().enumerate().skip(i) {
+        match tok.kind {
+            TokKind::Open => depth += 1,
+            TokKind::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The top-level conjuncts of a clause list (`requires` or `ensures` tokens), and the clauses
+/// that state no conjunct (a top-level `==>`, `<==`, `<==>`, `||` or `|||`).
+fn conjuncts(t: &[Tok]) -> (Vec<&[Tok]>, Vec<&[Tok]>) {
+    let mut out = (Vec::new(), Vec::new());
+    for c in split_top(t, &[","]) {
+        conj_clause(c, &mut out);
+    }
+    out
+}
+
+fn conj_clause<'a>(t: &'a [Tok], out: &mut (Vec<&'a [Tok]>, Vec<&'a [Tok]>)) {
+    if t.is_empty() {
+        return;
+    }
+    if t[0].is_ident("exists") && t.get(1).is_some_and(|n| n.is_punct("|")) {
+        let mut j = 2;
+        while j < t.len() && !t[j].is_punct("|") {
+            j += 1;
+        }
+        conj_clause(&t[(j + 1).min(t.len())..], out);
+        return;
+    }
+    if has_top(t, &NOT_CONJUNCTIVE) {
+        out.1.push(t);
+        return;
+    }
+    let pieces = split_top(t, &["&&", "&&&"]);
+    if pieces.len() > 1 || pieces.first().is_some_and(|p| p.len() != t.len()) {
+        for p in pieces {
+            conj_clause(p, out);
+        }
+        return;
+    }
+    if t[0].is_punct("(") && close_of(t, 0) == Some(t.len() - 1) {
+        conj_clause(&t[1..t.len() - 1], out);
+        return;
+    }
+    out.0.push(t);
+}
+
+/// `t` as a whole call `a::b::name::<..>(args)`: the name and the argument tokens.
+fn call_head(t: &[Tok]) -> Option<(&str, &[Tok])> {
+    let mut i = 0;
+    let mut name = None;
+    loop {
+        let tok = t.get(i)?;
+        if tok.kind != TokKind::Ident {
+            return None;
+        }
+        name = Some(tok.text.as_str());
+        i += 1;
+        if op_at(t, i) == "::" && t.get(i + 2).is_some_and(|n| n.kind == TokKind::Ident) {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    let op = op_at(t, i);
+    if op == "::<" || (op == "::" && t.get(i + 2).is_some_and(|n| n.is_punct("<"))) {
+        // Skip the turbofish to its matching `>`.
+        let mut angle = 0usize;
+        while i < t.len() && !(angle == 0 && t[i].is_punct("(")) {
+            if t[i].is_punct("<") {
+                angle += 1;
+            } else if t[i].is_punct(">") {
+                angle = angle.saturating_sub(1);
+            }
+            i += 1;
+        }
+    }
+    if !t.get(i)?.is_punct("(") || close_of(t, i)? != t.len() - 1 {
+        return None;
+    }
+    Some((name?, &t[i + 1..t.len() - 1]))
+}
+
+/// The first identifier of an operand, through leading `(`, `*` and `&`.
+fn root(t: &[Tok]) -> Option<&str> {
+    t.iter()
+        .find(|x| !(x.is_punct("(") || x.is_punct("*") || x.is_punct("&")))
+        .filter(|x| x.kind == TokKind::Ident)
+        .map(|x| x.text.as_str())
+}
+
+/// The two sides of a conjunct at its depth-0 comparison `cmp`, when it has exactly one
+/// depth-0 operator of the comparison family.
+fn sides<'a>(t: &'a [Tok], cmp: &str) -> Option<(&'a [Tok], &'a [Tok])> {
+    let mut at = None;
+    let mut others = false;
+    walk_top(t, |i, op| {
+        if op == cmp && at.is_none() {
+            at = Some((i, op.chars().count()));
+        } else if ["==", "!=", "===", "!==", "&&", "&&&"].contains(&op) {
+            others = true;
+        }
+        true
+    });
+    let (i, n) = at?;
+    (!others).then(|| (&t[..i], &t[i + n..]))
+}
+
+fn text(t: &[Tok]) -> String {
+    let mut s = String::new();
+    for (k, tok) in t.iter().enumerate() {
+        let word = |x: &Tok| matches!(x.kind, TokKind::Ident | TokKind::Literal);
+        if k > 0 && word(tok) && word(&t[k - 1]) {
+            s.push(' ');
+        }
+        s.push_str(&tok.text);
+    }
+    if s.chars().count() > 100 {
+        s = s.chars().take(97).collect::<String>() + "...";
+    }
+    s
+}
+
+/// The single definition of `name` among the in-scope files (test code excluded), or the
+/// number of definitions found.
+fn find<'a>(ctx: &WorkspaceCtx<'a>, name: &str) -> Result<(&'a ParsedFile, &'a FnInfo), usize> {
+    let mut hits = Vec::new();
+    for f in ctx.files() {
+        for func in &f.fns {
+            if func.name == name && !f.is_test_line(func.line) {
+                hits.push((f, func));
+            }
+        }
+    }
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        _ => Err(hits.len()),
+    }
+}
+
+impl Rule {
+    fn missing(&self, what: &str, name: &str, n: usize) -> Diagnostic {
+        let what = if what == "theorem" { format!("theorem `{name}`") } else { format!("witness `{name}` of theorem `{}`", self.0.theorem) };
+        let msg = if n == 0 {
+            format!("{what} is not defined in the included files")
+        } else {
+            format!("{what} is defined {n} times in the included files")
+        };
+        Diagnostic::workspace(msg).help(format!(
+            "define one free `proof fn {}()` whose ensures states the theorem's premises of a value whose family is not `{}()`",
+            self.0.witness, self.0.distinct_from
+        ))
+    }
+
+    /// The premise names: each conjunct of the theorem's `requires` (a finding for any that is
+    /// not a call), then `premises`.
+    fn premises(&self, f: &ParsedFile, th: &FnInfo, out: &mut Vec<Diagnostic>) -> Vec<String> {
+        let mut names = Vec::new();
+        let (conj, opaque) = conjuncts(&th.requires);
+        for c in conj {
+            if let Some((name, _)) = call_head(c) {
+                names.push(name.to_string());
+            } else {
+                out.push(
+                    Diagnostic::at(&f.path, c[0].line, c[0].col, format!(
+                        "theorem `{}`'s requires conjunct `{}` is not a call to a named predicate, so no witness can be checked against it",
+                        self.0.theorem, text(c)
+                    ))
+                    .help("name the premise as a spec fn and require the call"),
+                );
+            }
+        }
+        for c in opaque {
+            out.push(
+                Diagnostic::at(&f.path, c[0].line, c[0].col, format!(
+                    "theorem `{}`'s requires clause `{}` has a top-level `==>` or `||`, so no witness can be checked against it",
+                    self.0.theorem, text(c)
+                ))
+                .help("name the clause as a spec fn and require the call"),
+            );
+        }
+        names.extend(self.0.premises.iter().cloned());
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn check_witness(&self, f: &ParsedFile, w: &FnInfo, premises: &[String], out: &mut Vec<Diagnostic>) {
+        let mut bad = |msg: String| {
+            out.push(
+                Diagnostic::at(&f.path, w.line, w.col, format!("witness `{}` of theorem `{}` {msg}", self.0.witness, self.0.theorem))
+                    .help(format!(
+                        "a free, fully checked `proof fn {}() ensures <each premise call>, x != {}()` with x an argument of a premise",
+                        self.0.witness, self.0.distinct_from
+                    )),
+            );
+        };
+        if w.mode != FnMode::Proof || !w.explicit_mode || w.axiom || !w.in_verus {
+            bad("is not a `proof fn` inside `verus!`".into());
+        }
+        if w.impl_self.is_some() || w.in_trait || w.impl_trait.is_some() {
+            bad("is a method, not a free function".into());
+        }
+        if !w.has_body {
+            bad("has no body".into());
+        }
+        for a in &w.attrs {
+            if a.starts_with("verifier::external") || a == "verifier::assume_specification" || a == "cfg" || a == "cfg_attr" {
+                bad(format!("has attribute `{a}`, so Verus does not check it on every build"));
+            }
+        }
+        if !w.type_params.is_empty() {
+            bad(format!("has type parameters ({}): a witness is one concrete value", w.type_params.join(", ")));
+        }
+        if !w.params.is_empty() {
+            bad("has parameters: a witness takes nothing it could assume".into());
+        }
+        if !w.requires.is_empty() {
+            bad(format!("has requires `{}`: a witness assumes nothing", text(&w.requires)));
+        }
+        if let Some((a, b)) = w.body_span {
+            let body = f.tokens_between(a, b);
+            for (k, tok) in body.iter().enumerate() {
+                let call = body.get(k + 1).is_some_and(|n| n.is_punct("(") || n.is_punct("!"));
+                if (tok.is_ident("admit") || tok.is_ident("assume")) && call || tok.is_ident("assume_specification") {
+                    bad(format!("calls `{}` at line {}: an assumed step proves nothing", tok.text, tok.line));
+                }
+            }
+        }
+        let (conj, _) = conjuncts(&w.ensures);
+        let calls: Vec<(&str, &[Tok])> = conj.iter().filter_map(|c| call_head(c)).collect();
+        let d = self.0.distinct_from.as_str();
+        let is_d = |t: &[Tok]| call_head(t).is_some_and(|(n, a)| n == d && a.is_empty());
+        for p in premises {
+            match calls.iter().find(|(n, _)| n == p) {
+                None => bad(format!("does not state premise `{p}(..)` as a top-level conjunct of its ensures")),
+                Some((_, args)) if args.iter().any(|t| t.is_ident(d)) => {
+                    bad(format!("states premise `{p}` of a value built from `{d}`"));
+                }
+                Some(_) => {}
+            }
+        }
+        let prem_args: Vec<&[Tok]> = calls.iter().filter(|(n, _)| premises.iter().any(|p| p == n)).map(|(_, a)| *a).collect();
+        let mut distinct = false;
+        for c in &conj {
+            if let Some((l, r)) = sides(c, "==")
+                && (is_d(l) || is_d(r))
+            {
+                bad(format!("states `{}`: the premises are witnessed at `{d}()`", text(c)));
+            }
+            if let Some((l, r)) = sides(c, "!=") {
+                let other = if is_d(r) { Some(l) } else if is_d(l) { Some(r) } else { None };
+                if let Some(x) = other.and_then(root)
+                    && prem_args.iter().any(|a| a.iter().any(|t| t.is_ident(x)))
+                {
+                    distinct = true;
+                }
+            }
+        }
+        if !distinct {
+            bad(format!(
+                "does not state `x != {d}()` as a top-level conjunct of its ensures, with x an argument of a premise call"
+            ));
+        }
+    }
+}
+
+impl AstRule for Rule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn scope(&self) -> Scope {
+        Scope::Workspace
+    }
+
+    fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let premises = match find(ctx, &self.0.theorem) {
+            Ok((f, th)) => self.premises(f, th, out),
+            Err(n) => {
+                out.push(self.missing("theorem", &self.0.theorem, n));
+                return;
+            }
+        };
+        if premises.is_empty() {
+            out.push(Diagnostic::workspace(format!(
+                "theorem `{}` has no requires and the rule names no `premises`: there is nothing for witness `{}` to state",
+                self.0.theorem, self.0.witness
+            )).help("list the predicates the theorem's input carries in `premises`"));
+            return;
+        }
+        match find(ctx, &self.0.witness) {
+            Ok((f, w)) => self.check_witness(f, w, &premises, out),
+            Err(n) => out.push(self.missing("witness", &self.0.witness, n)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::check_snippet;
+
+    const CFG: &str = "theorem = \"served\"\nwitness = \"lemma_witness\"\ndistinct_from = \"exact\"";
+
+    const THEOREM: &str = "pub proof fn served<S: Rules>(sd: Deploy, recs: Seq<Rec>)\n\
+        requires\n    deploy_ok::<S, Q>(sd),\n    &&& all_ranks(recs, sd.world)\n    &&& covered(sd.kset),\n\
+        ensures served_ok(sd),\n{}\n";
+
+    fn run(witness: &str) -> Vec<crate::Diagnostic> {
+        let src = format!("verus! {{\n{THEOREM}{witness}\n}}\n");
+        check_snippet("require_witness", CFG, &[("a/src/lib.rs", &src)]).unwrap()
+    }
+
+    #[test]
+    fn concrete_witness_passes() {
+        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures\n        deploy_ok::<Tp2, Req>(sd),\n        all_ranks(seq![r0(), r1()], sd.world) && covered(sd.kset),\n        sd.rho != exact(),\n{ lemma_build() }");
+        assert!(d.is_empty(), "{d:#?}");
+        let d = run("proof fn lemma_witness()\n    ensures exists|sd: Deploy<A, B>| (deploy_ok::<Tp2, Req>(sd) && all_ranks(rs(), sd.world)) && covered(sd.kset) && rel::exact() != sd.d.rho,\n{ lemma_build() }");
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn exact_family_is_refused() {
+        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho == exact(),\n{ lemma_build() }");
+        assert!(d.iter().any(|x| x.message.contains("witnessed at `exact()`")), "{d:#?}");
+        assert!(d.iter().any(|x| x.message.contains("does not state `x != exact()`")), "{d:#?}");
+        // A premise of a value built from the exact family, beside an unrelated distinct fact.
+        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(with(exact())), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{ lemma_build() }");
+        assert!(d.iter().any(|x| x.message.contains("built from `exact`")), "{d:#?}");
+        // The distinct fact about a value no premise reads.
+        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), other().rho != exact(),\n{ lemma_build() }");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("does not state `x != exact()`"), "{d:#?}");
+    }
+
+    #[test]
+    fn trusted_or_assumed_witness_is_refused() {
+        let ens = "ensures deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),";
+        let d = run(&format!("#[verifier::external_body]\nproof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ unimplemented!() }}"));
+        assert!(d.iter().any(|x| x.message.contains("verifier::external_body")), "{d:#?}");
+        let d = run(&format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ admit(); }}"));
+        assert!(d.iter().any(|x| x.message.contains("calls `admit`")), "{d:#?}");
+        let d = run(&format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let x = mk(); assume(x.ok()); x }}"));
+        assert!(d.iter().any(|x| x.message.contains("calls `assume`")), "{d:#?}");
+        let d = run(&format!("axiom fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ mk() }}"));
+        assert!(d.iter().any(|x| x.message.contains("not a `proof fn`")), "{d:#?}");
+        let d = run(&format!("proof fn lemma_witness(t: Tok) -> (sd: Deploy)\n    requires t.ok(),\n    {ens}\n{{ mk() }}"));
+        assert!(d.iter().any(|x| x.message.contains("has parameters")), "{d:#?}");
+        assert!(d.iter().any(|x| x.message.contains("has requires")), "{d:#?}");
+        let d = run(&format!("proof fn lemma_witness<B: Bad>() -> (sd: Deploy)\n    {ens}\n{{ B::boom() }}"));
+        assert!(d.iter().any(|x| x.message.contains("type parameters")), "{d:#?}");
+    }
+
+    #[test]
+    fn premise_under_an_implication_does_not_count() {
+        let d = run("proof fn lemma_witness() -> (sd: Deploy)\n    ensures sd.rho != exact(), sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world) || false, covered(sd.kset),\n{ mk() }");
+        assert!(d.iter().any(|x| x.message.contains("premise `deploy_ok(..)`")), "{d:#?}");
+        assert!(d.iter().any(|x| x.message.contains("premise `all_ranks(..)`")), "{d:#?}");
+        assert!(!d.iter().any(|x| x.message.contains("premise `covered(..)`")), "{d:#?}");
+    }
+
+    #[test]
+    fn missing_witness_or_theorem_is_a_finding() {
+        let d = run("proof fn lemma_other() ensures true {}");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("witness `lemma_witness` of theorem `served` is not defined"), "{d:#?}");
+        let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", "verus! { proof fn lemma_witness() ensures true {} }")]).unwrap();
+        assert!(d[0].message.contains("theorem `served` is not defined"), "{d:#?}");
+    }
+
+    #[test]
+    fn unnamed_theorem_premise_is_a_finding() {
+        let src = "verus! {\npub proof fn served(sd: Deploy)\n    requires sd.rho == exact(), deploy_ok(sd),\n{}\n\
+            proof fn lemma_witness() -> (sd: Deploy) ensures deploy_ok(sd), sd.rho != exact(), { mk() }\n}\n";
+        let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", src)]).unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("requires conjunct `sd.rho==exact()` is not a call"), "{d:#?}");
+    }
+}

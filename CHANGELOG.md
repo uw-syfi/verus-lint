@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.17
+
+- New rule kind `require_witness`: a theorem counts only with a checked witness that its premises
+  can hold of one concrete value outside a degenerate family. `theorem` and `witness` name the two
+  functions (each defined once in the included files); the witness is a free `proof fn` with a
+  body and no `axiom`, `external*`, `cfg`/`cfg_attr`, type parameters, parameters, `requires`,
+  `admit(..)`, `assume(..)` or `assume_specification`. Its `ensures` states each conjunct of the
+  theorem's `requires` (each must be a call to a named predicate) and each name in `premises` as
+  a top-level conjunct call, and `x != <distinct_from>()` with `x` an argument of one of those
+  calls. Conjuncts split at `,`, `&&` and `&&&`, through parentheses and into an `exists|..|`
+  body; a clause with a top-level `==>`, `<==`, `<==>`, `||` or `|||` states none.
+- `FnInfo` gains `requires` (the `requires` clause's tokens) and `axiom` (declared `axiom fn`).
+
 ## 0.8.16
 
 - New rule kind `repr_c_mirror`: a host struct that mirrors a device table or an FFI struct pins
