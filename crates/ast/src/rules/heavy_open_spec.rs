@@ -3,8 +3,9 @@
 //! An open spec fn's body is part of its public interface: every caller's proof sees it, and the
 //! solver unfolds it in every caller's context. A heavy body belongs behind a `closed spec fn`
 //! with a lemma interface, or behind `#[verifier::opaque]`. A finding names each `pub open spec
-//! fn` inside `verus! { }` (visibility exactly `pub`; `pub(crate)`, `open(crate)`, `closed` and
-//! trait impl methods pass) that is not `#[verifier::opaque]` and whose body meets any of:
+//! fn` inside `verus! { }` (visibility exactly `pub`; `pub(crate)`, `closed` and trait impl methods
+//! pass, and so does `pub open(crate) spec fn` unless `open_crate = true`) that is not
+//! `#[verifier::opaque]` and whose body meets any of:
 //!
 //! * `quantifier`: a `forall` or `exists` anywhere in the body;
 //! * `N lines (max M)`: more than `max_lines` lines carrying body code (blank and comment-only
@@ -27,6 +28,7 @@
 //! max_lines = 10            # default 10
 //! max_conjuncts = 4         # default 4
 //! max_inv_conjuncts = 3     # default 3
+//! open_crate = true         # also judge `pub open(crate) spec fn` (default false)
 //! ```
 
 use crate::diag::Diagnostic;
@@ -65,6 +67,9 @@ struct Params {
     max_conjuncts: u32,
     #[serde(default = "default_max_inv_conjuncts")]
     max_inv_conjuncts: u32,
+    /// Also judge `pub open(crate) spec fn`: its body unfolds in every proof of its crate.
+    #[serde(default)]
+    open_crate: bool,
 }
 
 struct Rule(Params);
@@ -172,7 +177,7 @@ impl AstRule for Rule {
         for func in &f.fns {
             if func.mode != FnMode::Spec
                 || !func.in_verus
-                || !func.open
+                || !(func.open || (self.0.open_crate && func.open_crate))
                 || !func.declared_pub
                 || func.attrs.iter().any(|a| a == "verifier::opaque")
             {
@@ -214,6 +219,21 @@ mod tests {
         let d = run("", src);
         assert_eq!(d.len(), 1, "{d:#?}");
         d[0].message.clone()
+    }
+
+    #[test]
+    fn open_crate_is_judged_only_when_asked() {
+        let src = "verus! {\npub open(crate) spec fn all_pos(s: Seq<int>) -> bool {\n    forall|i: int| 0 <= i < s.len() ==> s[i] > 0\n}\n}\n";
+        assert!(run("", src).is_empty());
+        let d = run("open_crate = true", src);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(
+            d[0].message,
+            "std/a/src/lib.rs::all_pos: heavy open spec (quantifier)"
+        );
+        // A closed one stays out either way.
+        let closed = src.replace("open(crate)", "closed");
+        assert!(run("open_crate = true", &closed).is_empty());
     }
 
     #[test]

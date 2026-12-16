@@ -117,6 +117,10 @@ pub struct FnInfo {
     pub declared_pub: bool,
     /// Declared `open` (`open spec fn`; not `open(crate)`, `closed` or unmarked).
     pub open: bool,
+    /// Declared `open(crate)` (or another restricted `open(..)`): the body is visible inside its crate.
+    pub open_crate: bool,
+    /// Declared `broadcast` (`broadcast proof fn`): its `ensures` is available wherever its group is used.
+    pub broadcast: bool,
     /// The last identifier of the enclosing `impl`'s self type (`Foo` in `impl<T> Trait for a::Foo<T>`).
     pub impl_self: Option<String>,
     /// The last identifier of the trait an enclosing `impl` implements.
@@ -806,6 +810,19 @@ impl LiteralExempt {
     }
 }
 
+/// One `broadcast use` item.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BroadcastUseInfo {
+    /// Line of the `broadcast` keyword.
+    pub line: u32,
+    /// Column of the `broadcast` keyword.
+    pub col: u32,
+    /// Each path it names, tokens joined without spaces (`a::group_x_defs`).
+    pub paths: Vec<String>,
+    /// Inside a function body (a proof's own `broadcast use`), not at module scope.
+    pub in_fn: bool,
+}
+
 /// Facts of one parsed source file. Immutable after [`ParsedFile::parse`].
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ParsedFile {
@@ -847,6 +864,8 @@ pub struct ParsedFile {
     pub reveals: Vec<(u32, u32)>,
     /// Lines and columns of `broadcast use` items.
     pub broadcast_uses: Vec<(u32, u32)>,
+    /// `broadcast use` items with their paths and whether they sit inside a function body.
+    pub broadcast_use_items: Vec<BroadcastUseInfo>,
     /// `reveal`/`hide` targets.
     pub reveal_targets: Vec<RevealInfo>,
     /// `match` arms.
@@ -1692,6 +1711,8 @@ impl Collector {
             public,
             declared_pub,
             open: matches!(sig.publish, verus_syn::Publish::Open(_)),
+            open_crate: matches!(sig.publish, verus_syn::Publish::OpenRestricted(_)),
+            broadcast: sig.broadcast.is_some(),
             impl_self,
             impl_trait,
             in_trait: self.in_trait,
@@ -2429,9 +2450,14 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_broadcast_use(&mut self, i: &'ast verus_syn::BroadcastUse) {
-        self.out
-            .broadcast_uses
-            .push(pos(i.broadcast_use_tokens.0.span));
+        let (line, col) = pos(i.broadcast_use_tokens.0.span);
+        self.out.broadcast_uses.push((line, col));
+        self.out.broadcast_use_items.push(BroadcastUseInfo {
+            line,
+            col,
+            paths: i.paths.iter().map(|p| compact(quote_tokens(p))).collect(),
+            in_fn: self.func.is_some(),
+        });
         visit::visit_broadcast_use(self, i);
     }
 
