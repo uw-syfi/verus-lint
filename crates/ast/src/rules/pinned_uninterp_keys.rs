@@ -110,7 +110,7 @@ fn is_uninterp(f: &ParsedFile, func: &FnInfo) -> bool {
     let Some(i) = f
         .tokens
         .iter()
-        .position(|t| t.line == func.line && t.col == func.col && t.text == func.name)
+        .position(|t| (t.line, t.col) == (func.line, func.col) && t.text == func.name)
     else {
         return false;
     };
