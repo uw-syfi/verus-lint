@@ -42,8 +42,8 @@ Rule instances live in the `[ast]` section of `verus-lint.toml`. An instance nam
 set what is test code and which directories are not walked (besides `target` and `.git`;
 other dot-directories are walked, since a `#[path]` module may live in one, and ignore files
 such as `.gitignore` hide nothing); `root` sets the workspace root relative to the config file.
-`[ast] test_features` (default none) lists Cargo features whose gated code is test code too: an
-item under `#[cfg(feature = "x")]`, or under `#[cfg(any(test, feature = "x", ..))]` with every
+`[ast] test_features` (default none) lists Cargo features whose gated code is test code too, each
+as `<crate>/<feature>` (that crate's feature) or `<feature>` (every crate's): an item under `#[cfg(feature = "x")]`, or under `#[cfg(any(test, feature = "x", ..))]` with every
 feature listed, counts as test code, and a module declared that way (`#[cfg(any(test, feature =
 "test-support"))] pub mod test_support;`) makes its file a test file. List only features a normal
 build never enables (development-only test support, such as a fake runtime other crates' tests

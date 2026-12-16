@@ -118,7 +118,8 @@ pub struct AstConfig {
     pub skip_dirs: Vec<String>,
     /// Cargo features whose gated code is test code (`#[cfg(feature = "x")]` or
     /// `#[cfg(any(test, feature = "x"))]`): development-only test support, never enabled by a normal
-    /// build. Default: none.
+    /// build. Each entry is `<crate>/<feature>` (that crate's feature only) or `<feature>` (every
+    /// crate's). Default: none.
     #[serde(default)]
     pub test_features: Vec<String>,
     /// Rule instances by id.

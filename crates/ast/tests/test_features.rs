@@ -43,11 +43,19 @@ fn listed_feature_code_is_test_code() {
     assert_eq!(lib.non_test_lines, 1, "only `pub fn f() {{}}` counts");
 }
 
-/// Negative control: the same code behind a feature not listed (or with no list) counts as
-/// non-test code.
+/// A `<crate>/<feature>` entry for the file's own crate works like the bare feature.
+#[test]
+fn crate_qualified_feature_code_is_test_code() {
+    let ws = ws(&["a/test-support"]);
+    assert!(file(&ws, "tcb/a/src/test_support.rs").is_test_file);
+    assert_eq!(file(&ws, "tcb/a/src/lib.rs").non_test_lines, 1);
+}
+
+/// Negative control: the same code behind a feature not listed (or with no list, or listed for
+/// another crate) counts as non-test code.
 #[test]
 fn unlisted_feature_code_counts() {
-    for features in [&["other"][..], &[][..]] {
+    for features in [&["other"][..], &[][..], &["b/test-support"][..]] {
         let ws = ws(features);
         let fake = file(&ws, "tcb/a/src/test_support.rs");
         assert!(!fake.is_test_file, "{features:?}");
