@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn axioms_and_bodiless_trait_methods_pin_verified_code_does_not() {
         let verified = TRUSTED.replace("#[verifier::external_body]\n", "");
-        assert!(run("", &verified).is_empty());
+        assert_eq!(run("", &verified), Vec::<String>::new());
         let tr = "verus! {\npub trait Ffi {\n    fn put(&self, comm: u64) -> (r: bool)\n        ensures r ==> sent(comm as nat, 0) == Seq::<u8>::empty();\n}\n}\n";
         assert_eq!(run("", tr).len(), 1);
         let ax =
