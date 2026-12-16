@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.23
+
+- `quarantined_syntax` takes `allow = [{ file, item }]`: a `patterns` finding inside the function `item`
+  (the innermost function whose lines hold the site; a method is `Type::name` or its bare name) of the
+  exact workspace path `file` is kept out. An entry that keeps out no finding of its file is a finding
+  (`allow entry `<item>` keeps out no finding`), so a per-symbol allowlist only shrinks. `exclude` stays
+  the per-path allowlist.
+
 ## 0.8.22
 
 - `no_duplicate_pub_type_name` takes `traits` (default `false`): when set, a `pub trait` counts like a `pub
