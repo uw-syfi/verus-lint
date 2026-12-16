@@ -1,4 +1,5 @@
 //! `[ast] test_features`: code gated only by development-only test-support features is test code.
+#![allow(clippy::unwrap_used, reason = "test helpers")]
 
 use verus_lint_ast::Workspace;
 
