@@ -946,6 +946,15 @@ fn is_doc_attr(group: &proc_macro2::Group) -> bool {
         && matches!(group.stream().into_iter().next(), Some(TokenTree::Ident(i)) if i == "doc")
 }
 
+/// The flat tokens of a `requires` or `ensures` clause (empty without one).
+fn clause_tokens(c: Option<&verus_syn::Specification>) -> Vec<Tok> {
+    let mut out = Vec::new();
+    if let Some(c) = c {
+        flatten(quote_tokens(c), &mut out);
+    }
+    out
+}
+
 fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
     let mut iter = ts.into_iter().peekable();
     while let Some(tt) = iter.next() {
@@ -1613,15 +1622,8 @@ impl Collector {
                 verus_syn::FnArgKind::Receiver(_) => None,
             })
             .collect();
-        let mut ensures = Vec::new();
-        if let Some(e) = &sig.spec.ensures {
-            flatten(quote_tokens(&e.exprs), &mut ensures);
-        }
-        let mut requires = Vec::new();
-        if let Some(r) = &sig.spec.requires {
-            flatten(quote_tokens(&r.exprs), &mut requires);
-        }
-        let axiom = matches!(sig.mode, verus_syn::FnMode::ProofAxiom(_));
+        let ensures = clause_tokens(sig.spec.ensures.as_ref().map(|e| &e.exprs));
+        let requires = clause_tokens(sig.spec.requires.as_ref().map(|r| &r.exprs));
         let (impl_self, impl_trait) = self.impl_ctx.clone().unwrap_or((None, None));
         let in_trait_impl = impl_trait.is_some();
         let declared_pub = public && !self.in_trait;
@@ -1642,7 +1644,7 @@ impl Collector {
             params,
             ensures,
             requires,
-            axiom,
+            axiom: matches!(sig.mode, verus_syn::FnMode::ProofAxiom(_)),
             params_end: pos(sig.paren_token.span.close()),
             body_span: block.map(|b| {
                 (
