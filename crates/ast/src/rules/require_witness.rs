@@ -410,9 +410,9 @@ impl Rule {
         }
         if !w.requires.is_empty() {
             let (conj, opaque) = conjuncts(&w.requires);
-            let unlisted = conj.iter().any(|c| {
-                !call_head(c).is_some_and(|(n, _)| self.0.assumed.iter().any(|a| a == n))
-            });
+            let unlisted = conj
+                .iter()
+                .any(|c| !call_head(c).is_some_and(|(n, _)| self.0.assumed.iter().any(|a| a == n)));
             if unlisted || !opaque.is_empty() {
                 let allowed = if self.0.assumed.is_empty() {
                     String::new()
@@ -679,7 +679,8 @@ mod tests {
     #[test]
     fn assumed_premise_may_be_required() {
         let cfg = format!("{CFG}\nassumed = [\"exp_facts\"]");
-        let theorem = "pub proof fn served(sd: Deploy)\n    requires exp_facts(), deploy_ok(sd),\n{}\n";
+        let theorem =
+            "pub proof fn served(sd: Deploy)\n    requires exp_facts(), deploy_ok(sd),\n{}\n";
         let ok = format!(
             "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires exp_facts(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
         );
@@ -687,21 +688,28 @@ mod tests {
         assert!(d.is_empty(), "{d:#?}");
         // Without the `assumed` entry the same witness is refused.
         let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", &ok)]).unwrap();
-        assert!(d.iter().any(|x| x.message.contains("has requires")), "{d:#?}");
+        assert!(
+            d.iter().any(|x| x.message.contains("has requires")),
+            "{d:#?}"
+        );
         // Any other requires conjunct is still refused.
         let other = format!(
             "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires exp_facts(), sd.ok(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
         );
         let d = check_snippet("require_witness", &cfg, &[("a/src/lib.rs", &other)]).unwrap();
         assert!(
-            d.iter().any(|x| x.message.contains("has requires") && x.message.contains("but the rule's `assumed` (exp_facts)")),
+            d.iter().any(|x| x.message.contains("has requires")
+                && x.message.contains("but the rule's `assumed` (exp_facts)")),
             "{d:#?}"
         );
         let other = format!(
             "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires lowering_laws(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
         );
         let d = check_snippet("require_witness", &cfg, &[("a/src/lib.rs", &other)]).unwrap();
-        assert!(d.iter().any(|x| x.message.contains("has requires")), "{d:#?}");
+        assert!(
+            d.iter().any(|x| x.message.contains("has requires")),
+            "{d:#?}"
+        );
     }
 
     #[test]
