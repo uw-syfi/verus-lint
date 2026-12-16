@@ -101,6 +101,42 @@ fn verified(doc: &toml::Table) -> bool {
         == Some(true)
 }
 
+/// The workspace's crate directories: the root when it is a package, then each `members` glob
+/// match holding a `Cargo.toml` that no `exclude` glob names.
+fn member_dirs(root: &Path, doc: &toml::Table) -> Result<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if doc.contains_key("package") {
+        dirs.push(root.to_path_buf());
+    }
+    let ws = doc.get("workspace");
+    let list = |k: &str| -> Vec<String> {
+        ws.and_then(|w| w.get(k))
+            .and_then(toml::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let excluded = globset(&list("exclude"))?;
+    for m in list("members") {
+        let pat = root.join(&m).to_string_lossy().into_owned();
+        for p in glob::glob(&pat)
+            .with_context(|| format!("bad member glob `{m}`"))?
+            .flatten()
+        {
+            if p.join("Cargo.toml").is_file()
+                && !excluded.is_match(rel(root, &p))
+                && !dirs.contains(&p)
+            {
+                dirs.push(p);
+            }
+        }
+    }
+    Ok(dirs)
+}
+
 fn walk_rs(dir: &Path, crate_dir: &Path, skip: &[String], out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -155,36 +191,7 @@ impl Workspace {
             .with_context(|| format!("reading {}", manifest.display()))?;
         let doc: toml::Table =
             toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if doc.contains_key("package") {
-            dirs.push(root.clone());
-        }
-        let ws = doc.get("workspace");
-        let list = |k: &str| -> Vec<String> {
-            ws.and_then(|w| w.get(k))
-                .and_then(toml::Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let excluded = globset(&list("exclude"))?;
-        for m in list("members") {
-            let pat = root.join(&m).to_string_lossy().into_owned();
-            for p in glob::glob(&pat)
-                .with_context(|| format!("bad member glob `{m}`"))?
-                .flatten()
-            {
-                if p.join("Cargo.toml").is_file()
-                    && !excluded.is_match(rel(&root, &p))
-                    && !dirs.contains(&p)
-                {
-                    dirs.push(p);
-                }
-            }
-        }
+        let dirs = member_dirs(&root, &doc)?;
         let mut crates: Vec<(CrateInfo, Vec<PathBuf>)> = dirs
             .iter()
             .filter_map(|d| {
