@@ -257,7 +257,7 @@ fn keyed<'a>(
         for func in f
             .fns
             .iter()
-            .filter(|x| is_uninterp(x) && !f.is_test_line(x.line))
+            .filter(|x| is_uninterp(f, x) && !f.is_test_line(x.line))
         {
             if func.params.iter().any(|p| ints.contains(p.ty.as_str())) {
                 keyed.entry(func.name.as_str()).or_insert((f, func));
