@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.19
+
+- `no_duplicate_pub_type_name` takes `traits` (default `false`): when set, a `pub trait` counts like a `pub
+  struct`/`enum`/`type`, so a trait cannot share a name with a type or trait of another crate (Verus `ghost`
+  structs were already counted as structs). Off by default, so existing configs report nothing new.
+
 ## 0.8.18
 
 - `[ast] test_features` (default none): Cargo features whose gated code is test code. An entry is
