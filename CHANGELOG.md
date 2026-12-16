@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.19
+
+- `require_witness` gains `assumed` (default none): premises the witness may require instead of
+  stating, for named facts no proof can discharge but the release discloses (a mathematical fact
+  the verifier cannot define, such as the exponential's). Each `requires` conjunct of the witness
+  must be a call to a listed name; any other conjunct, or a clause with a top-level `==>` or `||`,
+  is still a finding. An assumed name is not asked of the witness's `ensures`.
+
 ## 0.8.18
 
 - `[ast] test_features` (default none): Cargo features whose gated code is test code. An entry is
