@@ -245,13 +245,13 @@ fn calls_in(toks: &[Tok]) -> Vec<String> {
     out
 }
 
+/// Each root's `requires` line spans, by file.
+type Spans<'c> = BTreeMap<&'c str, Vec<(u32, u32)>>;
+
 impl Rule {
     /// The spec functions the roots' `requires` reach (by name, through spec fn bodies, transitively), and each root's
     /// `requires` line span by file.
-    fn reach<'c>(
-        &self,
-        ctx: &WorkspaceCtx<'c>,
-    ) -> (BTreeSet<String>, BTreeMap<&'c str, Vec<(u32, u32)>>) {
+    fn reach<'c>(&self, ctx: &WorkspaceCtx<'c>) -> (BTreeSet<String>, Spans<'c>) {
         let mut spec: BTreeMap<&str, Vec<(&ParsedFile, &FnInfo)>> = BTreeMap::new();
         let mut spans: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
         let mut work: Vec<String> = Vec::new();
