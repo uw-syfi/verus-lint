@@ -823,6 +823,49 @@ pub struct BroadcastUseInfo {
     pub in_fn: bool,
 }
 
+/// One binder of a quantifier (`forall|x: T| ..`, `exists|..|`, `choose|..|`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuantBinder {
+    /// The bound name (the pattern's tokens joined without spaces for a non-identifier pattern).
+    pub name: String,
+    /// The written type, tokens joined without spaces (`LoggedStore<PagedKv>`); `None` when untyped.
+    pub ty: Option<String>,
+    /// Every identifier of the written type (`LoggedStore`, `PagedKv`).
+    pub ty_idents: Vec<String>,
+    /// When the written type is a type parameter in scope (of the enclosing function, `impl` or
+    /// `trait`): the last path segment of each of its trait bounds, inline or in a `where` clause.
+    pub param_bounds: Option<Vec<String>>,
+    /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// A call among the conjuncts of a quantifier's guard: `name(args..)`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GuardCall {
+    /// The called path's last segment.
+    pub name: String,
+    /// The arguments that are a single identifier, by name.
+    pub args: Vec<String>,
+}
+
+/// A quantifier (`forall`, `exists`, `choose`) with its binders and guard.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuantInfo {
+    /// The binders, in order.
+    pub binders: Vec<QuantBinder>,
+    /// The calls among the `&&` / `&&&` conjuncts (through parentheses) of the antecedent of the
+    /// body's top-level `==>`; empty when the body is no implication.
+    pub guard: Vec<GuardCall>,
+    /// The enclosing function.
+    pub func: Option<FnCtx>,
+    /// Line of the opening `|`.
+    pub line: u32,
+    /// Column of the opening `|`.
+    pub col: u32,
+}
+
 /// Facts of one parsed source file. Immutable after [`ParsedFile::parse`].
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ParsedFile {
@@ -878,6 +921,8 @@ pub struct ParsedFile {
     pub fields: Vec<FieldInfo>,
     /// `assume_specification` items.
     pub assume_specs: Vec<AssumeSpecInfo>,
+    /// Quantifiers (`forall`, `exists`, `choose`) with their binders and guards.
+    pub quantifiers: Vec<QuantInfo>,
     /// Paths used as expressions, in source order.
     pub expr_paths: Vec<ExprPathInfo>,
     /// `let` type annotations, in source order.
@@ -1367,6 +1412,126 @@ fn derives(attrs: &[verus_syn::Attribute]) -> Vec<DeriveInfo> {
     out
 }
 
+/// Each identifier in a compact token string (`LoggedStore<PagedKv>` -> `LoggedStore`, `PagedKv`).
+fn idents_of(s: &str) -> Vec<String> {
+    s.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|w| {
+            w.chars()
+                .next()
+                .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Type parameters of `g` with the last segment of each trait bound, inline or in its `where`
+/// clause.
+fn generic_bounds(g: &verus_syn::Generics) -> Vec<(String, Vec<String>)> {
+    let bound_names = |bs: &verus_syn::punctuated::Punctuated<
+        verus_syn::TypeParamBound,
+        verus_syn::Token![+],
+    >| {
+        bs.iter()
+            .filter_map(|b| match b {
+                verus_syn::TypeParamBound::Trait(t) => {
+                    t.path.segments.last().map(|x| x.ident.to_string())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out: Vec<(String, Vec<String>)> = g
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            verus_syn::GenericParam::Type(t) => Some((t.ident.to_string(), bound_names(&t.bounds))),
+            _ => None,
+        })
+        .collect();
+    for pred in g.where_clause.iter().flat_map(|w| w.predicates.iter()) {
+        if let verus_syn::WherePredicate::Type(pt) = pred
+            && let verus_syn::Type::Path(tp) = &pt.bounded_ty
+            && tp.qself.is_none()
+            && tp.path.segments.len() == 1
+        {
+            let name = tp.path.segments[0].ident.to_string();
+            let extra = bound_names(&pt.bounds);
+            if let Some(e) = out.iter_mut().find(|(n, _)| *n == name) {
+                e.1.extend(extra);
+            } else {
+                out.push((name, extra));
+            }
+        }
+    }
+    out
+}
+
+/// `e` without enclosing parentheses, invisible groups or a block holding only it.
+fn strip_parens(e: &verus_syn::Expr) -> &verus_syn::Expr {
+    match e {
+        verus_syn::Expr::Paren(p) => strip_parens(&p.expr),
+        verus_syn::Expr::Group(g) => strip_parens(&g.expr),
+        verus_syn::Expr::Block(b) if b.label.is_none() && b.block.stmts.len() == 1 => {
+            match &b.block.stmts[0] {
+                verus_syn::Stmt::Expr(x, None) => strip_parens(x),
+                _ => e,
+            }
+        }
+        _ => e,
+    }
+}
+
+/// The conjuncts of `e`, split at `&&` and `&&&` through parentheses.
+fn conjuncts<'a>(e: &'a verus_syn::Expr, out: &mut Vec<&'a verus_syn::Expr>) {
+    match strip_parens(e) {
+        verus_syn::Expr::Binary(b) if matches!(b.op, verus_syn::BinOp::And(_)) => {
+            conjuncts(&b.left, out);
+            conjuncts(&b.right, out);
+        }
+        verus_syn::Expr::BigAnd(b) => {
+            for x in &b.exprs {
+                conjuncts(&x.expr, out);
+            }
+        }
+        x => out.push(x),
+    }
+}
+
+/// The calls among the conjuncts of the antecedent of `body`'s top-level `==>`.
+fn guard_calls(body: &verus_syn::Expr) -> Vec<GuardCall> {
+    let verus_syn::Expr::Binary(b) = strip_parens(body) else {
+        return Vec::new();
+    };
+    if !matches!(b.op, verus_syn::BinOp::Imply(_)) {
+        return Vec::new();
+    }
+    let mut cs = Vec::new();
+    conjuncts(&b.left, &mut cs);
+    cs.into_iter()
+        .filter_map(|c| match c {
+            verus_syn::Expr::Call(call) => match strip_parens(&call.func) {
+                verus_syn::Expr::Path(p) => p.path.segments.last().map(|seg| GuardCall {
+                    name: seg.ident.to_string(),
+                    args: call
+                        .args
+                        .iter()
+                        .filter_map(|a| match strip_parens(a) {
+                            verus_syn::Expr::Path(ap)
+                                if ap.qself.is_none() && ap.path.segments.len() == 1 =>
+                            {
+                                Some(ap.path.segments[0].ident.to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                }),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 /// The type parameters' names, skipping lifetimes and const parameters.
 fn fn_type_params(g: &verus_syn::Generics) -> Vec<String> {
     g.params
@@ -1547,6 +1712,8 @@ struct Collector {
     func: Option<FnCtx>,
     /// The next closure is a quantifier body.
     quantifier: bool,
+    /// Type parameters in scope with their trait bounds, innermost scope last (`impl`, `trait`, function).
+    generics: Vec<Vec<(String, Vec<String>)>>,
 }
 
 impl Collector {
@@ -1757,6 +1924,57 @@ impl Collector {
         self.func.replace(ctx)
     }
 
+    /// The trait bounds of type parameter `name`, from the innermost scope that declares it.
+    fn param_bounds(&self, name: &str) -> Option<Vec<String>> {
+        self.generics.iter().rev().find_map(|scope| {
+            scope
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b.clone())
+        })
+    }
+
+    /// Record a quantifier whose operand is closure `c`.
+    fn record_quantifier(&mut self, c: &verus_syn::ExprClosure) {
+        let binders = c
+            .inputs
+            .iter()
+            .map(|a| {
+                let (pat, ty) = match &a.pat {
+                    verus_syn::Pat::Type(t) => (&*t.pat, Some(&*t.ty)),
+                    p => (p, None),
+                };
+                let (line, col) = pos(verus_syn::spanned::Spanned::span(pat));
+                let ty_text = ty.map(|t| compact(quote_tokens(t)));
+                let ty_idents = ty_text.as_deref().map(idents_of).unwrap_or_default();
+                let param_bounds = match ty {
+                    Some(verus_syn::Type::Path(tp))
+                        if tp.qself.is_none() && tp.path.segments.len() == 1 =>
+                    {
+                        self.param_bounds(&tp.path.segments[0].ident.to_string())
+                    }
+                    _ => None,
+                };
+                QuantBinder {
+                    name: compact(quote_tokens(pat)),
+                    ty: ty_text,
+                    ty_idents,
+                    param_bounds,
+                    line,
+                    col,
+                }
+            })
+            .collect();
+        let (line, col) = pos(c.or1_token.span);
+        self.out.quantifiers.push(QuantInfo {
+            binders,
+            guard: guard_calls(&c.body),
+            func: self.func.clone(),
+            line,
+            col,
+        });
+    }
+
     /// Parse and visit a `verus! { }` body; `top`: a top-level body, whose items are the
     /// file's surface.
     fn verus_body(&mut self, body: TokenStream, top: bool) {
@@ -1877,7 +2095,9 @@ impl<'ast> Visit<'ast> for Collector {
         self.record_fn(end, &i.sig, body, &i.attrs, is_pub(&i.vis));
         self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, is_pub(&i.vis));
         let saved = self.enter_fn(&i.sig);
+        self.generics.push(generic_bounds(&i.sig.generics));
         visit::visit_item_fn(self, i);
+        self.generics.pop();
         self.func = saved;
     }
 
@@ -1887,7 +2107,9 @@ impl<'ast> Visit<'ast> for Collector {
         self.record_fn(end, &i.sig, Some(&i.block), &i.attrs, is_pub(&i.vis));
         self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, is_pub(&i.vis));
         let saved = self.enter_fn(&i.sig);
+        self.generics.push(generic_bounds(&i.sig.generics));
         visit::visit_impl_item_fn(self, i);
+        self.generics.pop();
         self.func = saved;
     }
 
@@ -1902,7 +2124,9 @@ impl<'ast> Visit<'ast> for Collector {
         self.record_fn(end, &i.sig, i.default.as_ref(), &i.attrs, true);
         self.record_item(ItemKind::Fn, &i.sig.ident, &i.attrs, self.trait_pub);
         let saved = self.enter_fn(&i.sig);
+        self.generics.push(generic_bounds(&i.sig.generics));
         visit::visit_trait_item_fn(self, i);
+        self.generics.pop();
         self.func = saved;
     }
 
@@ -1939,7 +2163,9 @@ impl<'ast> Visit<'ast> for Collector {
         }
         let saved = self.impl_ctx.replace(ctx);
         let saved_trait = std::mem::replace(&mut self.in_trait, false);
+        self.generics.push(generic_bounds(&i.generics));
         visit::visit_item_impl(self, i);
+        self.generics.pop();
         self.impl_ctx = saved;
         self.in_trait = saved_trait;
     }
@@ -1958,7 +2184,9 @@ impl<'ast> Visit<'ast> for Collector {
         let saved = self.impl_ctx.take();
         let saved_trait = std::mem::replace(&mut self.in_trait, true);
         let saved_pub = std::mem::replace(&mut self.trait_pub, is_pub(&i.vis));
+        self.generics.push(generic_bounds(&i.generics));
         visit::visit_item_trait(self, i);
+        self.generics.pop();
         self.impl_ctx = saved;
         self.in_trait = saved_trait;
         self.trait_pub = saved_pub;
@@ -2088,6 +2316,7 @@ impl<'ast> Visit<'ast> for Collector {
 
     fn visit_expr_closure(&mut self, c: &'ast verus_syn::ExprClosure) {
         if std::mem::replace(&mut self.quantifier, false) {
+            self.record_quantifier(c);
             visit::visit_expr_closure(self, c);
             return;
         }

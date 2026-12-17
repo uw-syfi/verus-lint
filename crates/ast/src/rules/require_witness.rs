@@ -10,6 +10,12 @@
 //!   no parameters and no `requires` (each of these could hide an unsatisfiable premise), no
 //!   `external*` or `cfg`/`cfg_attr` attribute, and no `admit(..)`, `assume(..)` or
 //!   `assume_specification` in its body.
+//! * `exec` (default false): the witness may instead be an exec `fn` inside `verus!` (no mode, or
+//!   `exec`), under the same rules (free, a body, no type parameters, no parameters, no `requires`
+//!   beyond `assumed`, no `external*`/`cfg` attribute, no `admit`/`assume`), whose every `while`,
+//!   `loop` and `for` carries `decreases` in its header: it must terminate for its `ensures` to
+//!   say anything. Verus checks the exec body, so it can build values no spec function can name
+//!   (a program read through executable code, vectors, per-rank layouts).
 //! * `assumed` (default none): premises the witness may require instead of stating: named facts
 //!   no proof can discharge but the release discloses (a fact about mathematics, such as the
 //!   exponential's, that the verifier cannot define). Each conjunct of the witness's `requires`
@@ -62,6 +68,8 @@ struct Params {
     premises: Vec<String>,
     #[serde(default)]
     assumed: Vec<String>,
+    #[serde(default)]
+    exec: bool,
 }
 
 struct Rule(Params);
@@ -379,8 +387,14 @@ impl Rule {
     /// and assumed steps.
     fn form_problems(&self, f: &ParsedFile, w: &FnInfo) -> Vec<String> {
         let mut bad = Vec::new();
-        if w.mode != FnMode::Proof || !w.explicit_mode || w.axiom || !w.in_verus {
-            bad.push("is not a `proof fn` inside `verus!`".to_string());
+        let proof = w.mode == FnMode::Proof && w.explicit_mode && !w.axiom;
+        let exec = self.0.exec && w.mode == FnMode::Exec;
+        if !(proof || exec) || !w.in_verus {
+            bad.push(if self.0.exec {
+                "is not a `proof fn` or an exec `fn` inside `verus!`".to_string()
+            } else {
+                "is not a `proof fn` inside `verus!`".to_string()
+            });
         }
         if w.impl_self.is_some() || w.in_trait || w.impl_trait.is_some() {
             bad.push("is a method, not a free function".to_string());
@@ -427,6 +441,9 @@ impl Rule {
         }
         if let Some((a, b)) = w.body_span {
             let body = f.tokens_between(a, b);
+            if exec {
+                bad.extend(loops_without_decreases(body));
+            }
             for (k, tok) in body.iter().enumerate() {
                 let call = body
                     .get(k + 1)
@@ -562,6 +579,36 @@ impl AstRule for Rule {
     }
 }
 
+/// Each `while`, `loop` or `for` of `body` with no `decreases` in its header (between the
+/// keyword and the loop body's `{`): an exec witness must terminate, or its `ensures` is never
+/// reached and states nothing.
+fn loops_without_decreases(body: &[Tok]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for (k, tok) in body.iter().enumerate() {
+        if !(tok.is_ident("while") || tok.is_ident("loop") || tok.is_ident("for")) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut decreases = false;
+        for t in &body[k + 1..] {
+            match t.kind {
+                TokKind::Open if depth == 0 && t.text == "{" => break,
+                TokKind::Open => depth += 1,
+                TokKind::Close => depth = depth.saturating_sub(1),
+                _ if depth == 0 && t.is_ident("decreases") => decreases = true,
+                _ => {}
+            }
+        }
+        if !decreases {
+            bad.push(format!(
+                "has a `{}` at line {} with no `decreases`: an exec witness must terminate",
+                tok.text, tok.line
+            ));
+        }
+    }
+    bad
+}
+
 #[cfg(test)]
 mod tests {
     use crate::check_snippet;
@@ -576,6 +623,78 @@ mod tests {
     fn run(witness: &str) -> Vec<crate::Diagnostic> {
         let src = format!("verus! {{\n{THEOREM}{witness}\n}}\n");
         check_snippet("require_witness", CFG, &[("a/src/lib.rs", &src)]).unwrap()
+    }
+
+    #[test]
+    fn exec_witness_only_when_enabled_and_terminating() {
+        let ens = "ensures\n        deploy_ok::<Tp2, Req>(sd),\n        all_ranks(rs(), sd.world) && covered(sd.kset),\n        sd.rho != exact(),";
+        let exec_cfg = format!("{CFG}\nexec = true");
+        let check = |cfg: &str, w: &str| {
+            let src = format!("verus! {{\n{THEOREM}{w}\n}}\n");
+            check_snippet("require_witness", cfg, &[("a/src/lib.rs", &src)]).unwrap()
+        };
+        let plain = format!(
+            "fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let v = vec![1u8, 2]; build(v) }}"
+        );
+        // Off by default: an exec witness is refused.
+        let d = check(CFG, &plain);
+        assert!(
+            d.iter().any(|x| x.message.contains("not a `proof fn`")),
+            "{d:#?}"
+        );
+        // Enabled: an exec fn, and a proof fn, pass.
+        assert_eq!(check(&exec_cfg, &plain), []);
+        let exec_kw = plain.replacen("fn lemma_witness", "exec fn lemma_witness", 1);
+        assert_eq!(check(&exec_cfg, &exec_kw), []);
+        let proof =
+            format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ lemma_build() }}");
+        assert_eq!(check(&exec_cfg, &proof), []);
+        // A loop with decreases passes; one without is refused, whichever kind.
+        let ok_loop = format!(
+            "fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let mut i = 0; while i < 2\n invariant i <= 2,\n decreases 2 - i,\n {{ i += 1; }} build(i) }}"
+        );
+        assert_eq!(check(&exec_cfg, &ok_loop), []);
+        for bad_loop in [
+            "let mut i = 0; while i < 2 { i += 1; } build(i)",
+            "loop { if done() { break; } } build(0)",
+            "for i in iter(f(x)) { g(i); } build(0)",
+        ] {
+            let w = format!("fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ {bad_loop} }}");
+            let d = check(&exec_cfg, &w);
+            assert!(
+                d.iter().any(|x| x.message.contains("with no `decreases`")),
+                "{bad_loop}: {d:#?}"
+            );
+        }
+        // The other form rules still hold for an exec witness.
+        let req = format!(
+            "fn lemma_witness(n: u8) -> (sd: Deploy)\n    requires n > 0,\n    {ens}\n{{ build(n) }}"
+        );
+        let d = check(&exec_cfg, &req);
+        assert!(
+            d.iter().any(|x| x.message.contains("has parameters")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter().any(|x| x.message.contains("has requires")),
+            "{d:#?}"
+        );
+        let ext = format!(
+            "#[verifier::external_body]\nfn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ build(0) }}"
+        );
+        let d = check(&exec_cfg, &ext);
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("verifier::external_body")),
+            "{d:#?}"
+        );
+        let implied = "fn lemma_witness() -> (sd: Deploy)\n    ensures sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{ build(0) }";
+        let d = check(&exec_cfg, implied);
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("does not state premise `deploy_ok(..)`")),
+            "{d:#?}"
+        );
     }
 
     #[test]
