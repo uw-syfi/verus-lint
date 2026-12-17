@@ -240,7 +240,7 @@ fn scan_line(body: &str, found: &mut impl FnMut(usize, Kind, &str)) {
 }
 
 /// Can the text after a `[label]:` be a reference definition's destination (one token, then
-/// nothing or a quoted or parenthesized title)? Else the `[label]` is a shortcut link (CommonMark).
+/// nothing or a quoted or parenthesized title)? Else the `[label]` is a shortcut link (the Markdown rule).
 fn may_define(rest: &str) -> bool {
     let rest = rest.trim();
     let Some(dest) = rest.split_whitespace().next() else {
@@ -540,6 +540,34 @@ fn manifest_strings(v: &toml::Value, out: &mut BTreeSet<String>, deps: &mut BTre
     }
 }
 
+/// The features of a manifest's `[features]` table reached from `default` and from every feature
+/// `named` says another manifest names.
+fn features_on(feats: Option<&toml::Table>, named: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    let mut todo: Vec<String> = vec!["default".to_string()];
+    if let Some(fs) = feats {
+        todo.extend(fs.keys().filter(|f| named(f.as_str())).cloned());
+    }
+    while let Some(f) = todo.pop() {
+        if !set.insert(f.clone()) {
+            continue;
+        }
+        let Some(list) = feats
+            .and_then(|fs| fs.get(&f))
+            .and_then(toml::Value::as_array)
+        else {
+            continue;
+        };
+        for x in list.iter().filter_map(toml::Value::as_str) {
+            let x = x.strip_prefix("dep:").unwrap_or(x);
+            if !x.contains('/') {
+                todo.push(x.to_string());
+            }
+        }
+    }
+    set
+}
+
 impl<'a> Gate<'a> {
     fn new(ctx: &WorkspaceCtx<'a>, deps: &mut BTreeSet<String>) -> Self {
         let manifest = |dir: &str| {
@@ -583,35 +611,11 @@ impl<'a> Gate<'a> {
                     .map(|(_, s)| s)
                     .chain([&root])
                     .any(|s| {
-                        s.iter().any(|x| {
-                            x == f
-                                || x.strip_suffix(f)
-                                    .is_some_and(|p| p.ends_with('/') || p.ends_with("?/"))
-                        })
+                        s.iter()
+                            .any(|x| x == f || x.strip_suffix(f).is_some_and(|p| p.ends_with('/')))
                     })
             };
-            let mut set: BTreeSet<String> = BTreeSet::new();
-            let mut todo: Vec<String> = vec!["default".to_string()];
-            if let Some(fs) = feats {
-                todo.extend(fs.keys().filter(|f| named(f.as_str())).cloned());
-            }
-            while let Some(f) = todo.pop() {
-                if !set.insert(f.clone()) {
-                    continue;
-                }
-                let Some(list) = feats
-                    .and_then(|fs| fs.get(&f))
-                    .and_then(toml::Value::as_array)
-                else {
-                    continue;
-                };
-                for x in list.iter().filter_map(toml::Value::as_str) {
-                    let x = x.strip_prefix("dep:").unwrap_or(x);
-                    if !x.contains('/') {
-                        todo.push(x.to_string());
-                    }
-                }
-            }
+            let set = features_on(feats, named);
             on.insert(c.name.as_str(), Some(set));
         }
         let crate_of: BTreeMap<&str, &str> = ctx
@@ -625,10 +629,16 @@ impl<'a> Gate<'a> {
             crate_of,
             off_files: BTreeMap::new(),
         };
+        gate.off_files = gate.gated_files(&ctx.ws.files);
+        gate
+    }
+
+    /// Files compiled only under a `mod` gated on features that are off, with one such feature.
+    fn gated_files(&self, files: &'a [ParsedFile]) -> BTreeMap<&'a str, String> {
         let mut off_files = BTreeMap::new();
-        for f in &ctx.ws.files {
+        for f in files {
             for m in f.mods.iter().filter(|m| m.path_attr.is_none()) {
-                let Some(feat) = gate.all_off(f.path.as_str(), &m.cfg_features) else {
+                let Some(feat) = self.all_off(f.path.as_str(), &m.cfg_features) else {
                     continue;
                 };
                 let base = f.path.strip_suffix(".rs").unwrap_or(&f.path);
@@ -637,7 +647,7 @@ impl<'a> Gate<'a> {
                     _ => base.to_string(),
                 };
                 let child = format!("{dir}/{}", m.name);
-                for g in &ctx.ws.files {
+                for g in files {
                     let p = g.path.as_str();
                     if p == format!("{child}.rs") || p.starts_with(&format!("{child}/")) {
                         off_files.insert(p, feat.clone());
@@ -645,8 +655,7 @@ impl<'a> Gate<'a> {
                 }
             }
         }
-        gate.off_files = off_files;
-        gate
+        off_files
     }
 
     /// One of `features` when every one is off for the crate of file `path` (`None` for none).
