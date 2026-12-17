@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.30
+
+- `named_items`' md registry takes `columns` (the first a table has names the functions, as trust rows write `Items` or
+  `Function`), replacing `column`.
+
 ## 0.8.29
 
 - New rule `named_items` (workspace): every `uninterp spec fn` (`uninterp = true`, default) and every `spec fn` whose

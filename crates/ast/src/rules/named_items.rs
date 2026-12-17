@@ -11,9 +11,10 @@
 //!   `[package.metadata.verus] verify = true`.
 //! * `registry`: `{ dir, kind }`. `kind = "toml"`: each `.toml` file under `dir` is one entry and
 //!   names the functions in its `names = [..]` array; an entry name that matches no function is
-//!   a finding (the function was deleted, so its entry goes). `kind = "md"` with `column`: each
+//!   a finding (the function was deleted, so its entry goes). `kind = "md"` with `columns`: each
 //!   `.md` file under `dir` (a directory ledger, one row per file) names the functions written
-//!   backticked in that column of its table rows (`Items`), a span `a::b::f` naming `f`.
+//!   backticked in the first of those columns its table has (`Items`, `Function`), a span
+//!   `a::b::f` naming `f`.
 //! * `baseline`: `[{ name, owner }]`, functions not yet named, each with the owner who writes its
 //!   entry. A baseline name that is named by an entry, or that matches no function, is itself a
 //!   finding, so the list only shrinks.
@@ -55,7 +56,8 @@ const fn yes() -> bool {
 struct Registry {
     dir: String,
     kind: String,
-    column: Option<String>,
+    #[serde(default)]
+    columns: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,10 +93,11 @@ struct Rule {
 /// or a bad glob.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    match (p.registry.kind.as_str(), &p.registry.column) {
-        ("toml", _) | ("md", Some(_)) => {}
-        ("md", None) => bail!("rule `{ID}`: an md registry needs its `column`"),
-        (k, _) => bail!("rule `{ID}`: registry kind `{k}` is not `toml` or `md`"),
+    match p.registry.kind.as_str() {
+        "toml" => {}
+        "md" if !p.registry.columns.is_empty() => {}
+        "md" => bail!("rule `{ID}`: an md registry needs its `columns`"),
+        k => bail!("rule `{ID}`: registry kind `{k}` is not `toml` or `md`"),
     }
     if !p.uninterp && p.names.is_empty() {
         bail!("rule `{ID}`: set `uninterp = true` or `names`");
@@ -167,7 +170,6 @@ impl Rule {
         let mut out = Vec::new();
         let mut errs = Vec::new();
         if self.p.registry.kind == "md" {
-            let col = self.p.registry.column.as_deref().unwrap_or("Items");
             if let Some(ledger) = ctx.ledger(dir) {
                 for f in &ledger.files {
                     let mut names = Vec::new();
@@ -391,7 +393,7 @@ mod tests {
 
     #[test]
     fn md_rows_name_items_by_column() {
-        let cfg = "registry = { dir = \"tcb/TRUSTED.d\", kind = \"md\", column = \"Items\" }\nverified_only = false\n";
+        let cfg = "registry = { dir = \"tcb/TRUSTED.d\", kind = \"md\", columns = [\"Items\", \"Function\"] }\nverified_only = false\n";
         let row = "| Row | Items |\n| --- | --- |\n| `r` | `a::slot_holds` (uninterpreted), `cache_fact` |\n";
         assert_eq!(
             run(cfg, &[("tcb/TRUSTED.d/r.md", row)]),
