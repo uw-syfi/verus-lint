@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.34
+
+- `doc_link_targets` finds three more shapes rustdoc refuses: a link to an item defined only under
+  `#[cfg(feature = "f")]` (or in a module so gated) for features `cargo doc --workspace` leaves off (not reached from
+  the crate's `default`, named by no other workspace manifest outside dev-dependencies); a bare single-segment name
+  that no item, import or identifier token of the workspace has and that is no primitive, standard-prelude item,
+  standard macro or dependency crate (skipped in a file with a glob import from outside the workspace, except the
+  new `closed_globs`, default `vstd::prelude`); and links in docs of public fields of public structs and of impls
+  of public types or traits, which it now judges. Docs of items compiled out by an off feature are not judged.
+
 ## 0.8.33
 
 - New rule `doc_link_targets` (workspace): an intra-doc link (`[`path`]`, `[text](path)`, `[label]: path` in a `///` or
