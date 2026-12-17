@@ -540,9 +540,25 @@ fn manifest_strings(v: &toml::Value, out: &mut BTreeSet<String>, deps: &mut BTre
     }
 }
 
+/// One built dependency of a member, `workspace = true` filled in from `[workspace.dependencies]`.
+struct Dep {
+    /// The member it names (`None`: not a workspace member).
+    member: Option<usize>,
+    /// Its `default` feature is on (no `default-features = false`).
+    default: bool,
+    /// The features it lists.
+    features: Vec<String>,
+    /// `optional = true`: built only once a feature enables it.
+    optional: bool,
+}
+
 /// A dependency spec of a manifest, with `workspace = true` filled in from the root's
 /// `[workspace.dependencies]`: (package name, default features on, listed features, optional).
-fn dep_spec(key: &str, v: &toml::Value, ws_deps: Option<&toml::Table>) -> (String, bool, Vec<String>, bool) {
+fn dep_spec(
+    key: &str,
+    v: &toml::Value,
+    ws_deps: Option<&toml::Table>,
+) -> (String, bool, Vec<String>, bool) {
     let t = v.as_table();
     let get = |k: &str| t.and_then(|t| t.get(k));
     let inherited = get("workspace").and_then(toml::Value::as_bool) == Some(true);
@@ -572,18 +588,18 @@ fn dep_spec(key: &str, v: &toml::Value, ws_deps: Option<&toml::Table>) -> (Strin
 /// `[build-dependencies]`, top level and per `[target.*]` (never `[dev-dependencies]`), as
 /// (key, spec) pairs.
 fn built_deps(doc: &toml::Table) -> Vec<(&str, &toml::Value)> {
-    let mut tables: Vec<&toml::Table> = Vec::new();
-    let mut take = |t: &toml::Table| {
+    fn take<'t>(t: &'t toml::Table, tables: &mut Vec<&'t toml::Table>) {
         for k in ["dependencies", "build-dependencies", "build_dependencies"] {
             if let Some(d) = t.get(k).and_then(toml::Value::as_table) {
                 tables.push(d);
             }
         }
-    };
-    take(doc);
+    }
+    let mut tables: Vec<&toml::Table> = Vec::new();
+    take(doc, &mut tables);
     if let Some(ts) = doc.get("target").and_then(toml::Value::as_table) {
         for t in ts.values().filter_map(toml::Value::as_table) {
-            take(t);
+            take(t, &mut tables);
         }
     }
     tables
@@ -602,47 +618,51 @@ fn features_on(
     docs: &[Option<toml::Table>],
     ws_deps: Option<&toml::Table>,
 ) -> Vec<BTreeSet<String>> {
+    type Todo = Vec<(usize, String)>;
     let norm = |n: &str| n.replace('-', "_");
     let member: BTreeMap<String, usize> = names
         .iter()
         .enumerate()
         .map(|(i, n)| (norm(n), i))
         .collect();
-    // Per member: dependency key -> (member index, default on, listed features, optional).
-    let deps: Vec<BTreeMap<String, (Option<usize>, bool, Vec<String>, bool)>> = docs
+    // Per member: dependency key -> its spec (a key listed in several tables: merged).
+    let deps: Vec<BTreeMap<String, Dep>> = docs
         .iter()
         .map(|d| {
             let mut m = BTreeMap::new();
             for (k, v) in d.iter().flat_map(built_deps) {
                 let (pkg, default, feats, optional) = dep_spec(k, v, ws_deps);
-                let e = m.entry(k.to_string()).or_insert((
-                    member.get(&norm(&pkg)).copied(),
-                    false,
-                    Vec::new(),
-                    true,
-                ));
-                e.1 |= default;
-                e.2.extend(feats);
-                e.3 &= optional;
+                let e = m.entry(k.to_string()).or_insert(Dep {
+                    member: member.get(&norm(&pkg)).copied(),
+                    default: false,
+                    features: Vec::new(),
+                    optional: true,
+                });
+                e.default |= default;
+                e.features.extend(feats);
+                e.optional &= optional;
             }
             m
         })
         .collect();
     let mut on: Vec<BTreeSet<String>> = vec![BTreeSet::new(); names.len()];
     let mut enabled: BTreeSet<(usize, String)> = BTreeSet::new();
-    let mut todo: Vec<(usize, String)> = Vec::new();
+    let mut todo: Todo = Vec::new();
     // Turning on dependency `key` of member `i`: the target member's default and listed features.
-    let enable = |i: usize, key: &str, todo: &mut Vec<(usize, String)>, enabled: &mut BTreeSet<(usize, String)>| {
-        let Some((Some(j), default, feats, _)) = deps[i].get(key) else {
+    let enable = |i: usize, key: &str, todo: &mut Todo, enabled: &mut BTreeSet<(usize, String)>| {
+        let Some(d) = deps[i].get(key) else {
+            return;
+        };
+        let Some(j) = d.member else {
             return;
         };
         if !enabled.insert((i, key.to_string())) {
             return;
         }
-        if *default {
-            todo.push((*j, "default".to_string()));
+        if d.default {
+            todo.push((j, "default".to_string()));
         }
-        todo.extend(feats.iter().map(|f| (*j, f.clone())));
+        todo.extend(d.features.iter().map(|f| (j, f.clone())));
     };
     for i in 0..names.len() {
         if docs[i].is_none() {
@@ -650,7 +670,7 @@ fn features_on(
         }
         todo.push((i, "default".to_string()));
         for (k, d) in &deps[i] {
-            if !d.3 {
+            if !d.optional {
                 enable(i, k, &mut todo, &mut enabled);
             }
         }
@@ -677,8 +697,8 @@ fn features_on(
                     enable(i, d, &mut todo, &mut enabled);
                 }
                 // `d?/g` turns g on only when d is on some other way; judged on (conservative).
-                if let Some((Some(j), ..)) = deps[i].get(d) {
-                    todo.push((*j, g.to_string()));
+                if let Some(j) = deps[i].get(d).and_then(|d| d.member) {
+                    todo.push((j, g.to_string()));
                 }
             } else {
                 todo.push((i, x.to_string()));
