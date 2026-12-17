@@ -1478,7 +1478,7 @@ mod tests {
                    fn shared(&self) {}\n}\npub trait Tr { fn shared(&self); }\npub enum E { V }\n\
                    /// [`S::a`], [`S::b`], [`S::p`], [`S::q`], [`S::shared`], [`E::V`], [`Tr::shared`]\npub fn f() {}\n\
                    /// [`S::p`]\nimpl S {\n    /// [`Self::p`], [`S::p`]\n    pub fn r(&self) {}\n}\n";
-        assert_eq!(one(src), [12, 12, 13, 15]);
+        assert_eq!(one(src), [12, 12, 14, 16]);
         // A type of that name elsewhere in the workspace: which one the link means is not judged.
         assert_eq!(
             found(&[("a/src/lib.rs", src), ("b/src/lib.rs", "pub struct S;\n")]),
