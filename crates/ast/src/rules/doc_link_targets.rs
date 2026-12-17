@@ -471,8 +471,12 @@ impl AstRule for Rule {
                 continue;
             }
             let lines: Vec<&str> = f.source.lines().collect();
+            let in_string = string_lines(&f.tokens);
             for link in doc_links(&f.source) {
-                if f.is_test_line(link.line) || !documented(f, &lines, link.line) {
+                if f.is_test_line(link.line)
+                    || in_string.contains(&link.line)
+                    || !documented(f, &lines, link.line)
+                {
                     continue;
                 }
                 let Some(segs) = segments(&link.target) else {
@@ -487,6 +491,16 @@ impl AstRule for Rule {
             }
         }
     }
+}
+
+/// The lines inside multi-line string literals (a `//!` line in a raw string is text, not a doc).
+fn string_lines(toks: &[Tok]) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for t in toks.iter().filter(|t| t.kind == TokKind::Literal) {
+        let n = u32::try_from(t.text.matches('\n').count()).unwrap_or(0);
+        out.extend(t.line + 1..=t.line + n);
+    }
+    out
 }
 
 /// An attribute line that keeps its item only in a Verus build (`cfg(verus_keep_ghost)`, not under `not`).
@@ -708,7 +722,7 @@ mod tests {
         let src = "verus! {\n/// [`inv`]\npub open spec fn other() -> bool { true }\n/// [`inv`]\nfn private() {}\n\
                    /// [`inv`]\n#[cfg(verus_keep_ghost)]\npub fn kept() {}\n/// [`inv`]\n#[inline]\npub fn shown() {}\n\
                    spec fn inv() -> bool { true }\n}\n";
-        assert_eq!(one(src), [10]);
+        assert_eq!(one(src), [9]);
     }
 
     #[test]
@@ -722,6 +736,12 @@ mod tests {
             ("a/src/ghost.rs", m),
         ]);
         assert_eq!(got, [("a/src/shown.rs".to_string(), 1)]);
+    }
+
+    #[test]
+    fn doc_text_in_a_string_literal_is_not_a_doc() {
+        let src = "pub fn f() -> &'static str {\n    r\"x\n/// [`inv`]\n//! [`inv`]\n\"\n}\nverus! { spec fn inv() -> bool { true } }\n";
+        assert_eq!(one(src), Vec::<u32>::new());
     }
 
     #[test]
