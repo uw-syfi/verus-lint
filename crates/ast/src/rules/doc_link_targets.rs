@@ -807,17 +807,33 @@ impl AstRule for Rule {
             let lines: Vec<&str> = f.source.lines().collect();
             let in_string = string_lines(&f.tokens);
             let open_glob = self.open_glob(f, &crates);
+            let inline_mods = inline_mod_spans(&f.tokens);
             for link in doc_links(&f.source) {
-                if f.is_test_line(link.line)
-                    || in_string.contains(&link.line)
-                    || !documented(f, &lines, link.line, &gate, &defs)
-                {
+                if f.is_test_line(link.line) || in_string.contains(&link.line) {
                     continue;
                 }
+                let Some(exported) = documented(f, &lines, link.line, &gate, &defs) else {
+                    continue;
+                };
                 let Some(segs) = segments(&link.target) else {
                     continue;
                 };
-                if let Some(msg) = self.fault(&segs, &defs, &crates, open_glob) {
+                let fault = self.fault(&segs, &defs, &crates, open_glob).or_else(|| {
+                    let private = Private {
+                        file: f,
+                        dir: &c.dir,
+                        files: &by_path,
+                        gate: &gate,
+                        defs: &defs,
+                    };
+                    (exported
+                        && !inline_mods
+                            .iter()
+                            .any(|&(a, b)| a <= link.line && link.line <= b))
+                    .then(|| private.fault(&segs))
+                    .flatten()
+                });
+                if let Some(msg) = fault {
                     out.push(
                         Diagnostic::at(&f.path, link.line, link.col, format!("doc link [`{}`]: {msg}", link.target))
                             .help("link a plain item, or write the name as a plain code span (`name`) without brackets"),
@@ -826,6 +842,209 @@ impl AstRule for Rule {
             }
         }
     }
+}
+
+/// The line spans of inline `mod name { .. }` bodies: a link there resolves in that module's
+/// scope, which the file's top-level items do not describe.
+fn inline_mod_spans(toks: &[Tok]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !t.is_ident("mod")
+            || !toks.get(i + 1).is_some_and(|n| n.kind == TokKind::Ident)
+            || !toks
+                .get(i + 2)
+                .is_some_and(|n| n.kind == TokKind::Open && n.text == "{")
+        {
+            continue;
+        }
+        let mut depth = 0u32;
+        let mut end = u32::MAX;
+        for u in &toks[i + 2..] {
+            match u.kind {
+                TokKind::Open => depth += 1,
+                TokKind::Close => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = u.line;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push((t.line, end));
+    }
+    out
+}
+
+/// The **private** check: a link in the doc of an exported item whose target resolves to an item
+/// that is not `pub` (rustdoc's `private_intra_doc_links`, an error under `-D warnings`).
+struct Private<'a, 'b> {
+    /// The linking file.
+    file: &'a ParsedFile,
+    /// Its crate's directory.
+    dir: &'a str,
+    files: &'b BTreeMap<&'a str, &'a ParsedFile>,
+    gate: &'b Gate<'a>,
+    defs: &'b Defs,
+}
+
+impl<'a> Private<'a, '_> {
+    /// Why the link with these segments names a non-`pub` item, if the rule is sure. It resolves
+    /// `name`, `self::name` and `crate::m::name` (`m` a module file of the crate) among the
+    /// module's top-level items, and `Owner::name` among the members of a type `Owner` that the
+    /// workspace defines once, at the top level of the linking file.
+    fn fault(&self, segs: &[String]) -> Option<String> {
+        let segs = if segs[0] == "self" { &segs[1..] } else { segs };
+        match segs {
+            [name] => self.in_module(self.file, name),
+            [first, rest @ ..] if first == "crate" && !rest.is_empty() => {
+                let (name, mods) = rest.split_last()?;
+                self.in_module(self.module_file(mods)?, name)
+            }
+            [owner, name] if !matches!(owner.as_str(), "crate" | "super" | "Self") => {
+                self.member(owner, name)
+            }
+            _ => None,
+        }
+    }
+
+    /// The file of module `crate::mods` in the linking file's crate.
+    fn module_file(&self, mods: &[String]) -> Option<&'a ParsedFile> {
+        let src = if self.dir.is_empty() {
+            "src".to_string()
+        } else {
+            format!("{}/src", self.dir)
+        };
+        if mods.is_empty() {
+            return self.files.get(format!("{src}/lib.rs").as_str()).copied();
+        }
+        let join = mods.join("/");
+        self.files
+            .get(format!("{src}/{join}.rs").as_str())
+            .or_else(|| self.files.get(format!("{src}/{join}/mod.rs").as_str()))
+            .copied()
+    }
+
+    /// `name` resolved among the top-level items of module file `g`: refused when some item
+    /// defines it, every such item is a live non-`pub` one, and no import or macro binds it.
+    fn in_module(&self, g: &ParsedFile, name: &str) -> Option<String> {
+        let mut found = false;
+        for s in &g.surface {
+            if s.keyword == "use" {
+                let bound = s
+                    .rename
+                    .as_deref()
+                    .unwrap_or_else(|| s.name.rsplit("::").next().unwrap_or(&s.name));
+                // A glob never shadows a top-level item, so only a named import counts.
+                if bound == name {
+                    return None;
+                }
+                continue;
+            }
+            if s.name != name {
+                continue;
+            }
+            if s.public || !self.live(g, s.keyword, name, s.line) {
+                return None;
+            }
+            found = true;
+        }
+        let macro_def = g
+            .tokens
+            .windows(3)
+            .any(|w| w[0].is_ident("macro_rules") && w[1].is_punct("!") && w[2].text == name);
+        (found && !macro_def).then(|| private_msg(name, "an item"))
+    }
+
+    /// Is the top-level item of `g` named `name` on `line` compiled into plain `cargo doc`: not
+    /// test code, not under an off feature, not ghost-only, and (a `fn`) an exec function.
+    fn live(&self, g: &ParsedFile, keyword: &str, name: &str, line: u32) -> bool {
+        if g.is_test_line(line) || self.gate.off_line(g, line).is_some() {
+            return false;
+        }
+        match keyword {
+            "fn" => g.fns.iter().any(|f| {
+                f.name == name
+                    && f.line == line
+                    && f.mode == FnMode::Exec
+                    && f.impl_self.is_none()
+                    && !f.in_trait
+            }),
+            "mod" => g.mods.iter().any(|m| {
+                m.name == name
+                    && m.line == line
+                    && !m.cfg_test
+                    && m.cfg_features.is_empty()
+                    && m.path_attr.is_none()
+                    && !m
+                        .attr_lines
+                        .iter()
+                        .any(|&l| ghost_only_attr(g.line_text(l)))
+            }),
+            _ => !g
+                .line_text(line.saturating_sub(1))
+                .contains("verus_keep_ghost"),
+        }
+    }
+
+    /// `Owner::name`: refused when `Owner` is a type the workspace defines once, at the top level
+    /// of the linking file, and every member `name` of it is a non-`pub` inherent exec method or a
+    /// non-`pub` field: no trait method, variant or public member of that name.
+    fn member(&self, owner: &str, name: &str) -> Option<String> {
+        let local = self
+            .file
+            .surface
+            .iter()
+            .any(|s| s.name == owner && matches!(s.keyword, "struct" | "enum" | "union"));
+        if !local || self.defs.owners.get(owner).copied().unwrap_or(0) != 1 {
+            return None;
+        }
+        let mut found = false;
+        for g in self.files.values() {
+            for f in g.fns.iter().filter(|f| f.name == name) {
+                if f.in_trait || f.impl_trait.is_some() {
+                    // A trait method of that name may be the target.
+                    return None;
+                }
+                if f.impl_self.as_deref() != Some(owner) {
+                    continue;
+                }
+                if f.public
+                    || f.mode != FnMode::Exec
+                    || g.is_test_line(f.line)
+                    || self.gate.off_line(g, f.line).is_some()
+                {
+                    return None;
+                }
+                found = true;
+            }
+            for x in g
+                .fields
+                .iter()
+                .filter(|x| x.strukt == owner && x.name == name)
+            {
+                if x.public || g.is_test_line(x.line) || self.gate.off_line(g, x.line).is_some() {
+                    return None;
+                }
+                found = true;
+            }
+        }
+        // A variant of that name is public with its enum.
+        let variant = self
+            .defs
+            .owner_plain
+            .contains(&(owner.to_string(), name.to_string()))
+            && !found;
+        (found && !variant).then(|| private_msg(&format!("{owner}::{name}"), "a member"))
+    }
+}
+
+fn private_msg(name: &str, what: &str) -> String {
+    format!(
+        "`{name}` resolves to {what} that is not `pub` (private, `pub(crate)` or restricted), and \
+         this item's doc is public: rustdoc refuses the link (`private_intra_doc_links`)"
+    )
 }
 
 /// The lines inside multi-line string literals (a `//!` line in a raw string is text, not a doc).
@@ -879,10 +1098,15 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
                 .copied()
         };
         let Some(parent) = parent else { return false };
+        let declared = parent
+            .surface
+            .iter()
+            .any(|s| s.keyword == "mod" && s.name == mods[k]);
         let public = parent
             .surface
             .iter()
-            .any(|s| s.keyword == "mod" && s.name == mods[k] && s.public);
+            .any(|s| s.keyword == "mod" && s.name == mods[k] && s.public)
+            || (!declared && macro_pub_mod(&parent.tokens, mods[k]));
         let ghost = parent.mods.iter().any(|m| {
             m.name == mods[k]
                 && (m.path_attr.is_some()
@@ -896,6 +1120,55 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
         }
     }
     true
+}
+
+/// Does a `macro_rules!` of the file declare module `name` as `pub`: some macro body emits
+/// `pub mod $x`, no macro body emits a non-`pub` `mod $x` or mentions `verus_keep_ghost` or
+/// `test`, and `name` is an identifier of the file outside the macro bodies (the invocation).
+fn macro_pub_mod(toks: &[Tok], name: &str) -> bool {
+    let mut emits = false;
+    let mut outside = false;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.is_ident("macro_rules")
+            && toks.get(i + 1).is_some_and(|n| n.is_punct("!"))
+            && toks.get(i + 3).is_some_and(|n| n.kind == TokKind::Open)
+        {
+            let mut depth = 0u32;
+            let mut j = i + 3;
+            while j < toks.len() {
+                match toks[j].kind {
+                    TokKind::Open => depth += 1,
+                    TokKind::Close => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if toks[j].is_ident("verus_keep_ghost") || toks[j].is_ident("test") {
+                    return false;
+                }
+                if toks[j].is_ident("mod") && toks.get(j + 1).is_some_and(|n| n.is_punct("$")) {
+                    let vis = j.checked_sub(1).map(|p| &toks[p]);
+                    if !vis.is_some_and(|v| v.is_ident("pub")) {
+                        return false;
+                    }
+                    emits = true;
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        if t.kind == TokKind::Ident && t.text == name {
+            outside = true;
+        }
+        i += 1;
+    }
+    emits && outside
 }
 
 /// The self type of an inherent `impl` whose keyword is on `line`: the last identifier outside
@@ -927,10 +1200,20 @@ fn inherent_self(toks: &[Tok], line: u32) -> Option<String> {
 /// the outer doc of a public item that survives erasure (not a `spec fn` or `proof fn`, not gated
 /// on `cfg(verus_keep_ghost)` or on features that are off), of a public field of a public struct,
 /// or of an impl of a public type or trait. Docs of variants and other places are not judged.
-fn documented(f: &ParsedFile, lines: &[&str], line: u32, gate: &Gate<'_>, defs: &Defs) -> bool {
+/// `Some(exported)`: rendered, and `exported` when the rule is sure the item is public API too
+/// (rustdoc's `private_intra_doc_links` judges only those): a top-level item, a method of a
+/// public type, or a field or impl as above. A method of a non-public type, a trait's own
+/// method and a nested item are rendered or not, but never `exported`.
+fn documented(
+    f: &ParsedFile,
+    lines: &[&str],
+    line: u32,
+    gate: &Gate<'_>,
+    defs: &Defs,
+) -> Option<bool> {
     let at = |n: u32| lines.get(n as usize - 1).copied().unwrap_or("");
     if at(line).trim_start().starts_with("//!") {
-        return true;
+        return Some(true);
     }
     // The end of the doc block, then the attributes up to the item's first code line.
     let mut n = line;
@@ -945,13 +1228,13 @@ fn documented(f: &ParsedFile, lines: &[&str], line: u32, gate: &Gate<'_>, defs: 
             code += 1;
         } else if t.starts_with("#[") || t.starts_with("#!") {
             if ghost_only_attr(t) {
-                return false;
+                return None;
             }
             // A multi-line attribute ends at its closing `]`.
             while (code as usize) < lines.len() && !at(code).trim_end().ends_with(']') {
                 code += 1;
                 if ghost_only_attr(at(code)) {
-                    return false;
+                    return None;
                 }
             }
             code += 1;
@@ -960,32 +1243,44 @@ fn documented(f: &ParsedFile, lines: &[&str], line: u32, gate: &Gate<'_>, defs: 
         }
     }
     if gate.off_line(f, first).is_some() || gate.off_line(f, code).is_some() {
-        return false;
+        return None;
     }
     let shown = |name: &str| defs.public_types.contains(name) || !defs.all_types.contains(name);
     let text = at(code).trim_start();
     if (text.starts_with("impl") && text[4..].starts_with(['<', ' ']))
         || text.starts_with("unsafe impl ")
     {
-        if let Some(ti) = f.trait_impls.iter().find(|t| t.line == code) {
-            return ti.self_type.as_deref().is_some_and(shown) && shown(ti.trait_name.as_str());
-        }
-        return inherent_self(&f.tokens, code).is_some_and(|s| defs.public_types.contains(&s));
+        let ok = f.trait_impls.iter().find(|t| t.line == code).map_or_else(
+            || inherent_self(&f.tokens, code).is_some_and(|s| defs.public_types.contains(&s)),
+            |ti| ti.self_type.as_deref().is_some_and(shown) && shown(ti.trait_name.as_str()),
+        );
+        return ok.then_some(true);
     }
     if let Some(field) = f.fields.iter().find(|x| x.line == code) {
-        return field.public && f.types.iter().any(|t| t.name == field.strukt && t.public);
+        let ok = field.public && f.types.iter().any(|t| t.name == field.strukt && t.public);
+        return ok.then_some(true);
     }
-    let Some(item) = f.items.iter().find(|i| i.line >= first && i.line <= code) else {
-        return false;
-    };
+    let item = f.items.iter().find(|i| i.line >= first && i.line <= code)?;
+    let top = f
+        .surface
+        .iter()
+        .any(|s| s.public && s.name == item.name && s.line == item.line);
     if item.kind == ItemKind::Fn {
-        return f
+        let func = f
             .fns
             .iter()
             .find(|g| g.line == item.line && g.name == item.name)
-            .is_some_and(|g| g.mode == FnMode::Exec && g.public);
+            .filter(|g| g.mode == FnMode::Exec && g.public)?;
+        let exported = match (&func.impl_self, &func.impl_trait) {
+            _ if func.in_trait => false,
+            (None, None) => top,
+            (Some(ty), None) => defs.public_types.contains(ty),
+            (Some(ty), Some(tr)) => shown(ty) && shown(tr),
+            (None, Some(_)) => false,
+        };
+        return Some(exported);
     }
-    item.public
+    item.public.then_some(top)
 }
 
 #[cfg(test)]
@@ -1205,6 +1500,89 @@ mod tests {
     fn inner_docs_are_read() {
         let src = "//! The crate; see [`inv`].\nverus! { spec fn inv() -> bool { true } }\n";
         assert_eq!(one(src), [1]);
+    }
+
+    #[test]
+    fn a_public_doc_linking_a_non_pub_item_is_refused() {
+        // #15985's [`group_judged`]: a `pub fn`'s doc links a private fn of its module.
+        let src = "verus! {\nfn group_judged() -> bool { true }\n/// Uses [`group_judged`].\npub fn row_match() {}\n\
+                   pub(crate) fn a() {}\npub(super) const B: u8 = 0;\npub(in crate) struct C;\npub fn d() {}\n\
+                   /// [`a`], [`B`], [`C`], [`d`], [`self::a`], [`crate::a`]\npub fn f() {}\n}\n";
+        assert_eq!(one(src), [3, 9, 9, 9, 9, 9]);
+        // The doc of a non-pub item is not public: no private link fault.
+        let private = src.replace("pub fn row_match", "pub(crate) fn row_match");
+        assert_eq!(one(&private), [9, 9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn inner_field_and_impl_docs_linking_non_pub_items_are_refused() {
+        let src = "//! See [`helper`].\nfn helper() {}\npub struct S {\n    /// [`helper`]\n    pub a: u8,\n}\n\
+                   /// [`helper`]\nimpl S {}\n";
+        assert_eq!(one(src), [1, 4, 7]);
+    }
+
+    #[test]
+    fn a_non_pub_target_the_rule_cannot_resolve_passes() {
+        // An import binds the name; a test-only or ghost item; a link inside an inline module; a
+        // method of a private type (never documented); a trait's own method doc; a `super::` path.
+        let src = "use crate::m::helper;\n#[cfg(test)]\nfn t_only() {}\nfn h() {}\npub mod m { pub fn helper() {} }\n\
+                   pub mod inner {\n    /// [`h`]\n    pub fn x() {}\n}\nstruct P;\nimpl P {\n    /// [`h`]\n    pub fn y() {}\n}\n\
+                   pub trait T {\n    /// [`h`]\n    fn z(&self);\n}\n\
+                   /// [`helper`], [`t_only`], [`super::h`], [`m::h`]\npub fn f() {}\n";
+        assert_eq!(one(src), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_crate_path_to_a_non_pub_item_of_a_module_file_is_refused() {
+        let lib = "pub mod m;\n/// [`crate::m::hidden`], [`crate::m::shown`], [`crate::gone::x`]\npub fn f() { x(); }\n";
+        let m = "fn hidden() {}\npub fn shown() {}\n";
+        assert_eq!(
+            found(&[("a/src/lib.rs", lib), ("a/src/m.rs", m)]),
+            [("a/src/lib.rs".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn a_link_to_a_non_pub_member_of_a_local_type_is_refused() {
+        let src = "pub struct S {\n    a: u8,\n    pub b: u8,\n}\nimpl S {\n    fn p(&self) {}\n    pub fn q(&self) {}\n    \
+                   fn shared(&self) {}\n}\npub trait Tr { fn shared(&self); }\npub enum E { V }\n\
+                   /// [`S::a`], [`S::b`], [`S::p`], [`S::q`], [`S::shared`], [`E::V`], [`Tr::shared`]\npub fn f() {}\n\
+                   /// [`S::p`]\nimpl S {\n    /// [`Self::p`], [`S::p`]\n    pub fn r(&self) {}\n}\n";
+        assert_eq!(one(src), [12, 12, 14, 16]);
+        // A type of that name elsewhere in the workspace: which one the link means is not judged.
+        assert_eq!(
+            found(&[("a/src/lib.rs", src), ("b/src/lib.rs", "pub struct S;\n")]),
+            NONE
+        );
+    }
+
+    #[test]
+    fn a_module_a_macro_declares_pub_is_judged() {
+        // #15990's checker/shape.rs: lib.rs declares `pub mod checker` through a macro, and the
+        // module doc links two `pub open spec fn`s.
+        let lib = "macro_rules! plan_mod {\n    ($name:ident) => {\n        #[cfg(not(feature = \"x\"))]\n        \
+                   pub mod $name;\n    };\n}\nplan_mod!(checker);\n";
+        let checker = "pub mod shape;\n";
+        let shape =
+            "//! ([`node_width`])\nverus! {\npub open spec fn node_width() -> nat { 0 }\n}\n";
+        let run = |lib: &str| {
+            found(&[
+                ("a/src/lib.rs", lib),
+                ("a/src/checker/mod.rs", checker),
+                ("a/src/checker/shape.rs", shape),
+            ])
+        };
+        assert_eq!(run(lib), [("a/src/checker/shape.rs".to_string(), 1)]);
+        // A macro emitting a private or ghost-only module, or not invoked for this name: not judged.
+        assert_eq!(run(&lib.replace("pub mod $name", "mod $name")), NONE);
+        assert_eq!(
+            run(&lib.replace("not(feature = \"x\")", "verus_keep_ghost")),
+            NONE
+        );
+        assert_eq!(
+            run(&lib.replace("plan_mod!(checker)", "plan_mod!(other)")),
+            NONE
+        );
     }
 
     #[test]

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.35
+
+- `doc_link_targets` refuses what rustdoc's `private_intra_doc_links` refuses: a link in the doc of an exported item
+  (a top-level `pub` item of a public module file, a `pub` method of a public type, a public field, an impl of a
+  public type, or the module's inner doc) whose target resolves to an item that is not `pub` (private, `pub(crate)`,
+  `pub(super)`, `pub(in ..)`). It resolves `name`, `self::name` and `crate::m::name` among the module's top-level
+  items (a named import of the name, a macro, test-only, ghost or feature-off definitions pass), and `Owner::member`
+  for a type the workspace defines once at the top level of the linking file (non-`pub` inherent exec methods and
+  fields; a trait method or variant of that name passes). Links inside inline modules are not judged.
+- A module a `macro_rules!` of its parent declares `pub` (a macro body emitting `pub mod $x`, no non-`pub` or
+  ghost-only or test form, invoked with the name) counts as public, so its files' docs are judged.
+
 ## 0.8.34
 
 - `doc_link_targets` finds three more shapes rustdoc refuses: a link to an item defined only under
