@@ -315,21 +315,16 @@ fn segments(target: &str) -> Option<Vec<String>> {
 
 /// Names rustdoc resolves with no definition or import in the workspace: primitive types, the
 /// standard prelude's items and the standard macros, and the path keywords.
-const PRELUDE: &[&str] = &[
-    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
-    "i128", "isize", "f16", "f32", "f64", "f128", "never", "unit", "tuple", "array", "slice",
-    "pointer", "reference", "fn", "crate", "self", "super", "Self", "Copy", "Send", "Sized", "Sync",
-    "Unpin", "Drop", "Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce", "drop", "Box",
-    "ToOwned", "Clone", "PartialEq", "PartialOrd", "Eq", "Ord", "AsRef", "AsMut", "Into", "From",
-    "Default", "Iterator", "Extend", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator",
-    "Option", "Some", "None", "Result", "Ok", "Err", "String", "ToString", "Vec", "TryFrom",
-    "TryInto", "FromIterator", "size_of", "size_of_val", "align_of", "align_of_val", "assert",
-    "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "cfg",
-    "column", "compile_error", "concat", "dbg", "env", "eprint", "eprintln", "file", "format",
-    "format_args", "include", "include_bytes", "include_str", "line", "matches", "module_path",
-    "option_env", "panic", "print", "println", "stringify", "thread_local", "todo",
-    "unimplemented", "unreachable", "vec", "write", "writeln", "try",
-];
+const PRELUDE: &str = "\
+    bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f16 f32 f64 f128 never unit \
+    tuple array slice pointer reference fn crate self super Self Copy Send Sized Sync Unpin Drop Fn \
+    FnMut FnOnce AsyncFn AsyncFnMut AsyncFnOnce drop Box ToOwned Clone PartialEq PartialOrd Eq Ord \
+    AsRef AsMut Into From Default Iterator Extend IntoIterator DoubleEndedIterator \
+    ExactSizeIterator Option Some None Result Ok Err String ToString Vec TryFrom TryInto \
+    FromIterator size_of size_of_val align_of align_of_val assert assert_eq assert_ne debug_assert \
+    debug_assert_eq debug_assert_ne cfg column compile_error concat dbg env eprint eprintln file \
+    format format_args include include_bytes include_str line matches module_path option_env panic \
+    print println stringify thread_local todo unimplemented unreachable vec write writeln try";
 
 /// What the workspace defines, by name.
 #[derive(Default)]
@@ -604,7 +599,10 @@ impl<'a> Gate<'a> {
                 if !set.insert(f.clone()) {
                     continue;
                 }
-                let Some(list) = feats.and_then(|fs| fs.get(&f)).and_then(toml::Value::as_array) else {
+                let Some(list) = feats
+                    .and_then(|fs| fs.get(&f))
+                    .and_then(toml::Value::as_array)
+                else {
                     continue;
                 };
                 for x in list.iter().filter_map(toml::Value::as_str) {
@@ -655,7 +653,8 @@ impl<'a> Gate<'a> {
     fn all_off(&self, path: &str, features: &[String]) -> Option<String> {
         let krate = self.crate_of.get(path)?;
         let on = self.on.get(krate)?.as_ref()?;
-        (!features.is_empty() && features.iter().all(|f| !on.contains(f))).then(|| features[0].clone())
+        (!features.is_empty() && features.iter().all(|f| !on.contains(f)))
+            .then(|| features[0].clone())
     }
 
     /// The feature that compiles `line` of `f` out of plain `cargo doc`, if one does.
@@ -674,7 +673,13 @@ impl<'a> Gate<'a> {
 impl Rule {
     /// Why the link with these segments is broken, if the rule is sure it is. `open_glob`: the
     /// linking file imports a glob whose names the rule cannot list.
-    fn fault(&self, segs: &[String], defs: &Defs, crates: &BTreeSet<String>, open_glob: bool) -> Option<String> {
+    fn fault(
+        &self,
+        segs: &[String],
+        defs: &Defs,
+        crates: &BTreeSet<String>,
+        open_glob: bool,
+    ) -> Option<String> {
         let explicit_local = matches!(segs[0].as_str(), "crate" | "self" | "super" | "Self");
         let single = segs.len() == 1;
         let mut segs = segs;
@@ -730,7 +735,7 @@ impl Rule {
             && !defs.idents.contains(name)
             && !defs.dep_crates.contains(name)
             && !crates.contains(name)
-            && !PRELUDE.contains(&name.as_str())
+            && !PRELUDE.split_whitespace().any(|p| p == name)
         {
             return Some(format!(
                 "`{name}` is defined nowhere: no item, import or identifier of the workspace has that \
@@ -785,7 +790,9 @@ impl AstRule for Rule {
             ctx.ws.files.iter().map(|f| (f.path.as_str(), f)).collect();
         for f in ctx.files() {
             let Some(c) = ctx.crate_of(f) else { continue };
-            if gate.off_files.contains_key(f.path.as_str()) || !file_public(&c.dir, &f.path, &by_path) {
+            if gate.off_files.contains_key(f.path.as_str())
+                || !file_public(&c.dir, &f.path, &by_path)
+            {
                 continue;
             }
             let lines: Vec<&str> = f.source.lines().collect();
@@ -897,7 +904,8 @@ fn inherent_self(toks: &[Tok], line: u32) -> Option<String> {
             depth = depth.saturating_sub(1);
         } else if depth == 0 && (t.is_ident("for") || t.is_punct(";")) {
             return None;
-        } else if depth == 0 && (t.is_ident("where") || (t.kind == TokKind::Open && t.text == "{")) {
+        } else if depth == 0 && (t.is_ident("where") || (t.kind == TokKind::Open && t.text == "{"))
+        {
             break;
         } else if depth == 0 && t.kind == TokKind::Ident {
             last = Some(t.text.clone());
@@ -947,18 +955,16 @@ fn documented(f: &ParsedFile, lines: &[&str], line: u32, gate: &Gate<'_>, defs: 
     }
     let shown = |name: &str| defs.public_types.contains(name) || !defs.all_types.contains(name);
     let text = at(code).trim_start();
-    if (text.starts_with("impl") && text[4..].starts_with(['<', ' '])) || text.starts_with("unsafe impl ") {
+    if (text.starts_with("impl") && text[4..].starts_with(['<', ' ']))
+        || text.starts_with("unsafe impl ")
+    {
         if let Some(ti) = f.trait_impls.iter().find(|t| t.line == code) {
             return ti.self_type.as_deref().is_some_and(shown) && shown(ti.trait_name.as_str());
         }
         return inherent_self(&f.tokens, code).is_some_and(|s| defs.public_types.contains(&s));
     }
     if let Some(field) = f.fields.iter().find(|x| x.line == code) {
-        return field.public
-            && f
-                .types
-                .iter()
-                .any(|t| t.name == field.strukt && t.public);
+        return field.public && f.types.iter().any(|t| t.name == field.strukt && t.public);
     }
     let Some(item) = f.items.iter().find(|i| i.line >= first && i.line <= code) else {
         return false;
@@ -1054,7 +1060,10 @@ mod tests {
         assert_eq!(got, [("a/src/lib.rs".to_string(), 2)]);
         // A glob import from outside the workspace may bring the name: not judged.
         let open = src.replace("use vstd::prelude::*;", "use other::*;");
-        assert_eq!(found(&[("a/Cargo.toml", manifest), ("a/src/lib.rs", &open)]), NONE);
+        assert_eq!(
+            found(&[("a/Cargo.toml", manifest), ("a/src/lib.rs", &open)]),
+            NONE
+        );
     }
 
     #[test]
@@ -1069,16 +1078,29 @@ mod tests {
         let manifest = |feats: &str| format!("[package]\nname = \"a\"\n[features]\n{feats}\n");
         let run = |feats: &str, other: Option<&str>| {
             let man = manifest(feats);
-            let mut files = vec![("a/Cargo.toml", man.as_str()), ("a/src/lib.rs", src), ("a/src/m.rs", m)];
+            let mut files = vec![
+                ("a/Cargo.toml", man.as_str()),
+                ("a/src/lib.rs", src),
+                ("a/src/m.rs", m),
+            ];
             if let Some(o) = other {
                 files.push(("b/Cargo.toml", o));
                 files.push(("b/src/lib.rs", "pub fn g() {}\n"));
             }
-            found(&files).into_iter().map(|(_, l)| l).collect::<Vec<u32>>()
+            found(&files)
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<u32>>()
         };
         assert_eq!(run("default = []\ndev-serve = []", None), [1, 1, 1]);
         // On by default (directly or through another default feature): passes.
-        assert_eq!(run("default = [\"dev\"]\ndev = [\"dev-serve\"]\ndev-serve = []", None), Vec::<u32>::new());
+        assert_eq!(
+            run(
+                "default = [\"dev\"]\ndev = [\"dev-serve\"]\ndev-serve = []",
+                None
+            ),
+            Vec::<u32>::new()
+        );
         // Another member turns it on (unified in `cargo doc --workspace`): passes; a dev-dependency does not.
         let dep = "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\", features = [\"dev-serve\"] }\n";
         assert_eq!(run("dev-serve = []", Some(dep)), Vec::<u32>::new());
