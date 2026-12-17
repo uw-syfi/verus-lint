@@ -144,10 +144,11 @@ fn doc_links(source: &str) -> Vec<Link> {
         if let Some(rest) = body.trim_start().strip_prefix('[')
             && let Some(close) = rest.find("]:")
             && !rest[..close].contains('[')
+            && may_define(&rest[close + 2..])
         {
             let label = rest[..close].trim_matches('`').trim().to_string();
-            let target = rest[close + 2..].trim();
-            if !target.is_empty() && !target.contains(char::is_whitespace) {
+            let target = rest[close + 2..].split_whitespace().next().unwrap_or("");
+            if !target.is_empty() {
                 refs.insert(label, target.to_string());
                 out.push(Link {
                     line: no,
@@ -221,7 +222,7 @@ fn scan_line(body: &str, found: &mut impl FnMut(usize, Kind, &str)) {
                         i = close + 3 + end;
                         continue;
                     }
-                } else if after != Some(b':')
+                } else if (after != Some(b':') || !may_define_at(body, i, close))
                     && inner.len() >= 2
                     && inner.starts_with('`')
                     && inner.ends_with('`')
@@ -236,6 +237,30 @@ fn scan_line(body: &str, found: &mut impl FnMut(usize, Kind, &str)) {
             _ => i += 1,
         }
     }
+}
+
+/// Can the text after a `[label]:` be a reference definition's destination (one token, then
+/// nothing or a quoted or parenthesized title)? Else the `[label]` is a shortcut link (CommonMark).
+fn may_define(rest: &str) -> bool {
+    let rest = rest.trim();
+    let Some(dest) = rest.split_whitespace().next() else {
+        // The destination may follow on the next line.
+        return true;
+    };
+    let title = rest[dest.len()..].trim_start();
+    title.is_empty() || title.starts_with(['"', '\'', '('])
+}
+
+/// Can the `[label]:` with `[` at `open` and `]` at `close` start a reference definition: only
+/// whitespace or a list marker before it, and a destination after it.
+fn may_define_at(body: &str, open: usize, close: usize) -> bool {
+    let before = body[..open].trim();
+    let marker = before.is_empty()
+        || matches!(before, "-" | "*" | "+")
+        || before
+            .strip_suffix(['.', ')'])
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    marker && may_define(&body[close + 2..])
 }
 
 /// The index of the `]` closing the `[` at `open`, skipping code spans; nested brackets end it.
@@ -1061,6 +1086,15 @@ mod tests {
         assert_eq!(run("dev-serve = []", Some(dev.as_str())), [1, 1, 1]);
         // No readable manifest: every feature is judged on.
         assert_eq!(one(src), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_link_followed_by_a_colon_and_prose_is_a_link() {
+        // #15871's list item `- [`BigramPin`]: the CPU toy's ..`: not a reference definition, a link.
+        // `[y]: inv "title"` is a definition (its target is judged); `- [x]: inv` defines x (never used).
+        let src = "//! - [`inv`]: the invariant.\n//! [`inv`]: then prose\n//! See [`inv`]: it holds.\n\
+                   //!\n//! - [x]: inv\n//! [y]: inv \"title\"\nverus! {\nspec fn inv() -> bool { true }\n}\n";
+        assert_eq!(one(src), [1, 2, 3, 6]);
     }
 
     #[test]
