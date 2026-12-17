@@ -96,7 +96,10 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     }
     for g in &p.guards {
         if g.any_of.is_empty() || g.any_of.iter().any(Vec::is_empty) {
-            bail!("rule `{ID}`: guard for `{}` has an empty `any_of` set", g.ty);
+            bail!(
+                "rule `{ID}`: guard for `{}` has an empty `any_of` set",
+                g.ty
+            );
         }
     }
     Ok(Box::new(Rule(p)))
@@ -106,10 +109,9 @@ impl Rule {
     /// Why `b` is refused in `q`, or `None`.
     fn refusal(&self, q: &QuantInfo, b: &QuantBinder) -> Option<String> {
         let Some(ty) = &b.ty else {
-            return self
-                .0
-                .untyped
-                .then(|| "has no written type, so the rule cannot see what it ranges over".to_string());
+            return self.0.untyped.then(|| {
+                "has no written type, so the rule cannot see what it ranges over".to_string()
+            });
         };
         if let Some(bound) = b
             .param_bounds
@@ -158,7 +160,11 @@ impl AstRule for Rule {
     }
 
     fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let reason = self.0.reason.as_deref().map_or_else(String::new, |r| format!(" {r}"));
+        let reason = self
+            .0
+            .reason
+            .as_deref()
+            .map_or_else(String::new, |r| format!(" {r}"));
         let help = self.0.help.as_deref().unwrap_or(
             "state the fact of the one value the proof holds (the session's own store, a booted mesh), not of every value",
         );
@@ -172,19 +178,24 @@ impl AstRule for Rule {
                 )
             });
             for b in &q.binders {
-                let Some(why) = self.refusal(q, b) else { continue };
+                let Some(why) = self.refusal(q, b) else {
+                    continue;
+                };
                 if let Some((name, qualified)) = &item
-                    && let Some(k) = allows
-                        .iter()
-                        .position(|a| a.item == *name || qualified.as_deref() == Some(a.item.as_str()))
+                    && let Some(k) = allows.iter().position(|a| {
+                        a.item == *name || qualified.as_deref() == Some(a.item.as_str())
+                    })
                 {
                     used[k] = true;
                     continue;
                 }
-                let key = item
-                    .as_ref()
-                    .map_or_else(|| "<no fn>".to_string(), |(n, qn)| qn.clone().unwrap_or_else(|| n.clone()));
-                let shown = b.ty.as_deref().map_or_else(|| b.name.clone(), |t| format!("{}: {t}", b.name));
+                let key = item.as_ref().map_or_else(
+                    || "<no fn>".to_string(),
+                    |(n, qn)| qn.clone().unwrap_or_else(|| n.clone()),
+                );
+                let shown =
+                    b.ty.as_deref()
+                        .map_or_else(|| b.name.clone(), |t| format!("{}: {t}", b.name));
                 out.push(
                     Diagnostic::at(
                         &f.path,
@@ -198,8 +209,13 @@ impl AstRule for Rule {
         }
         for (a, _) in allows.iter().zip(&used).filter(|(_, u)| !**u) {
             out.push(
-                Diagnostic::at(&f.path, 1, 1, format!("allow entry `{}` keeps out no finding", a.item))
-                    .help("remove the entry: the item has no refused binder left (or is gone)"),
+                Diagnostic::at(
+                    &f.path,
+                    1,
+                    1,
+                    format!("allow entry `{}` keeps out no finding", a.item),
+                )
+                .help("remove the entry: the item has no refused binder left (or is gone)"),
             );
         }
     }
@@ -215,11 +231,15 @@ mod tests {
     const FILE: &str = "engine/session/src/premise.rs";
 
     fn run(src: &str, extra: &str) -> Vec<String> {
-        check_snippet("forbid_binder_type", &format!("{CFG}{extra}"), &[(FILE, src)])
-            .unwrap()
-            .into_iter()
-            .map(|d| format!("{}: {}", d.line, d.message))
-            .collect()
+        check_snippet(
+            "forbid_binder_type",
+            &format!("{CFG}{extra}"),
+            &[(FILE, src)],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|d| format!("{}: {}", d.line, d.message))
+        .collect()
     }
 
     #[test]
@@ -238,7 +258,10 @@ mod tests {
                    spec fn ok<T: Other>() -> bool { forall|t: T| t.inv() }\n}\n";
         let d = run(src, "");
         assert_eq!(d.len(), 2, "{d:#?}");
-        assert!(d.iter().any(|m| m.contains("X::f: binder `st: S`")), "{d:#?}");
+        assert!(
+            d.iter().any(|m| m.contains("X::f: binder `st: S`")),
+            "{d:#?}"
+        );
         assert!(d.iter().any(|m| m.contains("::g: binder `t: T`")), "{d:#?}");
     }
 
@@ -249,9 +272,17 @@ mod tests {
                    spec fn c() -> MeshV { choose|m: MeshV| p(m) }\n}\n";
         let d = run(src, "");
         assert_eq!(d.len(), 3, "{d:#?}");
-        assert!(d.iter().any(|m| m.contains("binder `st: LoggedStore<PagedKv>` ranges over every `PagedKv`")
-            || m.contains("binder `st: LoggedStore<PagedKv>` ranges over every `LoggedStore`")), "{d:#?}");
-        assert!(d.iter().any(|m| m.contains("binder `m: MeshV` ranges over every `MeshV` with no guard")), "{d:#?}");
+        assert!(
+            d.iter().any(|m| m
+                .contains("binder `st: LoggedStore<PagedKv>` ranges over every `PagedKv`")
+                || m.contains("binder `st: LoggedStore<PagedKv>` ranges over every `LoggedStore`")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.contains("binder `m: MeshV` ranges over every `MeshV` with no guard")),
+            "{d:#?}"
+        );
     }
 
     #[test]
@@ -266,7 +297,10 @@ mod tests {
             spec fn other_arg() -> bool { forall|m: MeshV, n: MeshV| booted_at(n, k) && mesh_wf(n) ==> p(m) }\n\
             spec fn consequent() -> bool { forall|m: MeshV| p(m) ==> booted_certified(m) }\n}\n";
         let d = run(src, "");
-        let lines: Vec<u32> = d.iter().map(|m| m.split(':').next().unwrap().parse().unwrap()).collect();
+        let lines: Vec<u32> = d
+            .iter()
+            .map(|m| m.split(':').next().unwrap().parse().unwrap())
+            .collect();
         assert_eq!(lines, vec![6, 7, 8, 9], "{d:#?}");
     }
 
@@ -277,24 +311,43 @@ mod tests {
         let d = run(src, "");
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].contains("u: binder `m` has no written type"), "{d:#?}");
-        let off = check_snippet("forbid_binder_type", "types = [\"MeshV\"]", &[(FILE, src)]).unwrap();
+        let off =
+            check_snippet("forbid_binder_type", "types = [\"MeshV\"]", &[(FILE, src)]).unwrap();
         assert!(off.is_empty(), "untyped defaults to off: {off:#?}");
     }
 
     #[test]
     fn allow_keeps_out_one_item_and_reports_an_unused_entry() {
         let src = "verus! {\nspec fn kept() -> bool { forall|m: MeshV| p(m) }\nspec fn other() -> bool { forall|m: MeshV| p(m) }\n}\n";
-        let d = run(src, &format!(
-            "allow = [{{ file = \"{FILE}\", item = \"kept\" }}, {{ file = \"{FILE}\", item = \"gone\" }}, {{ file = \"x.rs\", item = \"other\" }}]\n"
-        ));
+        let d = run(
+            src,
+            &format!(
+                "allow = [{{ file = \"{FILE}\", item = \"kept\" }}, {{ file = \"{FILE}\", item = \"gone\" }}, {{ file = \"x.rs\", item = \"other\" }}]\n"
+            ),
+        );
         assert_eq!(d.len(), 2, "{d:#?}");
-        assert!(d.iter().any(|m| m.starts_with("3: ") && m.contains("::other: binder")), "{d:#?}");
-        assert!(d.iter().any(|m| m.contains("allow entry `gone` keeps out no finding")), "{d:#?}");
+        assert!(
+            d.iter()
+                .any(|m| m.starts_with("3: ") && m.contains("::other: binder")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.contains("allow entry `gone` keeps out no finding")),
+            "{d:#?}"
+        );
     }
 
     #[test]
     fn empty_configuration_is_refused() {
         assert!(check_snippet("forbid_binder_type", "guards = []", &[(FILE, "")]).is_err());
-        assert!(check_snippet("forbid_binder_type", "types = [\"A\"]\nguards = [{ type = \"A\", any_of = [[]] }]", &[(FILE, "")]).is_err());
+        assert!(
+            check_snippet(
+                "forbid_binder_type",
+                "types = [\"A\"]\nguards = [{ type = \"A\", any_of = [[]] }]",
+                &[(FILE, "")]
+            )
+            .is_err()
+        );
     }
 }

@@ -633,15 +633,21 @@ mod tests {
             let src = format!("verus! {{\n{THEOREM}{w}\n}}\n");
             check_snippet("require_witness", cfg, &[("a/src/lib.rs", &src)]).unwrap()
         };
-        let plain = format!("fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let v = vec![1u8, 2]; build(v) }}");
+        let plain = format!(
+            "fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let v = vec![1u8, 2]; build(v) }}"
+        );
         // Off by default: an exec witness is refused.
         let d = check(CFG, &plain);
-        assert!(d.iter().any(|x| x.message.contains("not a `proof fn`")), "{d:#?}");
+        assert!(
+            d.iter().any(|x| x.message.contains("not a `proof fn`")),
+            "{d:#?}"
+        );
         // Enabled: an exec fn, and a proof fn, pass.
         assert!(check(&exec_cfg, &plain).is_empty());
         let exec_kw = plain.replacen("fn lemma_witness", "exec fn lemma_witness", 1);
         assert!(check(&exec_cfg, &exec_kw).is_empty());
-        let proof = format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ lemma_build() }}");
+        let proof =
+            format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ lemma_build() }}");
         assert!(check(&exec_cfg, &proof).is_empty());
         // A loop with decreases passes; one without is refused, whichever kind.
         let ok_loop = format!(
@@ -655,19 +661,42 @@ mod tests {
         ] {
             let w = format!("fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ {bad_loop} }}");
             let d = check(&exec_cfg, &w);
-            assert!(d.iter().any(|x| x.message.contains("with no `decreases`")), "{bad_loop}: {d:#?}");
+            assert!(
+                d.iter().any(|x| x.message.contains("with no `decreases`")),
+                "{bad_loop}: {d:#?}"
+            );
         }
         // The other form rules still hold for an exec witness.
-        let req = format!("fn lemma_witness(n: u8) -> (sd: Deploy)\n    requires n > 0,\n    {ens}\n{{ build(n) }}");
+        let req = format!(
+            "fn lemma_witness(n: u8) -> (sd: Deploy)\n    requires n > 0,\n    {ens}\n{{ build(n) }}"
+        );
         let d = check(&exec_cfg, &req);
-        assert!(d.iter().any(|x| x.message.contains("has parameters")), "{d:#?}");
-        assert!(d.iter().any(|x| x.message.contains("has requires")), "{d:#?}");
-        let ext = format!("#[verifier::external_body]\nfn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ build(0) }}");
+        assert!(
+            d.iter().any(|x| x.message.contains("has parameters")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter().any(|x| x.message.contains("has requires")),
+            "{d:#?}"
+        );
+        let ext = format!(
+            "#[verifier::external_body]\nfn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ build(0) }}"
+        );
         let d = check(&exec_cfg, &ext);
-        assert!(d.iter().any(|x| x.message.contains("verifier::external_body")), "{d:#?}");
-        let implied = format!("fn lemma_witness() -> (sd: Deploy)\n    ensures sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{{ build(0) }}");
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("verifier::external_body")),
+            "{d:#?}"
+        );
+        let implied = format!(
+            "fn lemma_witness() -> (sd: Deploy)\n    ensures sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{{ build(0) }}"
+        );
         let d = check(&exec_cfg, &implied);
-        assert!(d.iter().any(|x| x.message.contains("does not state premise `deploy_ok(..)`")), "{d:#?}");
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("does not state premise `deploy_ok(..)`")),
+            "{d:#?}"
+        );
     }
 
     #[test]

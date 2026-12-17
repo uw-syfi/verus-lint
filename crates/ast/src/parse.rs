@@ -1415,7 +1415,11 @@ fn derives(attrs: &[verus_syn::Attribute]) -> Vec<DeriveInfo> {
 /// Each identifier in a compact token string (`LoggedStore<PagedKv>` -> `LoggedStore`, `PagedKv`).
 fn idents_of(s: &str) -> Vec<String> {
     s.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-        .filter(|w| w.chars().next().is_some_and(|ch| ch.is_alphabetic() || ch == '_'))
+        .filter(|w| {
+            w.chars()
+                .next()
+                .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        })
         .map(str::to_string)
         .collect()
 }
@@ -1423,10 +1427,15 @@ fn idents_of(s: &str) -> Vec<String> {
 /// Type parameters of `g` with the last segment of each trait bound, inline or in its `where`
 /// clause.
 fn generic_bounds(g: &verus_syn::Generics) -> Vec<(String, Vec<String>)> {
-    let bound_names = |bs: &verus_syn::punctuated::Punctuated<verus_syn::TypeParamBound, verus_syn::Token![+]>| {
+    let bound_names = |bs: &verus_syn::punctuated::Punctuated<
+        verus_syn::TypeParamBound,
+        verus_syn::Token![+],
+    >| {
         bs.iter()
             .filter_map(|b| match b {
-                verus_syn::TypeParamBound::Trait(t) => t.path.segments.last().map(|x| x.ident.to_string()),
+                verus_syn::TypeParamBound::Trait(t) => {
+                    t.path.segments.last().map(|x| x.ident.to_string())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1462,10 +1471,12 @@ fn strip_parens(e: &verus_syn::Expr) -> &verus_syn::Expr {
     match e {
         verus_syn::Expr::Paren(p) => strip_parens(&p.expr),
         verus_syn::Expr::Group(g) => strip_parens(&g.expr),
-        verus_syn::Expr::Block(b) if b.label.is_none() && b.block.stmts.len() == 1 => match &b.block.stmts[0] {
-            verus_syn::Stmt::Expr(x, None) => strip_parens(x),
-            _ => e,
-        },
+        verus_syn::Expr::Block(b) if b.label.is_none() && b.block.stmts.len() == 1 => {
+            match &b.block.stmts[0] {
+                verus_syn::Stmt::Expr(x, None) => strip_parens(x),
+                _ => e,
+            }
+        }
         _ => e,
     }
 }
@@ -1915,10 +1926,12 @@ impl Collector {
 
     /// The trait bounds of type parameter `name`, from the innermost scope that declares it.
     fn param_bounds(&self, name: &str) -> Option<Vec<String>> {
-        self.generics
-            .iter()
-            .rev()
-            .find_map(|scope| scope.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()))
+        self.generics.iter().rev().find_map(|scope| {
+            scope
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b.clone())
+        })
     }
 
     /// Record a quantifier whose operand is closure `c`.
