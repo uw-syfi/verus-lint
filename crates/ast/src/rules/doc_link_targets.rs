@@ -1081,10 +1081,12 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
                 .copied()
         };
         let Some(parent) = parent else { return false };
+        let declared = parent.surface.iter().any(|s| s.keyword == "mod" && s.name == mods[k]);
         let public = parent
             .surface
             .iter()
-            .any(|s| s.keyword == "mod" && s.name == mods[k] && s.public);
+            .any(|s| s.keyword == "mod" && s.name == mods[k] && s.public)
+            || (!declared && macro_pub_mod(&parent.tokens, &mods[k]));
         let ghost = parent.mods.iter().any(|m| {
             m.name == mods[k]
                 && (m.path_attr.is_some()
@@ -1098,6 +1100,55 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
         }
     }
     true
+}
+
+/// Does a `macro_rules!` of the file declare module `name` as `pub`: some macro body emits
+/// `pub mod $x`, no macro body emits a non-`pub` `mod $x` or mentions `verus_keep_ghost` or
+/// `test`, and `name` is an identifier of the file outside the macro bodies (the invocation).
+fn macro_pub_mod(toks: &[Tok], name: &str) -> bool {
+    let mut emits = false;
+    let mut outside = false;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.is_ident("macro_rules")
+            && toks.get(i + 1).is_some_and(|n| n.is_punct("!"))
+            && toks.get(i + 3).is_some_and(|n| n.kind == TokKind::Open)
+        {
+            let mut depth = 0u32;
+            let mut j = i + 3;
+            while j < toks.len() {
+                match toks[j].kind {
+                    TokKind::Open => depth += 1,
+                    TokKind::Close => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if toks[j].is_ident("verus_keep_ghost") || toks[j].is_ident("test") {
+                    return false;
+                }
+                if toks[j].is_ident("mod") && toks.get(j + 1).is_some_and(|n| n.is_punct("$")) {
+                    let vis = j.checked_sub(1).map(|p| &toks[p]);
+                    if !vis.is_some_and(|v| v.is_ident("pub")) {
+                        return false;
+                    }
+                    emits = true;
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        if t.kind == TokKind::Ident && t.text == name {
+            outside = true;
+        }
+        i += 1;
+    }
+    emits && outside
 }
 
 /// The self type of an inherent `impl` whose keyword is on `line`: the last identifier outside
@@ -1484,6 +1535,28 @@ mod tests {
             found(&[("a/src/lib.rs", src), ("b/src/lib.rs", "pub struct S;\n")]),
             NONE
         );
+    }
+
+    #[test]
+    fn a_module_a_macro_declares_pub_is_judged() {
+        // #15990's checker/shape.rs: lib.rs declares `pub mod checker` through a macro, and the
+        // module doc links two `pub open spec fn`s.
+        let lib = "macro_rules! plan_mod {\n    ($name:ident) => {\n        #[cfg(not(feature = \"x\"))]\n        \
+                   pub mod $name;\n    };\n}\nplan_mod!(checker);\n";
+        let checker = "pub mod shape;\n";
+        let shape = "//! ([`node_width`])\nverus! {\npub open spec fn node_width() -> nat { 0 }\n}\n";
+        let run = |lib: &str| {
+            found(&[
+                ("a/src/lib.rs", lib),
+                ("a/src/checker/mod.rs", checker),
+                ("a/src/checker/shape.rs", shape),
+            ])
+        };
+        assert_eq!(run(lib), [("a/src/checker/shape.rs".to_string(), 1)]);
+        // A macro emitting a private or ghost-only module, or not invoked for this name: not judged.
+        assert_eq!(run(&lib.replace("pub mod $name", "mod $name")), NONE);
+        assert_eq!(run(&lib.replace("not(feature = \"x\")", "verus_keep_ghost")), NONE);
+        assert_eq!(run(&lib.replace("plan_mod!(checker)", "plan_mod!(other)")), NONE);
     }
 
     #[test]
