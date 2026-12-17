@@ -927,7 +927,7 @@ impl<'a> Private<'a, '_> {
     /// defines it, every such item is a live non-`pub` one, and no import or macro binds it.
     fn in_module(&self, g: &ParsedFile, name: &str) -> Option<String> {
         let mut found = false;
-        for s in g.surface.iter() {
+        for s in &g.surface {
             if s.keyword == "use" {
                 let bound = s.rename.as_deref().unwrap_or_else(|| {
                     s.name.rsplit("::").next().unwrap_or(&s.name)
@@ -949,7 +949,7 @@ impl<'a> Private<'a, '_> {
         let macro_def = g.tokens.windows(3).any(|w| {
             w[0].is_ident("macro_rules") && w[1].is_punct("!") && w[2].text == name
         });
-        (found && !macro_def).then(|| private_msg(name, "item"))
+        (found && !macro_def).then(|| private_msg(name, "an item"))
     }
 
     /// Is the top-level item of `g` named `name` on `line` compiled into plain `cargo doc`: not
@@ -1019,13 +1019,13 @@ impl<'a> Private<'a, '_> {
         // A variant of that name is public with its enum.
         let variant = self.defs.owner_plain.contains(&(owner.to_string(), name.to_string()))
             && !found;
-        (found && !variant).then(|| private_msg(&format!("{owner}::{name}"), "member"))
+        (found && !variant).then(|| private_msg(&format!("{owner}::{name}"), "a member"))
     }
 }
 
 fn private_msg(name: &str, what: &str) -> String {
     format!(
-        "`{name}` resolves to a {what} that is not `pub` (private, `pub(crate)` or restricted), and \
+        "`{name}` resolves to {what} that is not `pub` (private, `pub(crate)` or restricted), and \
          this item's doc is public: rustdoc refuses the link (`private_intra_doc_links`)"
     )
 }
@@ -1086,7 +1086,7 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
             .surface
             .iter()
             .any(|s| s.keyword == "mod" && s.name == mods[k] && s.public)
-            || (!declared && macro_pub_mod(&parent.tokens, &mods[k]));
+            || (!declared && macro_pub_mod(&parent.tokens, mods[k]));
         let ghost = parent.mods.iter().any(|m| {
             m.name == mods[k]
                 && (m.path_attr.is_some()
@@ -1230,11 +1230,10 @@ fn documented(
     if (text.starts_with("impl") && text[4..].starts_with(['<', ' ']))
         || text.starts_with("unsafe impl ")
     {
-        let ok = if let Some(ti) = f.trait_impls.iter().find(|t| t.line == code) {
-            ti.self_type.as_deref().is_some_and(shown) && shown(ti.trait_name.as_str())
-        } else {
-            inherent_self(&f.tokens, code).is_some_and(|s| defs.public_types.contains(&s))
-        };
+        let ok = f.trait_impls.iter().find(|t| t.line == code).map_or_else(
+            || inherent_self(&f.tokens, code).is_some_and(|s| defs.public_types.contains(&s)),
+            |ti| ti.self_type.as_deref().is_some_and(shown) && shown(ti.trait_name.as_str()),
+        );
         return ok.then_some(true);
     }
     if let Some(field) = f.fields.iter().find(|x| x.line == code) {
