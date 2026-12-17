@@ -8,6 +8,7 @@ pub mod capability_hygiene;
 pub mod crate_hygiene;
 pub mod declared_premises;
 pub mod declared_reads;
+pub mod forbid_binder_type;
 pub mod forbid_item_names;
 pub mod forbid_member_or_str;
 pub mod forbid_path_in_external_body_ensures;
@@ -140,6 +141,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             restrict_reveal::ID,
             restrict_reveal::SUMMARY,
             restrict_reveal::factory,
+        ),
+        (
+            forbid_binder_type::ID,
+            forbid_binder_type::SUMMARY,
+            forbid_binder_type::factory,
         ),
         (
             forbid_item_names::ID,
