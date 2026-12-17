@@ -463,9 +463,16 @@ impl AstRule for Rule {
             .iter()
             .map(|c| c.name.replace('-', "_"))
             .collect();
+        let by_path: BTreeMap<&str, &ParsedFile> =
+            ctx.ws.files.iter().map(|f| (f.path.as_str(), f)).collect();
         for f in ctx.files() {
+            let Some(c) = ctx.crate_of(f) else { continue };
+            if !file_public(&c.dir, &f.path, &by_path) {
+                continue;
+            }
+            let lines: Vec<&str> = f.source.lines().collect();
             for link in doc_links(&f.source) {
-                if f.is_test_line(link.line) {
+                if f.is_test_line(link.line) || !documented(f, &lines, link.line) {
                     continue;
                 }
                 let Some(segs) = segments(&link.target) else {
@@ -480,6 +487,114 @@ impl AstRule for Rule {
             }
         }
     }
+}
+
+/// An attribute line that keeps its item only in a Verus build (`cfg(verus_keep_ghost)`, not under `not`).
+fn ghost_only_attr(line: &str) -> bool {
+    line.contains("verus_keep_ghost") && !line.contains("not(")
+}
+
+/// Does plain `cargo doc` document the file: a library crate's `src/lib.rs`, or a module file every
+/// declaration on whose path is a `pub mod` not gated on `cfg(verus_keep_ghost)`. Binaries, tests,
+/// `#[path]` modules and anything else it cannot place are not judged.
+fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bool {
+    let src = if dir.is_empty() {
+        "src".to_string()
+    } else {
+        format!("{dir}/src")
+    };
+    let Some(rel) = path.strip_prefix(&format!("{src}/")) else {
+        return false;
+    };
+    if rel == "lib.rs" {
+        return true;
+    }
+    let Some(stem) = rel.strip_suffix(".rs") else {
+        return false;
+    };
+    let mut mods: Vec<&str> = stem.split('/').collect();
+    if mods.last() == Some(&"mod") {
+        mods.pop();
+    }
+    if mods.is_empty() || mods[0] == "main" || mods[0] == "bin" || mods[0] == "lib" {
+        return false;
+    }
+    for k in 0..mods.len() {
+        let parent = if k == 0 {
+            files.get(format!("{src}/lib.rs").as_str()).copied()
+        } else {
+            let join = mods[..k].join("/");
+            files
+                .get(format!("{src}/{join}.rs").as_str())
+                .or_else(|| files.get(format!("{src}/{join}/mod.rs").as_str()))
+                .copied()
+        };
+        let Some(parent) = parent else { return false };
+        let public = parent
+            .surface
+            .iter()
+            .any(|s| s.keyword == "mod" && s.name == mods[k] && s.public);
+        let ghost = parent.mods.iter().any(|m| {
+            m.name == mods[k]
+                && (m.path_attr.is_some()
+                    || m.cfg_test
+                    || m.attr_lines
+                        .iter()
+                        .any(|&l| ghost_only_attr(parent.line_text(l))))
+        });
+        if !public || ghost {
+            return false;
+        }
+    }
+    true
+}
+
+/// Does plain `cargo doc` see the doc comment holding `line`: an inner (`//!`) doc of the file, or
+/// the outer doc of a public item that survives erasure (not a `spec fn` or `proof fn`, not gated
+/// on `cfg(verus_keep_ghost)`). Docs of fields, variants, impls and other places are not judged.
+fn documented(f: &ParsedFile, lines: &[&str], line: u32) -> bool {
+    let at = |n: u32| lines.get(n as usize - 1).copied().unwrap_or("");
+    if at(line).trim_start().starts_with("//!") {
+        return true;
+    }
+    // The end of the doc block, then the attributes up to the item's first code line.
+    let mut n = line;
+    while (n as usize) < lines.len() && doc_body(at(n + 1)).is_some() {
+        n += 1;
+    }
+    let first = n + 1;
+    let mut code = first;
+    while (code as usize) <= lines.len() {
+        let t = at(code).trim_start();
+        if t.is_empty() || t.starts_with("//") {
+            code += 1;
+        } else if t.starts_with("#[") || t.starts_with("#!") {
+            if ghost_only_attr(t) {
+                return false;
+            }
+            // A multi-line attribute ends at its closing `]`.
+            while (code as usize) < lines.len() && !at(code).trim_end().ends_with(']') {
+                code += 1;
+                if ghost_only_attr(at(code)) {
+                    return false;
+                }
+            }
+            code += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(item) = f.items.iter().find(|i| i.line >= first && i.line <= code) else {
+        return false;
+    };
+    if item.kind == ItemKind::Fn {
+        return f
+            .fns
+            .iter()
+            .find(|g| g.line == item.line && g.name == item.name)
+            .is_some_and(|g| g.mode == FnMode::Exec && g.public);
+    }
+    item.public
 }
 
 #[cfg(test)]
@@ -585,6 +700,28 @@ mod tests {
             ]),
             NONE
         );
+    }
+
+    #[test]
+    fn docs_rustdoc_never_renders_are_not_judged() {
+        // The doc of a ghost item (erased), of a private item, of a cfg(verus_keep_ghost) item.
+        let src = "verus! {\n/// [`inv`]\npub open spec fn other() -> bool { true }\n/// [`inv`]\nfn private() {}\n\
+                   /// [`inv`]\n#[cfg(verus_keep_ghost)]\npub fn kept() {}\n/// [`inv`]\n#[inline]\npub fn shown() {}\n\
+                   spec fn inv() -> bool { true }\n}\n";
+        assert_eq!(one(src), [10]);
+    }
+
+    #[test]
+    fn only_public_module_files_are_judged() {
+        let m = "//! [`inv`]\nverus! { spec fn inv() -> bool { true } }\n";
+        let lib = "pub mod shown;\nmod hidden;\n#[cfg(verus_keep_ghost)]\npub mod ghost;\n";
+        let got = found(&[
+            ("a/src/lib.rs", lib),
+            ("a/src/shown.rs", m),
+            ("a/src/hidden.rs", m),
+            ("a/src/ghost.rs", m),
+        ]);
+        assert_eq!(got, [("a/src/shown.rs".to_string(), 1)]);
     }
 
     #[test]
