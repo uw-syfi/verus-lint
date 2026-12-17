@@ -213,7 +213,7 @@ fn scan_line(body: &str, found: &mut impl FnMut(usize, Kind, &str)) {
 }
 
 /// The index of the `]` closing the `[` at `open`, skipping code spans; nested brackets end it.
-fn matching_bracket(b: &[u8], open: usize) -> Option<usize> {
+const fn matching_bracket(b: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     let mut in_code = false;
     while i < b.len() {
