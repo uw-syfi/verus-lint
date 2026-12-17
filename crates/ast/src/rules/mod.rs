@@ -45,7 +45,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 35] = [
+    let all: [(&'static str, &'static str, crate::Factory); 36] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
