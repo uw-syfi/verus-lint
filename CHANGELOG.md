@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.32
+
+- New rule `premise_hygiene` (workspace): in each spec fn matching `names` (`premise_*_at`), a parameter that is not
+  of a `record_types` type and appears in the conclusion (after the body's first top-level `==>`) but not in the
+  antecedent is a finding (the premise would claim its conclusion for every value of it). `bundle = { fn, forbid,
+  allow }` refuses a call matching `forbid` (`*_facts`) in the body of the named function unless `allow` lists it.
+  `baseline = [{ file, item }]` keeps out functions; an unused entry is a finding.
+
 ## 0.8.31
 
 - `forbid_binder_type` takes `roots` (theorem names): only the quantifiers a root's `requires` reaches are judged, written in
