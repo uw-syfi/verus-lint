@@ -349,7 +349,7 @@ impl Defs {
         for func in &f.fns {
             let ghost = func.mode != FnMode::Exec;
             let o = off(func.line);
-            self.def(&func.name, ghost, o);
+            self.def(&func.name, ghost, o.as_deref());
             if o.is_some() {
                 continue;
             }
@@ -364,7 +364,7 @@ impl Defs {
             }
         }
         for item in f.items.iter().filter(|i| i.kind != ItemKind::Fn) {
-            self.def(&item.name, false, off(item.line));
+            self.def(&item.name, false, off(item.line).as_deref());
             if item.kind == ItemKind::Trait {
                 self.all_types.insert(item.name.clone());
                 if item.public {
@@ -373,7 +373,7 @@ impl Defs {
             }
         }
         for t in &f.types {
-            self.def(&t.name, false, off(t.line));
+            self.def(&t.name, false, off(t.line).as_deref());
             *self.owners.entry(t.name.clone()).or_default() += 1;
             self.all_types.insert(t.name.clone());
             if t.public {
@@ -388,23 +388,23 @@ impl Defs {
         }
         for field in &f.fields {
             let o = off(field.line);
-            self.def(&field.name, false, o);
+            self.def(&field.name, false, o.as_deref());
             if o.is_none() {
                 self.owner_plain
                     .insert((field.strukt.clone(), field.name.clone()));
             }
         }
         for r in &f.use_renames {
-            self.def(&r.rename, false, off(r.line));
+            self.def(&r.rename, false, off(r.line).as_deref());
         }
         for m in &f.mods {
-            self.def(&m.name, false, off(m.line));
+            self.def(&m.name, false, off(m.line).as_deref());
         }
         self.tokens(&f.tokens, &off);
     }
 
     /// Identifier tokens, `macro_rules!` names and enum variants.
-    fn tokens<'g>(&mut self, toks: &[Tok], off: &impl Fn(u32) -> Option<&'g str>) {
+    fn tokens(&mut self, toks: &[Tok], off: &impl Fn(u32) -> Option<String>) {
         for (i, t) in toks.iter().enumerate() {
             if t.kind != TokKind::Ident {
                 continue;
@@ -414,14 +414,14 @@ impl Defs {
                 && toks.get(i + 1).is_some_and(|n| n.is_punct("!"))
                 && let Some(n) = toks.get(i + 2).filter(|n| n.kind == TokKind::Ident)
             {
-                self.def(&n.text, false, off(n.line));
+                self.def(&n.text, false, off(n.line).as_deref());
             }
             if t.text == "enum"
                 && let Some(name) = toks.get(i + 1).filter(|n| n.kind == TokKind::Ident)
             {
                 let o = off(name.line);
                 for v in variants(&toks[i + 2..]) {
-                    self.def(&v, false, o);
+                    self.def(&v, false, o.as_deref());
                     if o.is_none() {
                         self.owner_plain.insert((name.text.clone(), v));
                     }
@@ -573,7 +573,7 @@ impl<'a> Gate<'a> {
             let mut set: BTreeSet<String> = BTreeSet::new();
             let mut todo: Vec<String> = vec!["default".to_string()];
             if let Some(fs) = feats {
-                todo.extend(fs.keys().filter(|f| named(f)).cloned());
+                todo.extend(fs.keys().filter(|f| named(f.as_str())).cloned());
             }
             while let Some(f) = todo.pop() {
                 if !set.insert(f.clone()) {
@@ -634,15 +634,15 @@ impl<'a> Gate<'a> {
     }
 
     /// The feature that compiles `line` of `f` out of plain `cargo doc`, if one does.
-    fn off_line(&self, f: &ParsedFile, line: u32) -> Option<&str> {
+    fn off_line(&self, f: &ParsedFile, line: u32) -> Option<String> {
         if let Some(feat) = self.off_files.get(f.path.as_str()) {
-            return Some(feat);
+            return Some(feat.clone());
         }
         f.feature_spans
             .iter()
             .filter(|(a, b, _)| *a <= line && line <= *b)
             .find(|(_, _, fs)| self.all_off(&f.path, fs).is_some())
-            .map(|(_, _, fs)| fs[0].as_str())
+            .map(|(_, _, fs)| fs[0].clone())
     }
 }
 
@@ -919,9 +919,9 @@ fn documented(f: &ParsedFile, lines: &[&str], line: u32, gate: &Gate<'_>, defs: 
     }
     let shown = |name: &str| defs.public_types.contains(name) || !defs.all_types.contains(name);
     let text = at(code).trim_start();
-    if text.starts_with("impl") && text[4..].starts_with(['<', ' ']) || text.starts_with("unsafe impl ") {
+    if (text.starts_with("impl") && text[4..].starts_with(['<', ' '])) || text.starts_with("unsafe impl ") {
         if let Some(ti) = f.trait_impls.iter().find(|t| t.line == code) {
-            return ti.self_type.as_deref().is_some_and(shown) && shown(&ti.trait_name);
+            return ti.self_type.as_deref().is_some_and(shown) && shown(ti.trait_name.as_str());
         }
         return inherent_self(&f.tokens, code).is_some_and(|s| defs.public_types.contains(&s));
     }
@@ -1050,12 +1050,12 @@ mod tests {
         };
         assert_eq!(run("default = []\ndev-serve = []", None), [1, 1, 1]);
         // On by default (directly or through another default feature): passes.
-        assert_eq!(run("default = [\"dev\"]\ndev = [\"dev-serve\"]\ndev-serve = []", None), NONE.map(|(_, l)| l));
+        assert_eq!(run("default = [\"dev\"]\ndev = [\"dev-serve\"]\ndev-serve = []", None), Vec::<u32>::new());
         // Another member turns it on (unified in `cargo doc --workspace`): passes; a dev-dependency does not.
         let dep = "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\", features = [\"dev-serve\"] }\n";
-        assert_eq!(run("dev-serve = []", Some(dep)), NONE.map(|(_, l)| l));
+        assert_eq!(run("dev-serve = []", Some(dep)), Vec::<u32>::new());
         let dev = dep.replace("[dependencies]", "[dev-dependencies]");
-        assert_eq!(run("dev-serve = []", Some(&dev)), [1, 1, 1]);
+        assert_eq!(run("dev-serve = []", Some(dev.as_str())), [1, 1, 1]);
         // No readable manifest: every feature is judged on.
         assert_eq!(one(src), Vec::<u32>::new());
     }
@@ -1072,11 +1072,12 @@ mod tests {
 
     #[test]
     fn a_local_path_to_a_name_the_code_never_mentions_is_refused() {
+        // `Gone3` is bare and nothing defines it: refused as undefined.
         let src = "/// [`crate::gone`], [`self::Gone`], [`b::Gone2`], [`crate::here`], [`Gone3`]\npub fn f() { here(); }\n";
         let b = "pub fn g() {}\n";
         assert_eq!(
             found(&[("a/src/lib.rs", src), ("b/src/lib.rs", b)]),
-            vec![("a/src/lib.rs".to_string(), 1); 3]
+            vec![("a/src/lib.rs".to_string(), 1); 4]
         );
     }
 
