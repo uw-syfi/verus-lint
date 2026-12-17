@@ -2,13 +2,16 @@
 //!
 //! Plain `cargo doc` builds a Verus crate with its ghost code erased, so a doc link to a `spec fn`
 //! or `proof fn` is a broken link there (`rustdoc::broken_intra_doc_links`), and so is a link to an
-//! item that no longer exists. Rustdoc finds both only when it runs, which is a slow build. This
-//! rule finds the common cases from the parsed source, conservatively: it refuses a link only when
-//! it is sure, and passes every link it cannot judge.
+//! item that no longer exists, a link to an item compiled only under a feature `cargo doc
+//! --workspace` leaves off, and a bare name nothing defines. Rustdoc finds them only when it runs,
+//! which is a slow build. This rule finds the common cases from the parsed source,
+//! conservatively: it refuses a link only when it is sure, and passes every link it cannot judge.
 //!
 //! A link is a `[`path`]` (a code span in brackets, not followed by `(`, `[` or `:`), the target of
 //! `[text](path)`, or the target of a reference definition `[label]: path`, in a `///` or `//!`
-//! comment outside fenced or indented code and outside test code. The target loses its
+//! comment outside fenced or indented code and outside test code, on a doc rustdoc renders: the
+//! file's inner doc, or the outer doc of a public item, a public field of a public struct, or an
+//! impl of a public type or trait. The target loses its
 //! disambiguator (`fn@`), a trailing `()` or `!`, generic arguments and a leading `crate`, `self`,
 //! `super` or `Self`; a target that is not a path (a URL, prose) is skipped, and so is a path
 //! whose first segment is in `external_roots`. With `name` its last segment:
@@ -19,15 +22,28 @@
 //!   every function `name` of an `impl` of `Owner` is ghost (or `name` is a ghost item of trait
 //!   `Owner`, the only trait or type of that name) and no plain function, field or variant `name`
 //!   belongs to `Owner`;
+//! * **feature-off**: `name` (or, for `Owner::name`, `Owner`) is defined only under
+//!   `#[cfg(feature = "f")]` (or `cfg(any(test, feature = ..))`, or in a module so gated) for
+//!   features `cargo doc --workspace` leaves off: not reached from the crate's `default` through its
+//!   `[features]`, and named by no other workspace manifest outside its dev-dependencies (a
+//!   manifest that does not parse leaves every feature of its crate judged on);
 //! * **gone**: the path starts with `crate`, `self`, `super` or a workspace crate's name, and
 //!   `name` occurs nowhere in the workspace's code (no definition and no identifier token), as after
-//!   the item was deleted or renamed.
+//!   the item was deleted or renamed;
+//! * **undefined**: the path is the single segment `name`, which occurs nowhere in the workspace's
+//!   code, is no primitive type, standard-prelude item or macro, and no dependency's crate name, and
+//!   the linking file has no glob import from outside the workspace other than the
+//!   `closed_globs` (rustdoc resolves a bare name only in scope: a definition or import, which is
+//!   an identifier token, or the preludes).
 //!
-//! Every other link passes, including one whose name the workspace never defines (a standard or
-//! external item). Definitions are read from every file of the workspace; links from the
-//! instance's files.
+//! Every other link passes, including a qualified path whose name the workspace never defines (a
+//! standard or external item). Definitions are read from every file of the workspace; links from
+//! the instance's files.
 //!
 //! * `external_roots`: first path segments never judged (default `std`, `core`, `alloc`, `vstd`).
+//! * `closed_globs`: glob imports from outside the workspace whose names the rule takes as
+//!   identifier tokens of the workspace (default `vstd::prelude`: a Verus workspace uses the plain
+//!   items it links from there); any other external glob turns off **undefined** for its file.
 //!
 //! ```toml
 //! [ast.rules.doc-links]
@@ -45,16 +61,18 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Rule id.
 pub const ID: &str = "doc_link_targets";
 /// One-line summary.
-pub const SUMMARY: &str = "an intra-doc link names no ghost-only (spec/proof fn) item and no item the workspace no longer has";
+pub const SUMMARY: &str = "an intra-doc link names no ghost-only (spec/proof fn) item, no item under a feature cargo doc leaves off, and no item the workspace does not have";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
     external_roots: Option<Vec<String>>,
+    closed_globs: Option<Vec<String>>,
 }
 
 struct Rule {
     external_roots: BTreeSet<String>,
+    closed_globs: BTreeSet<String>,
 }
 
 /// Build the rule.
@@ -68,7 +86,15 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .unwrap_or_else(|| ["std", "core", "alloc", "vstd"].map(String::from).to_vec())
         .into_iter()
         .collect();
-    Ok(Box::new(Rule { external_roots }))
+    let closed_globs = p
+        .closed_globs
+        .unwrap_or_else(|| vec!["vstd::prelude".to_string()])
+        .into_iter()
+        .collect();
+    Ok(Box::new(Rule {
+        external_roots,
+        closed_globs,
+    }))
 }
 
 /// One intra-doc link: its 1-based line and column and its target as written.
@@ -118,10 +144,11 @@ fn doc_links(source: &str) -> Vec<Link> {
         if let Some(rest) = body.trim_start().strip_prefix('[')
             && let Some(close) = rest.find("]:")
             && !rest[..close].contains('[')
+            && may_define(&rest[close + 2..])
         {
             let label = rest[..close].trim_matches('`').trim().to_string();
-            let target = rest[close + 2..].trim();
-            if !target.is_empty() && !target.contains(char::is_whitespace) {
+            let target = rest[close + 2..].split_whitespace().next().unwrap_or("");
+            if !target.is_empty() {
                 refs.insert(label, target.to_string());
                 out.push(Link {
                     line: no,
@@ -195,7 +222,7 @@ fn scan_line(body: &str, found: &mut impl FnMut(usize, Kind, &str)) {
                         i = close + 3 + end;
                         continue;
                     }
-                } else if after != Some(b':')
+                } else if (after != Some(b':') || !may_define_at(body, i, close))
                     && inner.len() >= 2
                     && inner.starts_with('`')
                     && inner.ends_with('`')
@@ -210,6 +237,30 @@ fn scan_line(body: &str, found: &mut impl FnMut(usize, Kind, &str)) {
             _ => i += 1,
         }
     }
+}
+
+/// Can the text after a `[label]:` be a reference definition's destination (one token, then
+/// nothing or a quoted or parenthesized title)? Else the `[label]` is a shortcut link (the Markdown rule).
+fn may_define(rest: &str) -> bool {
+    let rest = rest.trim();
+    let Some(dest) = rest.split_whitespace().next() else {
+        // The destination may follow on the next line.
+        return true;
+    };
+    let title = rest[dest.len()..].trim_start();
+    title.is_empty() || title.starts_with(['"', '\'', '('])
+}
+
+/// Can the `[label]:` with `[` at `open` and `]` at `close` start a reference definition: only
+/// whitespace or a list marker before it, and a destination after it.
+fn may_define_at(body: &str, open: usize, close: usize) -> bool {
+    let before = body[..open].trim();
+    let marker = before.is_empty()
+        || matches!(before, "-" | "*" | "+")
+        || before
+            .strip_suffix(['.', ')'])
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    marker && may_define(&body[close + 2..])
 }
 
 /// The index of the `]` closing the `[` at `open`, skipping code spans; nested brackets end it.
@@ -262,6 +313,19 @@ fn segments(target: &str) -> Option<Vec<String>> {
     Some(segs)
 }
 
+/// Names rustdoc resolves with no definition or import in the workspace: primitive types, the
+/// standard prelude's items and the standard macros, and the path keywords.
+const PRELUDE: &str = "\
+    bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f16 f32 f64 f128 never unit \
+    tuple array slice pointer reference fn crate self super Self Copy Send Sized Sync Unpin Drop Fn \
+    FnMut FnOnce AsyncFn AsyncFnMut AsyncFnOnce drop Box ToOwned Clone PartialEq PartialOrd Eq Ord \
+    AsRef AsMut Into From Default Iterator Extend IntoIterator DoubleEndedIterator \
+    ExactSizeIterator Option Some None Result Ok Err String ToString Vec TryFrom TryInto \
+    FromIterator size_of size_of_val align_of align_of_val assert assert_eq assert_ne debug_assert \
+    debug_assert_eq debug_assert_ne cfg column compile_error concat dbg env eprint eprintln file \
+    format format_args include include_bytes include_str line matches module_path option_env panic \
+    print println stringify thread_local todo unimplemented unreachable vec write writeln try";
+
 /// What the workspace defines, by name.
 #[derive(Default)]
 struct Defs {
@@ -269,6 +333,8 @@ struct Defs {
     plain: BTreeSet<String>,
     /// Names with a `spec fn` or `proof fn` definition.
     ghost: BTreeSet<String>,
+    /// Names with a definition under features `cargo doc` leaves off, with one such feature.
+    gated: BTreeMap<String, String>,
     /// Every identifier token of the workspace's code.
     idents: BTreeSet<String>,
     /// `(owner, name)` of a plain function of an impl of `owner`, a named field or a variant.
@@ -277,18 +343,37 @@ struct Defs {
     owner_ghost: BTreeSet<(String, String)>,
     /// How many traits and types each name has.
     owners: BTreeMap<String, usize>,
+    /// Names of public types and traits, and of every type and trait.
+    public_types: BTreeSet<String>,
+    all_types: BTreeSet<String>,
+    /// Crate names of every manifest's dependencies (`-` as `_`).
+    dep_crates: BTreeSet<String>,
 }
 
 impl Defs {
-    fn add(&mut self, f: &ParsedFile) {
+    /// Record one definition of `name` at `line`: plain or ghost, unless the line is gated off.
+    fn def(&mut self, name: &str, ghost: bool, off: Option<&str>) {
+        if let Some(feat) = off {
+            self.gated
+                .entry(name.to_string())
+                .or_insert_with(|| feat.to_string());
+        } else if ghost {
+            self.ghost.insert(name.to_string());
+        } else {
+            self.plain.insert(name.to_string());
+        }
+    }
+
+    fn add(&mut self, f: &ParsedFile, gate: &Gate<'_>) {
+        let off = |line: u32| gate.off_line(f, line);
         for func in &f.fns {
             let ghost = func.mode != FnMode::Exec;
-            let owners = [func.impl_self.as_ref(), func.impl_trait.as_ref()];
-            if ghost {
-                self.ghost.insert(func.name.clone());
-            } else {
-                self.plain.insert(func.name.clone());
+            let o = off(func.line);
+            self.def(&func.name, ghost, o.as_deref());
+            if o.is_some() {
+                continue;
             }
+            let owners = [func.impl_self.as_ref(), func.impl_trait.as_ref()];
             for o in owners.into_iter().flatten() {
                 let key = (o.clone(), func.name.clone());
                 if ghost {
@@ -299,11 +384,21 @@ impl Defs {
             }
         }
         for item in f.items.iter().filter(|i| i.kind != ItemKind::Fn) {
-            self.plain.insert(item.name.clone());
+            self.def(&item.name, false, off(item.line).as_deref());
+            if item.kind == ItemKind::Trait {
+                self.all_types.insert(item.name.clone());
+                if item.public {
+                    self.public_types.insert(item.name.clone());
+                }
+            }
         }
         for t in &f.types {
-            self.plain.insert(t.name.clone());
+            self.def(&t.name, false, off(t.line).as_deref());
             *self.owners.entry(t.name.clone()).or_default() += 1;
+            self.all_types.insert(t.name.clone());
+            if t.public {
+                self.public_types.insert(t.name.clone());
+            }
         }
         for t in &f.traits {
             *self.owners.entry(t.name.clone()).or_default() += 1;
@@ -312,21 +407,24 @@ impl Defs {
             }
         }
         for field in &f.fields {
-            self.plain.insert(field.name.clone());
-            self.owner_plain
-                .insert((field.strukt.clone(), field.name.clone()));
+            let o = off(field.line);
+            self.def(&field.name, false, o.as_deref());
+            if o.is_none() {
+                self.owner_plain
+                    .insert((field.strukt.clone(), field.name.clone()));
+            }
         }
         for r in &f.use_renames {
-            self.plain.insert(r.rename.clone());
+            self.def(&r.rename, false, off(r.line).as_deref());
         }
         for m in &f.mods {
-            self.plain.insert(m.name.clone());
+            self.def(&m.name, false, off(m.line).as_deref());
         }
-        self.tokens(&f.tokens);
+        self.tokens(&f.tokens, &off);
     }
 
     /// Identifier tokens, `macro_rules!` names and enum variants.
-    fn tokens(&mut self, toks: &[Tok]) {
+    fn tokens(&mut self, toks: &[Tok], off: &impl Fn(u32) -> Option<String>) {
         for (i, t) in toks.iter().enumerate() {
             if t.kind != TokKind::Ident {
                 continue;
@@ -336,14 +434,17 @@ impl Defs {
                 && toks.get(i + 1).is_some_and(|n| n.is_punct("!"))
                 && let Some(n) = toks.get(i + 2).filter(|n| n.kind == TokKind::Ident)
             {
-                self.plain.insert(n.text.clone());
+                self.def(&n.text, false, off(n.line).as_deref());
             }
             if t.text == "enum"
                 && let Some(name) = toks.get(i + 1).filter(|n| n.kind == TokKind::Ident)
             {
+                let o = off(name.line);
                 for v in variants(&toks[i + 2..]) {
-                    self.plain.insert(v.clone());
-                    self.owner_plain.insert((name.text.clone(), v));
+                    self.def(&v, false, o.as_deref());
+                    if o.is_none() {
+                        self.owner_plain.insert((name.text.clone(), v));
+                    }
                 }
             }
         }
@@ -400,10 +501,196 @@ fn variants(toks: &[Tok]) -> Vec<String> {
     out
 }
 
+/// Which features plain `cargo doc --workspace` builds, read from the manifests, and which files
+/// and lines it therefore compiles out.
+struct Gate<'a> {
+    /// Per crate name: the features that may be on, or `None` when its manifest could not be read
+    /// (every feature judged on).
+    on: BTreeMap<&'a str, Option<BTreeSet<String>>>,
+    /// The crate name of each file path.
+    crate_of: BTreeMap<&'a str, &'a str>,
+    /// Files compiled only under a `mod` gated on features that are off, with one such feature.
+    off_files: BTreeMap<&'a str, String>,
+}
+
+/// Every string of a manifest value outside `dev-dependencies` tables; and every dependency's name.
+fn manifest_strings(v: &toml::Value, out: &mut BTreeSet<String>, deps: &mut BTreeSet<String>) {
+    match v {
+        toml::Value::String(s) => {
+            out.insert(s.clone());
+        }
+        toml::Value::Array(a) => {
+            for x in a {
+                manifest_strings(x, out, deps);
+            }
+        }
+        toml::Value::Table(t) => {
+            for (k, x) in t {
+                if k.ends_with("dependencies")
+                    && let Some(d) = x.as_table()
+                {
+                    deps.extend(d.keys().map(|n| n.replace('-', "_")));
+                }
+                if k != "dev-dependencies" {
+                    manifest_strings(x, out, deps);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The features of a manifest's `[features]` table reached from `default` and from every feature
+/// `named` says another manifest names.
+fn features_on(feats: Option<&toml::Table>, named: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    let mut todo: Vec<String> = vec!["default".to_string()];
+    if let Some(fs) = feats {
+        todo.extend(fs.keys().filter(|f| named(f.as_str())).cloned());
+    }
+    while let Some(f) = todo.pop() {
+        if !set.insert(f.clone()) {
+            continue;
+        }
+        let Some(list) = feats
+            .and_then(|fs| fs.get(&f))
+            .and_then(toml::Value::as_array)
+        else {
+            continue;
+        };
+        for x in list.iter().filter_map(toml::Value::as_str) {
+            let x = x.strip_prefix("dep:").unwrap_or(x);
+            if !x.contains('/') {
+                todo.push(x.to_string());
+            }
+        }
+    }
+    set
+}
+
+impl<'a> Gate<'a> {
+    fn new(ctx: &WorkspaceCtx<'a>, deps: &mut BTreeSet<String>) -> Self {
+        let manifest = |dir: &str| {
+            let rel = if dir.is_empty() {
+                "Cargo.toml".to_string()
+            } else {
+                format!("{dir}/Cargo.toml")
+            };
+            ctx.read(&rel)
+                .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+        };
+        let crates = ctx.crates();
+        let mut docs: Vec<Option<toml::Table>> = crates.iter().map(|c| manifest(&c.dir)).collect();
+        let mut strings: Vec<BTreeSet<String>> = Vec::new();
+        for d in &docs {
+            let mut s = BTreeSet::new();
+            if let Some(d) = d {
+                manifest_strings(&toml::Value::Table(d.clone()), &mut s, deps);
+            }
+            strings.push(s);
+        }
+        // The root manifest (`[workspace.dependencies]` features), when it is no member's.
+        let mut root = BTreeSet::new();
+        if !crates.iter().any(|c| c.dir.is_empty())
+            && let Some(d) = manifest("")
+        {
+            manifest_strings(&toml::Value::Table(d), &mut root, deps);
+        }
+        let mut on = BTreeMap::new();
+        for (i, c) in crates.iter().enumerate() {
+            let Some(doc) = docs[i].take() else {
+                on.insert(c.name.as_str(), None);
+                continue;
+            };
+            let feats = doc.get("features").and_then(toml::Value::as_table);
+            let named = |f: &str| {
+                strings
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, s)| s)
+                    .chain([&root])
+                    .any(|s| {
+                        s.iter()
+                            .any(|x| x == f || x.strip_suffix(f).is_some_and(|p| p.ends_with('/')))
+                    })
+            };
+            let set = features_on(feats, named);
+            on.insert(c.name.as_str(), Some(set));
+        }
+        let crate_of: BTreeMap<&str, &str> = ctx
+            .ws
+            .files
+            .iter()
+            .filter_map(|f| Some((f.path.as_str(), crates.get(f.crate_index?)?.name.as_str())))
+            .collect();
+        let mut gate = Gate {
+            on,
+            crate_of,
+            off_files: BTreeMap::new(),
+        };
+        gate.off_files = gate.gated_files(&ctx.ws.files);
+        gate
+    }
+
+    /// Files compiled only under a `mod` gated on features that are off, with one such feature.
+    fn gated_files(&self, files: &'a [ParsedFile]) -> BTreeMap<&'a str, String> {
+        let mut off_files = BTreeMap::new();
+        for f in files {
+            for m in f.mods.iter().filter(|m| m.path_attr.is_none()) {
+                let Some(feat) = self.all_off(f.path.as_str(), &m.cfg_features) else {
+                    continue;
+                };
+                let base = f.path.strip_suffix(".rs").unwrap_or(&f.path);
+                let dir = match base.rsplit_once('/') {
+                    Some((d, "lib" | "main" | "mod")) => d.to_string(),
+                    _ => base.to_string(),
+                };
+                let child = format!("{dir}/{}", m.name);
+                for g in files {
+                    let p = g.path.as_str();
+                    if p == format!("{child}.rs") || p.starts_with(&format!("{child}/")) {
+                        off_files.insert(p, feat.clone());
+                    }
+                }
+            }
+        }
+        off_files
+    }
+
+    /// One of `features` when every one is off for the crate of file `path` (`None` for none).
+    fn all_off(&self, path: &str, features: &[String]) -> Option<String> {
+        let krate = self.crate_of.get(path)?;
+        let on = self.on.get(krate)?.as_ref()?;
+        (!features.is_empty() && features.iter().all(|f| !on.contains(f)))
+            .then(|| features[0].clone())
+    }
+
+    /// The feature that compiles `line` of `f` out of plain `cargo doc`, if one does.
+    fn off_line(&self, f: &ParsedFile, line: u32) -> Option<String> {
+        if let Some(feat) = self.off_files.get(f.path.as_str()) {
+            return Some(feat.clone());
+        }
+        f.feature_spans
+            .iter()
+            .filter(|(a, b, _)| *a <= line && line <= *b)
+            .find(|(_, _, fs)| self.all_off(&f.path, fs).is_some())
+            .map(|(_, _, fs)| fs[0].clone())
+    }
+}
+
 impl Rule {
-    /// Why the link with these segments is broken, if the rule is sure it is.
-    fn fault(&self, segs: &[String], defs: &Defs, crates: &BTreeSet<String>) -> Option<String> {
+    /// Why the link with these segments is broken, if the rule is sure it is. `open_glob`: the
+    /// linking file imports a glob whose names the rule cannot list.
+    fn fault(
+        &self,
+        segs: &[String],
+        defs: &Defs,
+        crates: &BTreeSet<String>,
+        open_glob: bool,
+    ) -> Option<String> {
         let explicit_local = matches!(segs[0].as_str(), "crate" | "self" | "super" | "Self");
+        let single = segs.len() == 1;
         let mut segs = segs;
         while segs.len() > 1 && matches!(segs[0].as_str(), "crate" | "self" | "super" | "Self") {
             segs = &segs[1..];
@@ -412,6 +699,9 @@ impl Rule {
             return None;
         }
         let name = segs.last()?;
+        if matches!(name.as_str(), "crate" | "self" | "super" | "Self") {
+            return None;
+        }
         let local = explicit_local || (segs.len() > 1 && crates.contains(&segs[0]));
         if segs.len() >= 2 {
             let owner = &segs[segs.len() - 2];
@@ -425,6 +715,12 @@ impl Rule {
                      erases: the link is broken there"
                 ));
             }
+            if !defs.plain.contains(owner)
+                && !defs.ghost.contains(owner)
+                && let Some(feat) = defs.gated.get(owner)
+            {
+                return Some(gated_msg(owner, feat));
+            }
         }
         if defs.plain.contains(name) {
             return None;
@@ -435,13 +731,48 @@ impl Rule {
                  erases: the link is broken there"
             ));
         }
+        if let Some(feat) = defs.gated.get(name) {
+            return Some(gated_msg(name, feat));
+        }
         if local && !defs.idents.contains(name) {
             return Some(format!(
                 "`{name}` occurs nowhere in the workspace's code (deleted or renamed?): the link is broken"
             ));
         }
+        if single
+            && !open_glob
+            && !defs.idents.contains(name)
+            && !defs.dep_crates.contains(name)
+            && !crates.contains(name)
+            && !PRELUDE.split_whitespace().any(|p| p == name)
+        {
+            return Some(format!(
+                "`{name}` is defined nowhere: no item, import or identifier of the workspace has that \
+                 name, so rustdoc cannot resolve it"
+            ));
+        }
         None
     }
+
+    /// Does the file import a glob from outside the workspace that is not a `closed_globs` entry.
+    fn open_glob(&self, f: &ParsedFile, crates: &BTreeSet<String>) -> bool {
+        f.use_paths.iter().any(|u| {
+            let Some(base) = u.path.strip_suffix("::*") else {
+                return false;
+            };
+            let root = base.split("::").next().unwrap_or(base);
+            !matches!(root, "crate" | "self" | "super")
+                && !crates.contains(root)
+                && !self.closed_globs.contains(base)
+        })
+    }
+}
+
+fn gated_msg(name: &str, feat: &str) -> String {
+    format!(
+        "`{name}` is defined only under feature `{feat}` (or features like it), which plain \
+         `cargo doc --workspace` leaves off: the link is broken there"
+    )
 }
 
 impl AstRule for Rule {
@@ -455,8 +786,9 @@ impl AstRule for Rule {
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let mut defs = Defs::default();
+        let gate = Gate::new(ctx, &mut defs.dep_crates);
         for f in &ctx.ws.files {
-            defs.add(f);
+            defs.add(f, &gate);
         }
         let crates: BTreeSet<String> = ctx
             .crates()
@@ -467,22 +799,25 @@ impl AstRule for Rule {
             ctx.ws.files.iter().map(|f| (f.path.as_str(), f)).collect();
         for f in ctx.files() {
             let Some(c) = ctx.crate_of(f) else { continue };
-            if !file_public(&c.dir, &f.path, &by_path) {
+            if gate.off_files.contains_key(f.path.as_str())
+                || !file_public(&c.dir, &f.path, &by_path)
+            {
                 continue;
             }
             let lines: Vec<&str> = f.source.lines().collect();
             let in_string = string_lines(&f.tokens);
+            let open_glob = self.open_glob(f, &crates);
             for link in doc_links(&f.source) {
                 if f.is_test_line(link.line)
                     || in_string.contains(&link.line)
-                    || !documented(f, &lines, link.line)
+                    || !documented(f, &lines, link.line, &gate, &defs)
                 {
                     continue;
                 }
                 let Some(segs) = segments(&link.target) else {
                     continue;
                 };
-                if let Some(msg) = self.fault(&segs, &defs, &crates) {
+                if let Some(msg) = self.fault(&segs, &defs, &crates, open_glob) {
                     out.push(
                         Diagnostic::at(&f.path, link.line, link.col, format!("doc link [`{}`]: {msg}", link.target))
                             .help("link a plain item, or write the name as a plain code span (`name`) without brackets"),
@@ -563,10 +898,36 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
     true
 }
 
+/// The self type of an inherent `impl` whose keyword is on `line`: the last identifier outside
+/// `<..>` before the body or `where` (`None` for a trait impl or when it cannot tell).
+fn inherent_self(toks: &[Tok], line: u32) -> Option<String> {
+    let at = toks
+        .iter()
+        .position(|t| t.line == line && t.is_ident("impl"))?;
+    let mut depth = 0u32;
+    let mut last = None;
+    for t in &toks[at + 1..] {
+        if t.is_punct("<") {
+            depth += 1;
+        } else if t.is_punct(">") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && (t.is_ident("for") || t.is_punct(";")) {
+            return None;
+        } else if depth == 0 && (t.is_ident("where") || (t.kind == TokKind::Open && t.text == "{"))
+        {
+            break;
+        } else if depth == 0 && t.kind == TokKind::Ident {
+            last = Some(t.text.clone());
+        }
+    }
+    last
+}
+
 /// Does plain `cargo doc` see the doc comment holding `line`: an inner (`//!`) doc of the file, or
 /// the outer doc of a public item that survives erasure (not a `spec fn` or `proof fn`, not gated
-/// on `cfg(verus_keep_ghost)`). Docs of fields, variants, impls and other places are not judged.
-fn documented(f: &ParsedFile, lines: &[&str], line: u32) -> bool {
+/// on `cfg(verus_keep_ghost)` or on features that are off), of a public field of a public struct,
+/// or of an impl of a public type or trait. Docs of variants and other places are not judged.
+fn documented(f: &ParsedFile, lines: &[&str], line: u32, gate: &Gate<'_>, defs: &Defs) -> bool {
     let at = |n: u32| lines.get(n as usize - 1).copied().unwrap_or("");
     if at(line).trim_start().starts_with("//!") {
         return true;
@@ -597,6 +958,22 @@ fn documented(f: &ParsedFile, lines: &[&str], line: u32) -> bool {
         } else {
             break;
         }
+    }
+    if gate.off_line(f, first).is_some() || gate.off_line(f, code).is_some() {
+        return false;
+    }
+    let shown = |name: &str| defs.public_types.contains(name) || !defs.all_types.contains(name);
+    let text = at(code).trim_start();
+    if (text.starts_with("impl") && text[4..].starts_with(['<', ' ']))
+        || text.starts_with("unsafe impl ")
+    {
+        if let Some(ti) = f.trait_impls.iter().find(|t| t.line == code) {
+            return ti.self_type.as_deref().is_some_and(shown) && shown(ti.trait_name.as_str());
+        }
+        return inherent_self(&f.tokens, code).is_some_and(|s| defs.public_types.contains(&s));
+    }
+    if let Some(field) = f.fields.iter().find(|x| x.line == code) {
+        return field.public && f.types.iter().any(|t| t.name == field.strukt && t.public);
     }
     let Some(item) = f.items.iter().find(|i| i.line >= first && i.line <= code) else {
         return false;
@@ -677,18 +1054,98 @@ mod tests {
 
     #[test]
     fn external_and_unknown_names_pass() {
-        let src = "/// [`std::vec::Vec::len`], [`Vec`], [`vstd::seq::Seq::len`], [`HashMap::get`], [`unknown_thing`]\n\
+        let src = "/// [`std::vec::Vec::len`], [`Vec`], [`vstd::seq::Seq::len`], [`HashMap::get`], [`u32`], [`vec!`]\n\
                    pub fn f() {}\nverus! { spec fn len() -> int { 0 } }\n";
         assert_eq!(one(src), Vec::<u32>::new());
     }
 
     #[test]
+    fn a_bare_name_nothing_defines_is_refused() {
+        // #15940's [`rec_table`]: a concept named in prose, with no item (only `rec_table_len`).
+        let src = "use vstd::prelude::*;\n/// [`rec_table`], [`rec_table_len`], [`serde`], [`a`], [`self`]\n\
+                   pub fn f() -> u32 { rec_table_len() }\npub fn rec_table_len() -> u32 { 0 }\n";
+        let manifest = "[package]\nname = \"a\"\n[dependencies]\nserde = \"1\"\n";
+        let got = found(&[("a/Cargo.toml", manifest), ("a/src/lib.rs", src)]);
+        assert_eq!(got, [("a/src/lib.rs".to_string(), 2)]);
+        // A glob import from outside the workspace may bring the name: not judged.
+        let open = src.replace("use vstd::prelude::*;", "use other::*;");
+        assert_eq!(
+            found(&[("a/Cargo.toml", manifest), ("a/src/lib.rs", &open)]),
+            NONE
+        );
+    }
+
+    #[test]
+    fn a_link_to_an_item_under_an_off_feature_is_refused() {
+        // #15871's [`BigramPin`]: the type is compiled only with feature dev-serve, which cargo doc leaves off.
+        let src = "//! [`BigramPin`], [`BigramPin::certify`], [`m::Inner`]\n\
+                   /// [`BigramPin::certify`] (the gated item's own doc is never rendered)\n\
+                   #[cfg(feature = \"dev-serve\")]\npub struct BigramPin;\n\
+                   #[cfg(feature = \"dev-serve\")]\nimpl BigramPin { pub fn certify() {} }\n\
+                   #[cfg(any(test, feature = \"dev-serve\"))]\npub mod m;\n";
+        let m = "pub struct Inner;\n";
+        let manifest = |feats: &str| format!("[package]\nname = \"a\"\n[features]\n{feats}\n");
+        let run = |feats: &str, other: Option<&str>| {
+            let man = manifest(feats);
+            let mut files = vec![
+                ("a/Cargo.toml", man.as_str()),
+                ("a/src/lib.rs", src),
+                ("a/src/m.rs", m),
+            ];
+            if let Some(o) = other {
+                files.push(("b/Cargo.toml", o));
+                files.push(("b/src/lib.rs", "pub fn g() {}\n"));
+            }
+            found(&files)
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<u32>>()
+        };
+        assert_eq!(run("default = []\ndev-serve = []", None), [1, 1, 1]);
+        // On by default (directly or through another default feature): passes.
+        assert_eq!(
+            run(
+                "default = [\"dev\"]\ndev = [\"dev-serve\"]\ndev-serve = []",
+                None
+            ),
+            Vec::<u32>::new()
+        );
+        // Another member turns it on (unified in `cargo doc --workspace`): passes; a dev-dependency does not.
+        let dep = "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\", features = [\"dev-serve\"] }\n";
+        assert_eq!(run("dev-serve = []", Some(dep)), Vec::<u32>::new());
+        let dev = dep.replace("[dependencies]", "[dev-dependencies]");
+        assert_eq!(run("dev-serve = []", Some(dev.as_str())), [1, 1, 1]);
+        // No readable manifest: every feature is judged on.
+        assert_eq!(one(src), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_link_followed_by_a_colon_and_prose_is_a_link() {
+        // #15871's list item `- [`BigramPin`]: the CPU toy's ..`: not a reference definition, a link.
+        // `[y]: inv "title"` is a definition (its target is judged); `- [x]: inv` defines x (never used).
+        let src = "//! - [`inv`]: the invariant.\n//! [`inv`]: then prose\n//! See [`inv`]: it holds.\n\
+                   //!\n//! - [x]: inv\n//! [y]: inv \"title\"\nverus! {\nspec fn inv() -> bool { true }\n}\n";
+        assert_eq!(one(src), [1, 2, 3, 6]);
+    }
+
+    #[test]
+    fn field_and_impl_docs_are_judged() {
+        // #15926's impl doc naming a proof fn, and a public field's doc naming a spec fn.
+        let src = "verus! {\npub trait T { fn t(&self); }\npub struct S {\n    /// [`inv`]\n    pub a: u8,\n    \
+                   /// [`inv`]\n    b: u8,\n}\n/// [`lemma_l`]\nimpl T for S { fn t(&self) {} }\n/// [`lemma_l`]\n\
+                   impl S { pub fn go(&self) {} }\nstruct P;\n/// [`lemma_l`]\nimpl P { fn go(&self) {} }\n\
+                   spec fn inv() -> bool { true }\nproof fn lemma_l() {}\n}\n";
+        assert_eq!(one(src), [4, 9, 11]);
+    }
+
+    #[test]
     fn a_local_path_to_a_name_the_code_never_mentions_is_refused() {
+        // `Gone3` is bare and nothing defines it: refused as undefined.
         let src = "/// [`crate::gone`], [`self::Gone`], [`b::Gone2`], [`crate::here`], [`Gone3`]\npub fn f() { here(); }\n";
         let b = "pub fn g() {}\n";
         assert_eq!(
             found(&[("a/src/lib.rs", src), ("b/src/lib.rs", b)]),
-            vec![("a/src/lib.rs".to_string(), 1); 3]
+            vec![("a/src/lib.rs".to_string(), 1); 4]
         );
     }
 
