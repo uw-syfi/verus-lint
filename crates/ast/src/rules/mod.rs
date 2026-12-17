@@ -37,6 +37,7 @@ pub mod require_main_call;
 pub mod require_witness;
 pub mod restrict_reveal;
 pub mod restricted_constructors;
+pub mod scoped_calls;
 pub mod single_home_newtype;
 pub mod spec_readability;
 mod tautology;
@@ -45,7 +46,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 36] = [
+    let all: [(&'static str, &'static str, crate::Factory); 37] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -65,6 +66,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             restricted_constructors::ID,
             restricted_constructors::SUMMARY,
             restricted_constructors::factory,
+        ),
+        (
+            scoped_calls::ID,
+            scoped_calls::SUMMARY,
+            scoped_calls::factory,
         ),
         (
             quarantined_syntax::ID,
