@@ -660,6 +660,9 @@ impl Rule {
             return None;
         }
         let name = segs.last()?;
+        if matches!(name.as_str(), "crate" | "self" | "super" | "Self") {
+            return None;
+        }
         let local = explicit_local || (segs.len() > 1 && crates.contains(&segs[0]));
         if segs.len() >= 2 {
             let owner = &segs[segs.len() - 2];
