@@ -24,9 +24,10 @@
 //!   belongs to `Owner`;
 //! * **feature-off**: `name` (or, for `Owner::name`, `Owner`) is defined only under
 //!   `#[cfg(feature = "f")]` (or `cfg(any(test, feature = ..))`, or in a module so gated) for
-//!   features `cargo doc --workspace` leaves off: not reached from the crate's `default` through its
-//!   `[features]`, and named by no other workspace manifest outside its dev-dependencies (a
-//!   manifest that does not parse leaves every feature of its crate judged on);
+//!   features `cargo doc --workspace` leaves off: not reached from any member's `default` through
+//!   `[features]` lists and the built (not dev-) dependency edges between members, the way cargo
+//!   resolves them (a non-default feature forwarding to it, or `required-features`, turns nothing
+//!   on; a manifest that does not parse leaves every feature of its crate judged on);
 //! * **gone**: the path starts with `crate`, `self`, `super` or a workspace crate's name, and
 //!   `name` occurs nowhere in the workspace's code (no definition and no identifier token), as after
 //!   the item was deleted or renamed;

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.36
+
+- `doc_link_targets` judges which features plain `cargo doc --workspace` turns on by resolving them as cargo does:
+  every member's `default`, closed under `[features]` lists (`f`, `dep:d`, `d/f`; `d?/f` judged on) and the
+  `[dependencies]`/`[build-dependencies]` edges between members (top level and per target, `workspace = true` read
+  from `[workspace.dependencies]`, an optional one only once a turned-on feature enables it). It no longer counts a
+  feature on because another manifest names it: a member's non-default feature forwarding to it (`f = ["a/f"]`),
+  a `required-features` list or a dev-dependency turns nothing on.
+
 ## 0.8.35
 
 - `doc_link_targets` refuses what rustdoc's `private_intra_doc_links` refuses: a link in the doc of an exported item
