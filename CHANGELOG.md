@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.26
+
+- `pinned_uninterp_keys` counts a turbofish call (`named::<T>(comm, rank)`) in a trusted declaration's `ensures` as
+  a call, so a generic uninterpreted function pinned that way is keyed. Before, only `name(` was a call, and such a
+  pin was skipped. A trusted declaration of any mode (an `external_body` proof fn included) pins, as before; a test
+  now covers it.
+
 ## 0.8.25
 
 - New rule `forbid_binder_type`: a quantifier binder (`forall|x: T|`, `exists`, `choose`) whose written type names
