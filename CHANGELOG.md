@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.33
+
+- New rule `doc_link_targets` (workspace): an intra-doc link (`[`path`]`, `[text](path)`, `[label]: path` in a `///` or
+  `//!` comment, outside code and test code) is a finding when it names a Verus ghost item rustdoc never sees (the
+  name's only definitions are `spec fn`/`proof fn`; or `Owner::name` where every function `name` of `Owner` is
+  ghost), or when a local path (`crate::`, `self::`, `super::`, a workspace crate) names something the workspace's code
+  no longer mentions at all. Conservative: any other link passes. `external_roots` (default `std`, `core`, `alloc`,
+  `vstd`) are never judged.
+
 ## 0.8.32
 
 - New rule `premise_hygiene` (workspace): in each spec fn matching `names` (`premise_*_at`), a parameter that is not
