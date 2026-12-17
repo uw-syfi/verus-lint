@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.31
+
+- `forbid_binder_type` takes `roots` (theorem names): only the quantifiers a root's `requires` reaches are judged, written in
+  the `requires` or in a spec function it calls (transitively, by name).
+
 ## 0.8.30
 
 - `named_items`' md registry takes `columns` (the first a table has names the functions, as trust rows write `Items` or
