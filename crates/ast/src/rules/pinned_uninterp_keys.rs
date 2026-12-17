@@ -13,8 +13,9 @@
 //!   the primitive integers and `nat`/`int`).
 //! * A trusted declaration is a function, anywhere in the workspace outside test code, carrying
 //!   one of `attributes` (default `verifier::external_body`), an `axiom fn`, or a trait method
-//!   without a body (its `ensures` binds every implementation, the trusted ones too). It pins each
-//!   integer-keyed function its `ensures` calls.
+//!   without a body (its `ensures` binds every implementation, the trusted ones too), whatever its
+//!   mode (an `external_body` proof fn pins as an exec one does). It pins each integer-keyed
+//!   function its `ensures` calls, with or without a turbofish (`named::<T>(comm, rank)`).
 //! * Each pinned function needs exactly one key note in a `ledger` file (or directory of `.md`
 //!   files), one line naming its parameters in order and, for every integer parameter, one
 //!   origin: `minted by` an item (issued once per process and never reused; the item's last path
@@ -121,12 +122,40 @@ fn is_uninterp(f: &ParsedFile, func: &FnInfo) -> bool {
         .any(|t| t.text == "uninterp")
 }
 
-/// Each identifier in `toks` immediately followed by `(`.
+/// Each identifier in `toks` called: followed by `(`, or by a turbofish `::<..>` and then `(`.
 fn called(toks: &[Tok]) -> BTreeSet<&str> {
-    toks.windows(2)
-        .filter(|w| w[0].kind == TokKind::Ident && w[1].text == "(")
-        .map(|w| w[0].text.as_str())
+    (0..toks.len())
+        .filter(|&i| toks[i].kind == TokKind::Ident)
+        .filter(|&i| {
+            toks.get(after_turbofish(toks, i + 1))
+                .is_some_and(|t| t.text == "(")
+        })
+        .map(|i| toks[i].text.as_str())
         .collect()
+}
+
+/// The index after a turbofish `::<..>` starting at `i` (angle brackets matched, nested ones
+/// included), or `i` when none starts there.
+fn after_turbofish(toks: &[Tok], i: usize) -> usize {
+    let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| t.text == s);
+    if !(is(i, ":") && is(i + 1, ":") && is(i + 2, "<")) {
+        return i;
+    }
+    let mut depth = 0usize;
+    for (k, t) in toks.iter().enumerate().skip(i + 2) {
+        match t.text.as_str() {
+            "<" => depth += 1,
+            ">" => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            "(" | ")" | "{" | "}" | ";" => return i,
+            _ => {}
+        }
+    }
+    i
 }
 
 struct Note {
@@ -398,6 +427,52 @@ mod tests {
         .into_iter()
         .map(|d| d.message)
         .collect()
+    }
+
+    #[test]
+    fn an_external_body_proof_fn_pins_with_or_without_a_turbofish() {
+        let spec = "verus! {\npub uninterp spec fn named<T>(comm: nat, rank: nat) -> T;\n\
+                    pub uninterp spec fn acked(comm: nat, rank: nat) -> bool;\n}\n";
+        let trusted = "verus! {\npub tracked struct Tok { ghost comm: nat, ghost rank: nat }\nimpl Tok {\n\
+            #[verifier::external_body]\n    pub proof fn name<T>(tracked self, v: T)\n        ensures named::<T>(self.comm, self.rank) == v,\n    {}\n\
+            #[verifier::external_body]\n    pub proof fn ack(tracked self)\n        ensures acked(self.comm, self.rank),\n    {}\n}\n}\n";
+        let d: Vec<String> = check_snippet(
+            "pinned_uninterp_keys",
+            INST,
+            &[
+                ("core/spec/src/lib.rs", spec),
+                ("core/x/src/lib.rs", trusted),
+                ("tcb/TRUSTED.d/send.md", ROW),
+            ],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+        assert_eq!(d.len(), 2, "{d:#?}");
+        assert!(
+            d.iter()
+                .any(|m| m.contains("uninterpreted `named` is pinned by trusted `name`")),
+            "the turbofish call pins: {d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.contains("uninterpreted `acked` is pinned by trusted `ack`")),
+            "an external_body proof fn pins: {d:#?}"
+        );
+    }
+
+    #[test]
+    fn turbofish_calls_are_calls() {
+        let f = crate::parse::ParsedFile::parse(
+            "x.rs",
+            "fn f() { a::<T>(1); b::<Seq<Vec<u8>>>(2); Seq::<u8>::empty(); c(3); d::<T> + e; }"
+                .to_string(),
+            false,
+        );
+        let got: Vec<&str> = super::called(&f.tokens).into_iter().collect();
+        // `f` is the definition's own `f(`; `Seq` and `d` are not called.
+        assert_eq!(got, vec!["a", "b", "c", "empty", "f"], "{got:?}");
     }
 
     #[test]
