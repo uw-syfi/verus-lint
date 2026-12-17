@@ -464,6 +464,45 @@ impl Workspace {
         std::fs::read_to_string(self.root.join(rel)).ok()
     }
 
+    /// Every workspace-relative file under directory `dir` (at any depth) with extension `ext`, in-memory files first,
+    /// else the disk; sorted.
+    #[must_use]
+    pub fn list(&self, dir: &str, ext: &str) -> Vec<String> {
+        let dir = dir.trim_end_matches('/');
+        let prefix = format!("{dir}/");
+        let has_ext = |p: &str| {
+            Path::new(p)
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case(ext))
+        };
+        let virt: Vec<String> = self
+            .virtual_files
+            .keys()
+            .filter(|p| p.starts_with(&prefix) && has_ext(p))
+            .cloned()
+            .collect();
+        if !virt.is_empty() || self.root.as_os_str().is_empty() {
+            return virt;
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![self.root.join(dir)];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)) {
+                    out.push(rel(&self.root, &p));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// The ledger at a workspace-relative path: a file, or a directory whose `.md` files (at any
     /// depth) each hold one row (see [`crate::ledger`]). In-memory files are read before the
     /// disk; `None` when neither has it. Read once per run.

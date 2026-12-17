@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.29
+
+- New rule `named_items` (workspace): every `uninterp spec fn` (`uninterp = true`, default) and every `spec fn` whose
+  name matches `names` (globs, such as `premise_*`), in the instance's files outside test code (with `verified_only`,
+  default true, only crates with `[package.metadata.verus] verify = true`), is named by exactly one entry of
+  `registry`. `kind = "toml"`: each `.toml` file under `dir` lists names in `names = [..]`; a name matching no function
+  is a finding. `kind = "md"` with `column`: each `.md` row file names the functions backticked in that column.
+  `baseline = [{ name, owner }]` keeps out unnamed functions; a baseline name that is named or matches nothing is a
+  finding.
+- `Workspace::list(dir, ext)`: the files under a directory with an extension, in-memory files first.
+
 ## 0.8.28
 
 - `require_witness` takes `refuse_empty_seq = true` (default off): a premise call in the witness's `ensures` with an
