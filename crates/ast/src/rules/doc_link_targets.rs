@@ -826,9 +826,12 @@ impl AstRule for Rule {
                         gate: &gate,
                         defs: &defs,
                     };
-                    (exported && !inline_mods.iter().any(|&(a, b)| a <= link.line && link.line <= b))
-                        .then(|| private.fault(&segs))
-                        .flatten()
+                    (exported
+                        && !inline_mods
+                            .iter()
+                            .any(|&(a, b)| a <= link.line && link.line <= b))
+                    .then(|| private.fault(&segs))
+                    .flatten()
                 });
                 if let Some(msg) = fault {
                     out.push(
@@ -929,9 +932,10 @@ impl<'a> Private<'a, '_> {
         let mut found = false;
         for s in &g.surface {
             if s.keyword == "use" {
-                let bound = s.rename.as_deref().unwrap_or_else(|| {
-                    s.name.rsplit("::").next().unwrap_or(&s.name)
-                });
+                let bound = s
+                    .rename
+                    .as_deref()
+                    .unwrap_or_else(|| s.name.rsplit("::").next().unwrap_or(&s.name));
                 // A glob never shadows a top-level item, so only a named import counts.
                 if bound == name {
                     return None;
@@ -946,9 +950,10 @@ impl<'a> Private<'a, '_> {
             }
             found = true;
         }
-        let macro_def = g.tokens.windows(3).any(|w| {
-            w[0].is_ident("macro_rules") && w[1].is_punct("!") && w[2].text == name
-        });
+        let macro_def = g
+            .tokens
+            .windows(3)
+            .any(|w| w[0].is_ident("macro_rules") && w[1].is_punct("!") && w[2].text == name);
         (found && !macro_def).then(|| private_msg(name, "an item"))
     }
 
@@ -972,9 +977,14 @@ impl<'a> Private<'a, '_> {
                     && !m.cfg_test
                     && m.cfg_features.is_empty()
                     && m.path_attr.is_none()
-                    && !m.attr_lines.iter().any(|&l| ghost_only_attr(g.line_text(l)))
+                    && !m
+                        .attr_lines
+                        .iter()
+                        .any(|&l| ghost_only_attr(g.line_text(l)))
             }),
-            _ => !g.line_text(line.saturating_sub(1)).contains("verus_keep_ghost"),
+            _ => !g
+                .line_text(line.saturating_sub(1))
+                .contains("verus_keep_ghost"),
         }
     }
 
@@ -1009,7 +1019,11 @@ impl<'a> Private<'a, '_> {
                 }
                 found = true;
             }
-            for x in g.fields.iter().filter(|x| x.strukt == owner && x.name == name) {
+            for x in g
+                .fields
+                .iter()
+                .filter(|x| x.strukt == owner && x.name == name)
+            {
                 if x.public || g.is_test_line(x.line) || self.gate.off_line(g, x.line).is_some() {
                     return None;
                 }
@@ -1017,7 +1031,10 @@ impl<'a> Private<'a, '_> {
             }
         }
         // A variant of that name is public with its enum.
-        let variant = self.defs.owner_plain.contains(&(owner.to_string(), name.to_string()))
+        let variant = self
+            .defs
+            .owner_plain
+            .contains(&(owner.to_string(), name.to_string()))
             && !found;
         (found && !variant).then(|| private_msg(&format!("{owner}::{name}"), "a member"))
     }
@@ -1081,7 +1098,10 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
                 .copied()
         };
         let Some(parent) = parent else { return false };
-        let declared = parent.surface.iter().any(|s| s.keyword == "mod" && s.name == mods[k]);
+        let declared = parent
+            .surface
+            .iter()
+            .any(|s| s.keyword == "mod" && s.name == mods[k]);
         let public = parent
             .surface
             .iter()
@@ -1543,7 +1563,8 @@ mod tests {
         let lib = "macro_rules! plan_mod {\n    ($name:ident) => {\n        #[cfg(not(feature = \"x\"))]\n        \
                    pub mod $name;\n    };\n}\nplan_mod!(checker);\n";
         let checker = "pub mod shape;\n";
-        let shape = "//! ([`node_width`])\nverus! {\npub open spec fn node_width() -> nat { 0 }\n}\n";
+        let shape =
+            "//! ([`node_width`])\nverus! {\npub open spec fn node_width() -> nat { 0 }\n}\n";
         let run = |lib: &str| {
             found(&[
                 ("a/src/lib.rs", lib),
@@ -1554,8 +1575,14 @@ mod tests {
         assert_eq!(run(lib), [("a/src/checker/shape.rs".to_string(), 1)]);
         // A macro emitting a private or ghost-only module, or not invoked for this name: not judged.
         assert_eq!(run(&lib.replace("pub mod $name", "mod $name")), NONE);
-        assert_eq!(run(&lib.replace("not(feature = \"x\")", "verus_keep_ghost")), NONE);
-        assert_eq!(run(&lib.replace("plan_mod!(checker)", "plan_mod!(other)")), NONE);
+        assert_eq!(
+            run(&lib.replace("not(feature = \"x\")", "verus_keep_ghost")),
+            NONE
+        );
+        assert_eq!(
+            run(&lib.replace("plan_mod!(checker)", "plan_mod!(other)")),
+            NONE
+        );
     }
 
     #[test]
