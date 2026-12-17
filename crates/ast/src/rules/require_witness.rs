@@ -643,17 +643,17 @@ mod tests {
             "{d:#?}"
         );
         // Enabled: an exec fn, and a proof fn, pass.
-        assert!(check(&exec_cfg, &plain).is_empty());
+        assert_eq!(check(&exec_cfg, &plain), []);
         let exec_kw = plain.replacen("fn lemma_witness", "exec fn lemma_witness", 1);
-        assert!(check(&exec_cfg, &exec_kw).is_empty());
+        assert_eq!(check(&exec_cfg, &exec_kw), []);
         let proof =
             format!("proof fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ lemma_build() }}");
-        assert!(check(&exec_cfg, &proof).is_empty());
+        assert_eq!(check(&exec_cfg, &proof), []);
         // A loop with decreases passes; one without is refused, whichever kind.
         let ok_loop = format!(
             "fn lemma_witness() -> (sd: Deploy)\n    {ens}\n{{ let mut i = 0; while i < 2\n invariant i <= 2,\n decreases 2 - i,\n {{ i += 1; }} build(i) }}"
         );
-        assert!(check(&exec_cfg, &ok_loop).is_empty());
+        assert_eq!(check(&exec_cfg, &ok_loop), []);
         for bad_loop in [
             "let mut i = 0; while i < 2 { i += 1; } build(i)",
             "loop { if done() { break; } } build(0)",
@@ -688,10 +688,8 @@ mod tests {
                 .any(|x| x.message.contains("verifier::external_body")),
             "{d:#?}"
         );
-        let implied = format!(
-            "fn lemma_witness() -> (sd: Deploy)\n    ensures sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{{ build(0) }}"
-        );
-        let d = check(&exec_cfg, &implied);
+        let implied = "fn lemma_witness() -> (sd: Deploy)\n    ensures sd.ok() ==> deploy_ok::<Tp2, Req>(sd), all_ranks(rs(), sd.world), covered(sd.kset), sd.rho != exact(),\n{ build(0) }";
+        let d = check(&exec_cfg, implied);
         assert!(
             d.iter()
                 .any(|x| x.message.contains("does not state premise `deploy_ok(..)`")),
