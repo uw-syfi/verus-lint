@@ -564,7 +564,11 @@ fn dep_spec(
     let get = |k: &str| t.and_then(|t| t.get(k));
     let inherited = get("workspace").and_then(toml::Value::as_bool) == Some(true);
     let base = inherited
-        .then(|| ws_deps.and_then(|w| w.get(key)).and_then(toml::Value::as_table))
+        .then(|| {
+            ws_deps
+                .and_then(|w| w.get(key))
+                .and_then(toml::Value::as_table)
+        })
         .flatten();
     let from = |k: &str| get(k).or_else(|| base.and_then(|b| b.get(k)));
     let package = from("package")
@@ -633,7 +637,7 @@ fn features_on(
             let mut m = BTreeMap::new();
             for (k, v) in d.iter().flat_map(built_deps) {
                 let (pkg, default, feats, optional) = dep_spec(k, v, ws_deps);
-                let e = m.entry(k.to_string()).or_insert(Dep {
+                let e = m.entry(k.to_string()).or_insert_with(|| Dep {
                     member: member.get(&norm(&pkg)).copied(),
                     default: false,
                     features: Vec::new(),
@@ -665,12 +669,12 @@ fn features_on(
         }
         todo.extend(d.features.iter().map(|f| (j, f.clone())));
     };
-    for i in 0..names.len() {
+    for (i, ds) in deps.iter().enumerate() {
         if docs[i].is_none() {
             continue;
         }
         todo.push((i, "default".to_string()));
-        for (k, d) in &deps[i] {
+        for (k, d) in ds {
             if !d.optional {
                 enable(i, k, &mut todo, &mut enabled);
             }
@@ -684,7 +688,10 @@ fn features_on(
             .as_ref()
             .and_then(|d| d.get("features"))
             .and_then(toml::Value::as_table);
-        let Some(list) = feats.and_then(|fs| fs.get(&f)).and_then(toml::Value::as_array) else {
+        let Some(list) = feats
+            .and_then(|fs| fs.get(&f))
+            .and_then(toml::Value::as_array)
+        else {
             // No such feature: an optional dependency's implicit feature, if one.
             enable(i, &f, &mut todo, &mut enabled);
             continue;
@@ -1545,13 +1552,19 @@ mod tests {
                    [features]\nfwd = [\"a/dev-serve\"]\n[[test]]\nname = \"t\"\nrequired-features = [\"fwd\"]\n";
         assert_eq!(run("dev-serve = []", Some(fwd)), [1, 1, 1]);
         let fwd_default = fwd.replace("[features]\n", "[features]\ndefault = [\"fwd\"]\n");
-        assert_eq!(run("dev-serve = []", Some(fwd_default.as_str())), Vec::<u32>::new());
+        assert_eq!(
+            run("dev-serve = []", Some(fwd_default.as_str())),
+            Vec::<u32>::new()
+        );
         // An optional dependency's features count only once a turned-on feature enables it.
         let opt = "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\", optional = true, features = [\"dev-serve\"] }\n\
                    [features]\nwith-a = [\"dep:a\"]\n";
         assert_eq!(run("dev-serve = []", Some(opt)), [1, 1, 1]);
         let opt_default = opt.replace("[features]\n", "[features]\ndefault = [\"with-a\"]\n");
-        assert_eq!(run("dev-serve = []", Some(opt_default.as_str())), Vec::<u32>::new());
+        assert_eq!(
+            run("dev-serve = []", Some(opt_default.as_str())),
+            Vec::<u32>::new()
+        );
         // No readable manifest: every feature is judged on.
         assert_eq!(one(src), Vec::<u32>::new());
     }
