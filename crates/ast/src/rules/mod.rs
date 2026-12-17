@@ -20,6 +20,7 @@ pub mod ghost_trait_impl;
 pub mod heavy_open_spec;
 pub mod lint_policy;
 pub mod modes;
+pub mod named_items;
 pub mod no_cfg_on_ghost_stmt;
 pub mod no_duplicate_pub_type_name;
 pub mod no_exec_layers;
@@ -46,7 +47,7 @@ pub mod tcb_boundary;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 37] = [
+    let all: [(&'static str, &'static str, crate::Factory); 38] = [
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
@@ -67,6 +68,7 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             restricted_constructors::SUMMARY,
             restricted_constructors::factory,
         ),
+        (named_items::ID, named_items::SUMMARY, named_items::factory),
         (
             scoped_calls::ID,
             scoped_calls::SUMMARY,
