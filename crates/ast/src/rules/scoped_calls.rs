@@ -197,6 +197,57 @@ impl Rule {
     }
 }
 
+impl Rule {
+    /// When token `i` is an unscoped call of a name in `raw`: its enclosing function and, for a
+    /// call in a bound closure that escapes, the closure's name and the escaping line.
+    fn unscoped<'f>(
+        &self,
+        f: &'f ParsedFile,
+        raw: &[&str],
+        i: usize,
+    ) -> Option<(&'f FnInfo, Option<(String, u32)>)> {
+        let toks = &f.tokens;
+        let t = &toks[i];
+        if t.kind != TokKind::Ident || !raw.contains(&t.text.as_str()) {
+            return None;
+        }
+        if toks
+            .get(after_turbofish(toks, i + 1))
+            .is_none_or(|n| n.text != "(")
+            || (i > 0 && toks[i - 1].is_ident("fn"))
+        {
+            return None;
+        }
+        let at = (t.line, t.col);
+        let func = f
+            .fns
+            .iter()
+            .filter(|x| (x.line..=x.end_line).contains(&t.line))
+            .min_by_key(|x| x.end_line - x.line)?;
+        if self
+            .0
+            .carriers
+            .iter()
+            .any(|c| c.file == f.path && names(&c.item, func))
+        {
+            return None;
+        }
+        let mut enclosing: Vec<&ClosureInfo> =
+            f.closures.iter().filter(|c| inside(c, at)).collect();
+        enclosing.sort_by_key(|c| std::cmp::Reverse((c.line, c.col)));
+        for c in enclosing {
+            match self.closure_scoped(f, func, c) {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(line) => {
+                    return Some((func, Some((c.bound_to.clone().unwrap_or_default(), line))));
+                }
+            }
+        }
+        Some((func, None))
+    }
+}
+
 impl AstRule for Rule {
     fn id(&self) -> &'static str {
         ID
@@ -221,58 +272,10 @@ impl AstRule for Rule {
             .collect();
         let allows: Vec<&Item> = self.0.allow.iter().filter(|a| a.file == f.path).collect();
         let mut used = vec![false; allows.len()];
-        let toks = &f.tokens;
-        for (i, t) in toks.iter().enumerate() {
-            if t.kind != TokKind::Ident || !raw.contains(&t.text.as_str()) {
-                continue;
-            }
-            if !toks
-                .get(after_turbofish(toks, i + 1))
-                .is_some_and(|n| n.text == "(")
-            {
-                continue;
-            }
-            if i > 0 && toks[i - 1].is_ident("fn") {
-                continue;
-            }
-            let at = (t.line, t.col);
-            let Some(func) = f
-                .fns
-                .iter()
-                .filter(|x| x.line <= t.line && t.line <= x.end_line)
-                .min_by_key(|x| x.end_line - x.line)
-            else {
+        for (i, t) in f.tokens.iter().enumerate() {
+            let Some((func, escape)) = self.unscoped(f, &raw, i) else {
                 continue;
             };
-            if self
-                .0
-                .carriers
-                .iter()
-                .any(|c| c.file == f.path && names(&c.item, func))
-            {
-                continue;
-            }
-            let mut escape = None;
-            let mut scoped = false;
-            let mut enclosing: Vec<&ClosureInfo> =
-                f.closures.iter().filter(|c| inside(c, at)).collect();
-            enclosing.sort_by_key(|c| std::cmp::Reverse((c.line, c.col)));
-            for c in enclosing {
-                match self.closure_scoped(f, func, c) {
-                    Ok(true) => {
-                        scoped = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(line) => {
-                        escape = Some((c.bound_to.clone().unwrap_or_default(), line));
-                        break;
-                    }
-                }
-            }
-            if scoped {
-                continue;
-            }
             if let Some(k) = allows.iter().position(|a| names(&a.item, func)) {
                 used[k] = true;
                 continue;
