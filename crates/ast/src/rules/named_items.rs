@@ -174,7 +174,10 @@ impl Rule {
                 for f in &ledger.files {
                     let mut names = Vec::new();
                     for t in &f.tables {
-                        let Some(i) = t.column(col) else { continue };
+                        let Some(i) = self.p.registry.columns.iter().find_map(|c| t.column(c))
+                        else {
+                            continue;
+                        };
                         for (_, cells) in &t.rows {
                             for span in cells.get(i).map(|c| backticked(c)).unwrap_or_default() {
                                 let last = span.rsplit("::").next().unwrap_or(&span);
