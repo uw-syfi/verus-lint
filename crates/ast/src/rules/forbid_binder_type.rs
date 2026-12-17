@@ -23,7 +23,7 @@
 //!   shrinks.
 //! * `reason`, `help`: appended to each message, and the help line.
 //!
-//! Each message starts with a stable key, `<file>::<item>: binder `<name>: <type>``, so a
+//! Each message starts with a stable key, ``<file>::<item>: binder `<name>: <type>` ``, so a
 //! diff-scoped run can match findings per item. The rule reads written syntax only: a type alias
 //! that hides a listed type is not seen (forbid the alias with `forbid_type_pattern`).
 //!
