@@ -303,6 +303,13 @@ pub struct ClosureInfo {
     pub line: u32,
     /// Column.
     pub col: u32,
+    /// Position `(line, col)` of the closure's last character.
+    pub end: (u32, u32),
+    /// The call this closure is a direct argument of: the called path's last segment, or the
+    /// method's name (`run(|| ..)`, `x.run(t, || ..)`).
+    pub arg_of: Option<String>,
+    /// The local a `let name = |..| ..;` binds this closure to.
+    pub bound_to: Option<String>,
 }
 
 /// A `reveal(..)`, `reveal_with_fuel(..)` or `hide(..)`.
@@ -1714,6 +1721,9 @@ struct Collector {
     quantifier: bool,
     /// Type parameters in scope with their trait bounds, innermost scope last (`impl`, `trait`, function).
     generics: Vec<Vec<(String, Vec<String>)>>,
+    /// Closures by the position of their opening `|`: the call they are a direct argument of
+    /// (`Ok`) or the local they are bound to (`Err`), recorded before the closure is visited.
+    closure_ctx: Vec<((u32, u32), Result<String, String>)>,
 }
 
 impl Collector {
@@ -1932,6 +1942,16 @@ impl Collector {
                 .find(|(n, _)| n == name)
                 .map(|(_, b)| b.clone())
         })
+    }
+
+    /// Note each closure among `args` as a direct argument of the call `callee`.
+    fn closure_args<'a>(&mut self, callee: &str, args: impl Iterator<Item = &'a verus_syn::Expr>) {
+        for a in args {
+            if let verus_syn::Expr::Closure(c) = strip_parens(a) {
+                self.closure_ctx
+                    .push((pos(c.or1_token.span), Ok(callee.to_string())));
+            }
+        }
     }
 
     /// Record a quantifier whose operand is closure `c`.
@@ -2336,12 +2356,21 @@ impl<'ast> Visit<'ast> for Collector {
             _ => ClosureBody::Other,
         };
         let (line, col) = pos(c.or1_token.span);
+        let ctx = self
+            .closure_ctx
+            .iter()
+            .rev()
+            .find(|(at, _)| *at == (line, col))
+            .map(|(_, x)| x.clone());
         self.out.closures.push(ClosureInfo {
             params,
             body,
             func: self.func.clone(),
             line,
             col,
+            end: last_pos(c.span()),
+            arg_of: ctx.clone().and_then(Result::ok),
+            bound_to: ctx.and_then(Result::err),
         });
         visit::visit_expr_closure(self, c);
     }
@@ -2596,6 +2625,12 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_local(&mut self, l: &'ast verus_syn::Local) {
+        if let (Some(init), verus_syn::Pat::Ident(id)) = (&l.init, &l.pat)
+            && let verus_syn::Expr::Closure(c) = strip_parens(&init.expr)
+        {
+            self.closure_ctx
+                .push((pos(c.or1_token.span), Err(id.ident.to_string())));
+        }
         if l.ghost.is_some() {
             self.cfg_ghost_stmt("let ghost", l.attrs.iter());
         } else if l.tracked.is_some() {
@@ -2612,7 +2647,17 @@ impl<'ast> Visit<'ast> for Collector {
         visit::visit_local(self, l);
     }
 
+    fn visit_expr_call(&mut self, e: &'ast verus_syn::ExprCall) {
+        if let verus_syn::Expr::Path(p) = strip_parens(&e.func)
+            && let Some(seg) = p.path.segments.last()
+        {
+            self.closure_args(&seg.ident.to_string(), e.args.iter());
+        }
+        visit::visit_expr_call(self, e);
+    }
+
     fn visit_expr_method_call(&mut self, e: &'ast verus_syn::ExprMethodCall) {
+        self.closure_args(&e.method.to_string(), e.args.iter());
         self.out.literal_exempt.push(LiteralExempt {
             from: pos(e.paren_token.span.open()),
             to: last_pos(e.paren_token.span.close()),

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.27
+
+- New rule `scoped_calls`: each call of a name in `calls` (a turbofish call counts; a definition does not) sits inside
+  a closure that a `within` wrapper runs. The closure is either a direct argument of a wrapper call, or bound by
+  `let name = |..| ..` with every other mention a direct wrapper argument; otherwise the call is a finding, which names
+  the escaping line (`None => call()`). `carriers = [{ file, item }]` may make the calls anywhere in their body, and a
+  call of a carrier is judged in turn. `allow = [{ file, item }]` is a per-item baseline; an unused entry is a finding.
+- `ClosureInfo` gains `end`, `arg_of` (the call a closure is a direct argument of) and `bound_to` (the local a `let`
+  binds it to).
+
 ## 0.8.26
 
 - `pinned_uninterp_keys` counts a turbofish call (`named::<T>(comm, rank)`) in a trusted declaration's `ensures` as
