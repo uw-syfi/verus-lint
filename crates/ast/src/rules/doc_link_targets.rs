@@ -24,9 +24,10 @@
 //!   belongs to `Owner`;
 //! * **feature-off**: `name` (or, for `Owner::name`, `Owner`) is defined only under
 //!   `#[cfg(feature = "f")]` (or `cfg(any(test, feature = ..))`, or in a module so gated) for
-//!   features `cargo doc --workspace` leaves off: not reached from the crate's `default` through its
-//!   `[features]`, and named by no other workspace manifest outside its dev-dependencies (a
-//!   manifest that does not parse leaves every feature of its crate judged on);
+//!   features `cargo doc --workspace` leaves off: not reached from any member's `default` through
+//!   `[features]` lists and the built (not dev-) dependency edges between members, the way cargo
+//!   resolves them (a non-default feature forwarding to it, or `required-features`, turns nothing
+//!   on; a manifest that does not parse leaves every feature of its crate judged on);
 //! * **gone**: the path starts with `crate`, `self`, `super` or a workspace crate's name, and
 //!   `name` occurs nowhere in the workspace's code (no definition and no identifier token), as after
 //!   the item was deleted or renamed;
@@ -540,32 +541,179 @@ fn manifest_strings(v: &toml::Value, out: &mut BTreeSet<String>, deps: &mut BTre
     }
 }
 
-/// The features of a manifest's `[features]` table reached from `default` and from every feature
-/// `named` says another manifest names.
-fn features_on(feats: Option<&toml::Table>, named: impl Fn(&str) -> bool) -> BTreeSet<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    let mut todo: Vec<String> = vec!["default".to_string()];
-    if let Some(fs) = feats {
-        todo.extend(fs.keys().filter(|f| named(f.as_str())).cloned());
+/// One built dependency of a member, `workspace = true` filled in from `[workspace.dependencies]`.
+struct Dep {
+    /// The member it names (`None`: not a workspace member).
+    member: Option<usize>,
+    /// Its `default` feature is on (no `default-features = false`).
+    default: bool,
+    /// The features it lists.
+    features: Vec<String>,
+    /// `optional = true`: built only once a feature enables it.
+    optional: bool,
+}
+
+/// A dependency spec of a manifest, with `workspace = true` filled in from the root's
+/// `[workspace.dependencies]`: (package name, default features on, listed features, optional).
+fn dep_spec(
+    key: &str,
+    v: &toml::Value,
+    ws_deps: Option<&toml::Table>,
+) -> (String, bool, Vec<String>, bool) {
+    let t = v.as_table();
+    let get = |k: &str| t.and_then(|t| t.get(k));
+    let inherited = get("workspace").and_then(toml::Value::as_bool) == Some(true);
+    let base = inherited
+        .then(|| {
+            ws_deps
+                .and_then(|w| w.get(key))
+                .and_then(toml::Value::as_table)
+        })
+        .flatten();
+    let from = |k: &str| get(k).or_else(|| base.and_then(|b| b.get(k)));
+    let package = from("package")
+        .and_then(toml::Value::as_str)
+        .unwrap_or(key)
+        .to_string();
+    let default = from("default-features")
+        .or_else(|| from("default_features"))
+        .and_then(toml::Value::as_bool)
+        != Some(false);
+    let mut features: Vec<String> = Vec::new();
+    for src in [get("features"), base.and_then(|b| b.get("features"))] {
+        if let Some(a) = src.and_then(toml::Value::as_array) {
+            features.extend(a.iter().filter_map(toml::Value::as_str).map(str::to_string));
+        }
     }
-    while let Some(f) = todo.pop() {
-        if !set.insert(f.clone()) {
+    let optional = get("optional").and_then(toml::Value::as_bool) == Some(true);
+    (package, default, features, optional)
+}
+
+/// The dependency tables of a manifest that plain `cargo doc` builds: `[dependencies]` and
+/// `[build-dependencies]`, top level and per `[target.*]` (never `[dev-dependencies]`), as
+/// (key, spec) pairs.
+fn built_deps(doc: &toml::Table) -> Vec<(&str, &toml::Value)> {
+    fn take<'t>(t: &'t toml::Table, tables: &mut Vec<&'t toml::Table>) {
+        for k in ["dependencies", "build-dependencies", "build_dependencies"] {
+            if let Some(d) = t.get(k).and_then(toml::Value::as_table) {
+                tables.push(d);
+            }
+        }
+    }
+    let mut tables: Vec<&toml::Table> = Vec::new();
+    take(doc, &mut tables);
+    if let Some(ts) = doc.get("target").and_then(toml::Value::as_table) {
+        for t in ts.values().filter_map(toml::Value::as_table) {
+            take(t, &mut tables);
+        }
+    }
+    tables
+        .into_iter()
+        .flat_map(|d| d.iter().map(|(k, v)| (k.as_str(), v)))
+        .collect()
+}
+
+/// Per member (in `docs` order): the features plain `cargo doc --workspace` turns on. Every
+/// member's `default`, closed under `[features]` lists and the built dependency edges between
+/// members (an optional one only once a turned-on feature enables it). A non-default feature that
+/// forwards to another member's feature turns nothing on by itself, and neither do
+/// dev-dependencies or `required-features`.
+fn features_on(
+    names: &[&str],
+    docs: &[Option<toml::Table>],
+    ws_deps: Option<&toml::Table>,
+) -> Vec<BTreeSet<String>> {
+    type Todo = Vec<(usize, String)>;
+    let norm = |n: &str| n.replace('-', "_");
+    let member: BTreeMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (norm(n), i))
+        .collect();
+    // Per member: dependency key -> its spec (a key listed in several tables: merged).
+    let deps: Vec<BTreeMap<String, Dep>> = docs
+        .iter()
+        .map(|d| {
+            let mut m = BTreeMap::new();
+            for (k, v) in d.iter().flat_map(built_deps) {
+                let (pkg, default, feats, optional) = dep_spec(k, v, ws_deps);
+                let e = m.entry(k.to_string()).or_insert_with(|| Dep {
+                    member: member.get(&norm(&pkg)).copied(),
+                    default: false,
+                    features: Vec::new(),
+                    optional: true,
+                });
+                e.default |= default;
+                e.features.extend(feats);
+                e.optional &= optional;
+            }
+            m
+        })
+        .collect();
+    let mut on: Vec<BTreeSet<String>> = vec![BTreeSet::new(); names.len()];
+    let mut enabled: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut todo: Todo = Vec::new();
+    // Turning on dependency `key` of member `i`: the target member's default and listed features.
+    let enable = |i: usize, key: &str, todo: &mut Todo, enabled: &mut BTreeSet<(usize, String)>| {
+        let Some(d) = deps[i].get(key) else {
+            return;
+        };
+        let Some(j) = d.member else {
+            return;
+        };
+        if !enabled.insert((i, key.to_string())) {
+            return;
+        }
+        if d.default {
+            todo.push((j, "default".to_string()));
+        }
+        todo.extend(d.features.iter().map(|f| (j, f.clone())));
+    };
+    for (i, ds) in deps.iter().enumerate() {
+        if docs[i].is_none() {
             continue;
         }
+        todo.push((i, "default".to_string()));
+        for (k, d) in ds {
+            if !d.optional {
+                enable(i, k, &mut todo, &mut enabled);
+            }
+        }
+    }
+    while let Some((i, f)) = todo.pop() {
+        if !on[i].insert(f.clone()) {
+            continue;
+        }
+        let feats = docs[i]
+            .as_ref()
+            .and_then(|d| d.get("features"))
+            .and_then(toml::Value::as_table);
         let Some(list) = feats
             .and_then(|fs| fs.get(&f))
             .and_then(toml::Value::as_array)
         else {
+            // No such feature: an optional dependency's implicit feature, if one.
+            enable(i, &f, &mut todo, &mut enabled);
             continue;
         };
         for x in list.iter().filter_map(toml::Value::as_str) {
-            let x = x.strip_prefix("dep:").unwrap_or(x);
-            if !x.contains('/') {
-                todo.push(x.to_string());
+            if let Some(d) = x.strip_prefix("dep:") {
+                enable(i, d, &mut todo, &mut enabled);
+            } else if let Some((d, g)) = x.split_once('/') {
+                let (d, weak) = d.strip_suffix('?').map_or((d, false), |d| (d, true));
+                if !weak {
+                    enable(i, d, &mut todo, &mut enabled);
+                }
+                // `d?/g` turns g on only when d is on some other way; judged on (conservative).
+                if let Some(j) = deps[i].get(d).and_then(|d| d.member) {
+                    todo.push((j, g.to_string()));
+                }
+            } else {
+                todo.push((i, x.to_string()));
             }
         }
     }
-    set
+    on
 }
 
 impl<'a> Gate<'a> {
@@ -580,44 +728,31 @@ impl<'a> Gate<'a> {
                 .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
         };
         let crates = ctx.crates();
-        let mut docs: Vec<Option<toml::Table>> = crates.iter().map(|c| manifest(&c.dir)).collect();
-        let mut strings: Vec<BTreeSet<String>> = Vec::new();
-        for d in &docs {
-            let mut s = BTreeSet::new();
-            if let Some(d) = d {
-                manifest_strings(&toml::Value::Table(d.clone()), &mut s, deps);
-            }
-            strings.push(s);
+        let docs: Vec<Option<toml::Table>> = crates.iter().map(|c| manifest(&c.dir)).collect();
+        for d in docs.iter().flatten() {
+            manifest_strings(&toml::Value::Table(d.clone()), &mut BTreeSet::new(), deps);
         }
-        // The root manifest (`[workspace.dependencies]` features), when it is no member's.
-        let mut root = BTreeSet::new();
+        // The root manifest (`[workspace.dependencies]`), when it is no member's.
+        let root = manifest("");
         if !crates.iter().any(|c| c.dir.is_empty())
-            && let Some(d) = manifest("")
+            && let Some(d) = &root
         {
-            manifest_strings(&toml::Value::Table(d), &mut root, deps);
+            manifest_strings(&toml::Value::Table(d.clone()), &mut BTreeSet::new(), deps);
         }
-        let mut on = BTreeMap::new();
-        for (i, c) in crates.iter().enumerate() {
-            let Some(doc) = docs[i].take() else {
-                on.insert(c.name.as_str(), None);
-                continue;
-            };
-            let feats = doc.get("features").and_then(toml::Value::as_table);
-            let named = |f: &str| {
-                strings
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(_, s)| s)
-                    .chain([&root])
-                    .any(|s| {
-                        s.iter()
-                            .any(|x| x == f || x.strip_suffix(f).is_some_and(|p| p.ends_with('/')))
-                    })
-            };
-            let set = features_on(feats, named);
-            on.insert(c.name.as_str(), Some(set));
-        }
+        let ws_deps = root
+            .as_ref()
+            .and_then(|r| r.get("workspace"))
+            .and_then(toml::Value::as_table)
+            .and_then(|w| w.get("dependencies"))
+            .and_then(toml::Value::as_table);
+        let names: Vec<&str> = crates.iter().map(|c| c.name.as_str()).collect();
+        let sets = features_on(&names, &docs, ws_deps);
+        let on = crates
+            .iter()
+            .zip(sets)
+            .zip(&docs)
+            .map(|((c, s), d)| (c.name.as_str(), d.is_some().then_some(s)))
+            .collect();
         let crate_of: BTreeMap<&str, &str> = ctx
             .ws
             .files
@@ -1410,6 +1545,26 @@ mod tests {
         assert_eq!(run("dev-serve = []", Some(dep)), Vec::<u32>::new());
         let dev = dep.replace("[dependencies]", "[dev-dependencies]");
         assert_eq!(run("dev-serve = []", Some(dev.as_str())), [1, 1, 1]);
+        // #16100's shape: another member's non-default feature forwards to it (and a test requires
+        // that feature). Plain cargo doc leaves both off: refused. The same forward from its default
+        // turns it on: passes.
+        let fwd = "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\" }\n\
+                   [features]\nfwd = [\"a/dev-serve\"]\n[[test]]\nname = \"t\"\nrequired-features = [\"fwd\"]\n";
+        assert_eq!(run("dev-serve = []", Some(fwd)), [1, 1, 1]);
+        let fwd_default = fwd.replace("[features]\n", "[features]\ndefault = [\"fwd\"]\n");
+        assert_eq!(
+            run("dev-serve = []", Some(fwd_default.as_str())),
+            Vec::<u32>::new()
+        );
+        // An optional dependency's features count only once a turned-on feature enables it.
+        let opt = "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\", optional = true, features = [\"dev-serve\"] }\n\
+                   [features]\nwith-a = [\"dep:a\"]\n";
+        assert_eq!(run("dev-serve = []", Some(opt)), [1, 1, 1]);
+        let opt_default = opt.replace("[features]\n", "[features]\ndefault = [\"with-a\"]\n");
+        assert_eq!(
+            run("dev-serve = []", Some(opt_default.as_str())),
+            Vec::<u32>::new()
+        );
         // No readable manifest: every feature is judged on.
         assert_eq!(one(src), Vec::<u32>::new());
     }
