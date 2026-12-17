@@ -9,6 +9,9 @@
   of `type` when the body is `A ==> B` and the `&&`/`&&&` conjuncts of `A` call every name of one set with the binder
   among the arguments. `allow = [{ file, item }]` is a per-item baseline; an entry that keeps out no finding is a
   finding. Each message starts with `<file>::<item>: binder `..``.
+- `require_witness` takes `exec = true`: the witness may also be an exec `fn` inside `verus!` under the same form
+  rules (free, a body, no type parameters, parameters, `requires` beyond `assumed`, `external*`/`cfg` attributes or
+  `admit`/`assume`), each `while`, `loop` and `for` with `decreases` in its header. Default off.
 - `ParsedFile` gains `quantifiers` (`QuantInfo`: binders with written type, its identifiers and, for a type
   parameter in scope, its trait bounds; the guard's calls; the enclosing function).
 
