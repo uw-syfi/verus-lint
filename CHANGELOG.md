@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.28
+
+- `require_witness` takes `refuse_empty_seq = true` (default off): a premise call in the witness's `ensures` with an
+  empty sequence literal argument (`seq![]`, `Seq::empty()`, `Seq::<T>::empty()`) is a finding, since a premise over a
+  sequence holds of the empty one for no reason. `empty_seq_ok` lists premises for which the empty sequence is the real
+  value.
+
 ## 0.8.27
 
 - New rule `scoped_calls`: each call of a name in `calls` (a turbofish call counts; a definition does not) sits inside

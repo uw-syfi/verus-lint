@@ -16,6 +16,11 @@
 //!   `loop` and `for` carries `decreases` in its header: it must terminate for its `ensures` to
 //!   say anything. Verus checks the exec body, so it can build values no spec function can name
 //!   (a program read through executable code, vectors, per-rank layouts).
+//! * `refuse_empty_seq` (default false): a premise call in the witness's `ensures` with an argument that is an
+//!   empty sequence literal (`seq![]`, `Seq::empty()`, `Seq::<T>::empty()`) is a finding: a premise quantified over a
+//!   sequence (`forall i < ps.len() ..`) holds of the empty one for no reason, so stating it there witnesses
+//!   nothing. `empty_seq_ok` lists premises for which the empty sequence is the real value (the followers of a
+//!   world-1 mesh).
 //! * `assumed` (default none): premises the witness may require instead of stating: named facts
 //!   no proof can discharge but the release discloses (a fact about mathematics, such as the
 //!   exponential's, that the verifier cannot define). Each conjunct of the witness's `requires`
@@ -70,6 +75,10 @@ struct Params {
     assumed: Vec<String>,
     #[serde(default)]
     exec: bool,
+    #[serde(default)]
+    refuse_empty_seq: bool,
+    #[serde(default)]
+    empty_seq_ok: Vec<String>,
 }
 
 struct Rule(Params);
@@ -480,6 +489,20 @@ impl Rule {
                 }
                 Some(_) => {}
             }
+            if self.0.refuse_empty_seq && !self.0.empty_seq_ok.contains(p) {
+                for (_, args) in calls.iter().filter(|(n, _)| n == p) {
+                    if let Some(e) = split_top(args, &[","])
+                        .into_iter()
+                        .find(|a| is_empty_seq(a))
+                    {
+                        bad.push(format!(
+                            "states premise `{p}` at the empty sequence `{}`: a premise over a sequence holds of \
+                             the empty one for no reason, so it witnesses nothing (keep it an assumed hole)",
+                            text(e)
+                        ));
+                    }
+                }
+            }
         }
         let prem_args: Vec<&[Tok]> = calls
             .iter()
@@ -579,6 +602,21 @@ impl AstRule for Rule {
     }
 }
 
+/// Whether an argument is an empty sequence literal: `seq![]`, `Seq::empty()` or `Seq::<T>::empty()` (any path
+/// before `Seq`).
+fn is_empty_seq(arg: &[Tok]) -> bool {
+    let s: String = arg.iter().map(|t| t.text.as_str()).collect();
+    if s == "seq![]" {
+        return true;
+    }
+    let Some(i) = s.rfind("Seq::") else {
+        return false;
+    };
+    let (path, rest) = s.split_at(i);
+    (path.is_empty() || path.ends_with("::"))
+        && (rest == "Seq::empty()" || (rest.starts_with("Seq::<") && rest.ends_with(">::empty()")))
+}
+
 /// Each `while`, `loop` or `for` of `body` with no `decreases` in its header (between the
 /// keyword and the loop body's `{`): an exec witness must terminate, or its `ensures` is never
 /// reached and states nothing.
@@ -623,6 +661,49 @@ mod tests {
     fn run(witness: &str) -> Vec<crate::Diagnostic> {
         let src = format!("verus! {{\n{THEOREM}{witness}\n}}\n");
         check_snippet("require_witness", CFG, &[("a/src/lib.rs", &src)]).unwrap()
+    }
+
+    #[test]
+    fn a_premise_at_an_empty_sequence_is_refused_when_asked() {
+        let theorem = "pub proof fn served(sd: Deploy)\n    requires deploy_ok(sd), signed_at(sd.programs), \
+                       followers_named(0, sd.world, sd.followers),\n{}\n";
+        let w = |ens: &str| {
+            format!(
+                "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    ensures deploy_ok(sd), {ens}, sd.rho != exact(),\n{{ mk() }}\n}}\n"
+            )
+        };
+        let base = format!("{CFG}\nrefuse_empty_seq = true\nempty_seq_ok = [\"followers_named\"]");
+        let check = |cfg: &str, src: &str| {
+            check_snippet("require_witness", cfg, &[("a/src/lib.rs", src)])
+                .unwrap()
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+        for empty in [
+            "Seq::empty()",
+            "Seq::<ModelProgram>::empty()",
+            "seq![]",
+            "vstd::seq::Seq::<u8>::empty()",
+        ] {
+            let src = w(&format!(
+                "signed_at({empty}), followers_named(0, 1, Seq::empty())"
+            ));
+            let d = check(&base, &src);
+            assert_eq!(d.len(), 1, "{empty}: {d:#?}");
+            assert!(
+                d[0].contains("states premise `signed_at` at the empty sequence"),
+                "{d:#?}"
+            );
+            // Off by default.
+            assert_eq!(check(CFG, &src), Vec::<String>::new(), "{empty}");
+        }
+        // A real sequence passes; so does the allowed follower list at world 1.
+        let ok = w("signed_at(seq![p0()]), followers_named(0, 1, Seq::empty())");
+        assert_eq!(check(&base, &ok), Vec::<String>::new());
+        // Not an empty literal: a call whose name only ends like one.
+        let ok2 = w("signed_at(MySeq::empty()), followers_named(0, 1, Seq::empty())");
+        assert_eq!(check(&base, &ok2), Vec::<String>::new());
     }
 
     #[test]
