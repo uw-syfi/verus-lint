@@ -21,6 +21,10 @@
 //!   enclosing function's name, or `Type::name` for a method) of the exact workspace path `file`
 //!   is kept out. An entry that keeps out no finding is itself a finding, so the list only
 //!   shrinks.
+//! * `roots` (default none): theorem names (`compose`, `Type::new`). When set, only the quantifiers their premises
+//!   reach are judged: those written in a root's `requires`, and those in the bodies of the spec functions the
+//!   `requires` calls, followed through spec function bodies by name. A theorem's premises then may not range over a
+//!   deployment type at all, while the same binder elsewhere stays free.
 //! * `reason`, `help`: appended to each message, and the help line.
 //!
 //! Each message starts with a stable key, ``<file>::<item>: binder `<name>: <type>` ``, so a
@@ -39,11 +43,12 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::{ParsedFile, QuantBinder, QuantInfo};
-use crate::registry::{AstRule, params};
+use crate::parse::{FnInfo, FnMode, ParsedFile, QuantBinder, QuantInfo, Tok, TokKind};
+use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, bail};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Rule id.
 pub const ID: &str = "forbid_binder_type";
@@ -79,6 +84,8 @@ struct Params {
     guards: Vec<Guard>,
     #[serde(default)]
     allow: Vec<Allow>,
+    #[serde(default)]
+    roots: Vec<String>,
     reason: Option<String>,
     help: Option<String>,
 }
@@ -159,7 +166,133 @@ impl AstRule for Rule {
         ID
     }
 
+    fn scope(&self) -> Scope {
+        if self.0.roots.is_empty() {
+            Scope::File
+        } else {
+            Scope::Workspace
+        }
+    }
+
     fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        if self.0.roots.is_empty() {
+            self.judge(f, &|_| true, out);
+        }
+    }
+
+    fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        if self.0.roots.is_empty() {
+            return;
+        }
+        let (reached, spans) = self.reach(ctx);
+        for f in ctx.files() {
+            let mine = spans.get(f.path.as_str());
+            self.judge(
+                f,
+                &|q: &QuantInfo| {
+                    q.func
+                        .as_ref()
+                        .is_some_and(|c| c.mode == FnMode::Spec && reached.contains(&c.name))
+                        || mine
+                            .is_some_and(|v| v.iter().any(|(lo, hi)| (*lo..=*hi).contains(&q.line)))
+                },
+                out,
+            );
+        }
+    }
+}
+
+/// `item` names `func` (its bare name, or `Type::name`).
+fn names(item: &str, func: &FnInfo) -> bool {
+    item == func.name
+        || func
+            .impl_self
+            .as_ref()
+            .is_some_and(|s| item == format!("{s}::{}", func.name))
+}
+
+/// The identifiers `toks` calls: an identifier followed by `(`, or by a turbofish and `(`.
+fn calls_in(toks: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != TokKind::Ident {
+            continue;
+        }
+        let mut k = i + 1;
+        if toks.get(k).is_some_and(|x| x.text == ":")
+            && toks.get(k + 1).is_some_and(|x| x.text == ":")
+            && toks.get(k + 2).is_some_and(|x| x.text == "<")
+        {
+            let mut depth = 0usize;
+            for (j, x) in toks.iter().enumerate().skip(k + 2) {
+                match x.text.as_str() {
+                    "<" => depth += 1,
+                    ">" => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            k = j + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if toks.get(k).is_some_and(|x| x.text == "(") {
+            out.push(t.text.clone());
+        }
+    }
+    out
+}
+
+impl Rule {
+    /// The spec functions the roots' `requires` reach (by name, through spec fn bodies, transitively), and each root's
+    /// `requires` line span by file.
+    fn reach<'c>(
+        &self,
+        ctx: &WorkspaceCtx<'c>,
+    ) -> (BTreeSet<String>, BTreeMap<&'c str, Vec<(u32, u32)>>) {
+        let mut spec: BTreeMap<&str, Vec<(&ParsedFile, &FnInfo)>> = BTreeMap::new();
+        let mut spans: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+        let mut work: Vec<String> = Vec::new();
+        for f in ctx.files() {
+            for func in &f.fns {
+                if func.mode == FnMode::Spec && func.has_body {
+                    spec.entry(func.name.as_str()).or_default().push((f, func));
+                }
+                if self.0.roots.iter().any(|r| names(r, func)) && !func.requires.is_empty() {
+                    let lo = func
+                        .requires
+                        .iter()
+                        .map(|t| t.line)
+                        .min()
+                        .unwrap_or(func.line);
+                    let hi = func
+                        .requires
+                        .iter()
+                        .map(|t| t.line)
+                        .max()
+                        .unwrap_or(func.line);
+                    spans.entry(f.path.as_str()).or_default().push((lo, hi));
+                    work.extend(calls_in(&func.requires));
+                }
+            }
+        }
+        let mut reached = BTreeSet::new();
+        while let Some(n) = work.pop() {
+            if !reached.insert(n.clone()) {
+                continue;
+            }
+            for (f, func) in spec.get(n.as_str()).map(Vec::as_slice).unwrap_or_default() {
+                if let Some((a, b)) = func.body_span {
+                    work.extend(calls_in(f.tokens_between(a, b)));
+                }
+            }
+        }
+        (reached, spans)
+    }
+
+    fn judge(&self, f: &ParsedFile, keep: &dyn Fn(&QuantInfo) -> bool, out: &mut Vec<Diagnostic>) {
         let reason = self
             .0
             .reason
@@ -170,7 +303,7 @@ impl AstRule for Rule {
         );
         let allows: Vec<&Allow> = self.0.allow.iter().filter(|a| a.file == f.path).collect();
         let mut used = vec![false; allows.len()];
-        for q in &f.quantifiers {
+        for q in f.quantifiers.iter().filter(|q| keep(q)) {
             let item = q.func.as_ref().map(|c| {
                 (
                     c.name.clone(),
@@ -240,6 +373,38 @@ mod tests {
         .into_iter()
         .map(|d| format!("{}: {}", d.line, d.message))
         .collect()
+    }
+
+    #[test]
+    fn roots_judge_only_what_their_requires_reach() {
+        let cfg = "types = [\"MeshV\", \"ModelProgram\"]\nbounded_by = [\"StateStore\"]\nuntyped = true\n\
+                   roots = [\"compose\", \"Core::new\"]\n";
+        let src = "verus! {\n\
+            pub closed spec fn at_boot() -> bool { forall|m: MeshV| booted_at(m) ==> p(m) }\n\
+            pub closed spec fn premises() -> bool { at_boot() && inner() }\n\
+            pub closed spec fn inner() -> bool { forall|i: nat| i < 3 ==> q(i) }\n\
+            pub closed spec fn unrelated() -> bool { forall|m: MeshV| p(m) }\n\
+            pub fn compose(x: u8)\n    requires\n        premises(),\n        forall|pr: ModelProgram| certified(pr),\n{\n}\n\
+            impl Core {\n    pub fn new()\n        requires forall|s: nat| s < 2 ==> q(s),\n    {\n    }\n}\n\
+            }\n";
+        let d = check_snippet("forbid_binder_type", cfg, &[(FILE, src)])
+            .unwrap()
+            .into_iter()
+            .map(|d| format!("{}: {}", d.line, d.message))
+            .collect::<Vec<_>>();
+        // The guarded mesh binder two calls deep and the program binder in the requires; not `unrelated`, not the
+        // step and slot binders.
+        assert_eq!(d.len(), 2, "{d:#?}");
+        assert!(
+            d.iter()
+                .any(|m| m.starts_with("2: ") && m.contains("::at_boot: binder `m: MeshV`")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.starts_with("9: ") && m.contains("binder `pr: ModelProgram`")),
+            "{d:#?}"
+        );
     }
 
     #[test]
