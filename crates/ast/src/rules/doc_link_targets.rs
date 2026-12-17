@@ -1266,16 +1266,16 @@ fn documented(
         .iter()
         .any(|s| s.public && s.name == item.name && s.line == item.line);
     if item.kind == ItemKind::Fn {
-        let g = f
+        let func = f
             .fns
             .iter()
             .find(|g| g.line == item.line && g.name == item.name)
             .filter(|g| g.mode == FnMode::Exec && g.public)?;
-        let exported = match (&g.impl_self, &g.impl_trait) {
-            _ if g.in_trait => false,
+        let exported = match (&func.impl_self, &func.impl_trait) {
+            _ if func.in_trait => false,
             (None, None) => top,
-            (Some(s), None) => defs.public_types.contains(s),
-            (Some(s), Some(t)) => shown(s) && shown(t),
+            (Some(ty), None) => defs.public_types.contains(ty),
+            (Some(ty), Some(tr)) => shown(ty) && shown(tr),
             (None, Some(_)) => false,
         };
         return Some(exported);
