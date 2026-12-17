@@ -45,8 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Rule id.
 pub const ID: &str = "doc_link_targets";
 /// One-line summary.
-pub const SUMMARY: &str =
-    "an intra-doc link names no ghost-only (spec/proof fn) item and no item the workspace no longer has";
+pub const SUMMARY: &str = "an intra-doc link names no ghost-only (spec/proof fn) item and no item the workspace no longer has";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +83,9 @@ struct Link {
 fn doc_body(line: &str) -> Option<(usize, &str)> {
     let lead = line.len() - line.trim_start().len();
     let rest = &line[lead..];
-    let body = rest.strip_prefix("///").or_else(|| rest.strip_prefix("//!"))?;
+    let body = rest
+        .strip_prefix("///")
+        .or_else(|| rest.strip_prefix("//!"))?;
     if body.starts_with('/') || body.starts_with('!') {
         return None;
     }
@@ -169,7 +170,9 @@ fn scan_line(body: &str, found: &mut impl FnMut(usize, Kind, &str)) {
                 // A code span: skip to the run of backticks that closes it.
                 let run = b[i..].iter().take_while(|&&c| c == b'`').count();
                 let fence = &body[i..i + run];
-                i = body[i + run..].find(fence).map_or(b.len(), |j| i + run + j + run);
+                i = body[i + run..]
+                    .find(fence)
+                    .map_or(b.len(), |j| i + run + j + run);
             }
             b'[' => {
                 let Some(close) = matching_bracket(b, i) else {
@@ -496,7 +499,10 @@ mod tests {
     }
 
     fn one(src: &str) -> Vec<u32> {
-        found(&[("a/src/lib.rs", src)]).into_iter().map(|(_, l)| l).collect()
+        found(&[("a/src/lib.rs", src)])
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect()
     }
 
     #[test]
@@ -553,7 +559,7 @@ mod tests {
         let b = "pub fn g() {}\n";
         assert_eq!(
             found(&[("a/src/lib.rs", src), ("b/src/lib.rs", b)]),
-            [("a/src/lib.rs".to_string(), 1); 3]
+            vec![("a/src/lib.rs".to_string(), 1); 3]
         );
     }
 
@@ -570,7 +576,13 @@ mod tests {
         let src = "#[cfg(test)]\nmod tests {\n    /// [`inv`]\n    fn t() {}\n}\nverus! { spec fn inv() -> bool { true } }\n";
         assert_eq!(one(src), Vec::<u32>::new());
         assert_eq!(
-            found(&[("a/tests/t.rs", "/// [`inv`]\nfn t() {}\n"), ("a/src/lib.rs", "verus! { spec fn inv() -> bool { true } }\n")]),
+            found(&[
+                ("a/tests/t.rs", "/// [`inv`]\nfn t() {}\n"),
+                (
+                    "a/src/lib.rs",
+                    "verus! { spec fn inv() -> bool { true } }\n"
+                )
+            ]),
             NONE
         );
     }
