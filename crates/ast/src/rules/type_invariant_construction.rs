@@ -250,11 +250,13 @@ fn item_key(func: Option<&FnInfo>) -> String {
 
 /// A `&mut` reference type, written without spaces (`&mutT`, `&'amutT`).
 fn is_mut_ref(ty: &str) -> bool {
+    // With spaces gone a lifetime runs into `mut` (`&'amutT`): the lifetime is the identifier before the first `mut`.
     ty.strip_prefix("&'").map_or_else(
         || ty.starts_with("&mut"),
         |rest| {
-            rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
-                .starts_with("mut")
+            rest.find("mut").is_some_and(|i| {
+                i > 0 && rest[..i].chars().all(|c| c.is_alphanumeric() || c == '_')
+            })
         },
     )
 }
