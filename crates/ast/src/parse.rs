@@ -130,6 +130,9 @@ pub struct FnInfo {
     /// Attribute paths on the function, normalized: `#[verifier::external_body]` and
     /// `#[verifier(external_body)]` are both `verifier::external_body`.
     pub attrs: Vec<String>,
+    /// Attribute paths a `#[cfg_attr(pred, ..)]` on the function applies, whatever `pred`, normalized as `attrs`
+    /// (`verifier::external_body` in `#[cfg_attr(verus_keep_ghost, verifier::external_body)]`).
+    pub cfg_attrs: Vec<String>,
     /// Parameters other than `self`, in order.
     pub params: Vec<Param>,
     /// The tokens of the `ensures` clause (empty without one).
@@ -299,6 +302,8 @@ pub struct FieldUseInfo {
     pub fields: Vec<String>,
     /// The place starts at `self` (`self.a.b`).
     pub on_self: bool,
+    /// The identifier the place starts at, when it starts at a one-segment path (`p` in `p.0 = 1`, `self`).
+    pub base: Option<String>,
     /// How it is used.
     pub how: FieldUse,
     /// Inside a `verus! { }` body.
@@ -317,9 +322,52 @@ pub struct UnparsedMacroInfo {
     pub name: String,
     /// Every identifier in its arguments, sorted and deduplicated.
     pub idents: Vec<String>,
+    /// The identifiers right after a `.` (field names, as in `$s.n = 0`), sorted and deduplicated.
+    pub dotted: Vec<String>,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
     /// Line of the macro name.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// The value a pattern is matched against ([`PatternBindInfo`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Scrutinee {
+    /// `self`.
+    SelfValue,
+    /// A `&mut` borrow (`&mut x`).
+    MutRef,
+    /// A dereference of a one-segment path (`*x`, `*self`).
+    Deref(String),
+    /// A one-segment path (`x`).
+    Path(String),
+    /// A place rooted in a field access, as [`FieldUseInfo`] reads it.
+    Field {
+        /// The field names on the place, innermost first.
+        fields: Vec<String>,
+        /// The identifier the place starts at, when a one-segment path.
+        base: Option<String>,
+    },
+    /// Anything else (a call, a literal, ..).
+    Other,
+}
+
+/// A pattern matched against a value (`let`, a `match` arm, `if let`, `while let`) that binds by `ref mut` or
+/// destructures a struct or variant by name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PatternBindInfo {
+    /// The paths of the struct and tuple-struct patterns in it that bind at least one field (`T` in
+    /// `T { a, .. }`, `Self` in `Self(x)`, `E::V` in `E::V(n)`), segments joined by `::`.
+    pub paths: Vec<String>,
+    /// It binds something by `ref mut`.
+    pub ref_mut: bool,
+    /// What it is matched against.
+    pub scrutinee: Scrutinee,
+    /// Inside a `verus! { }` body.
+    pub in_verus: bool,
+    /// Line of the pattern.
     pub line: u32,
     /// Column.
     pub col: u32,
@@ -447,6 +495,8 @@ pub struct TypeDef {
     pub fields: Vec<StructField>,
     /// Traits named in the item's `#[derive(..)]` attributes (last path segment), in order.
     pub derives: Vec<DeriveInfo>,
+    /// Traits a `#[cfg_attr(pred, derive(..))]` on the item derives, whatever `pred`, each at that attribute.
+    pub cfg_derives: Vec<DeriveInfo>,
     /// The identifiers inside the item's `#[repr(..)]` attributes (`C`, `align` in
     /// `#[repr(C, align(8))]`), in order.
     pub repr: Vec<String>,
@@ -473,6 +523,8 @@ pub struct StructField {
     /// The field itself is declared `pub` (not `pub(crate)` or private), whatever the struct's
     /// own visibility.
     pub public: bool,
+    /// The field is declared with a restricted visibility (`pub(crate)`, `pub(super)`, `pub(in ..)`).
+    pub restricted: bool,
     /// Line of the name, or of the type for a positional field.
     pub line: u32,
     /// Column.
@@ -1011,6 +1063,8 @@ pub struct ParsedFile {
     pub field_uses: Vec<FieldUseInfo>,
     /// Macro calls whose arguments do not parse as expressions ([`UnparsedMacroInfo`]).
     pub unparsed_macros: Vec<UnparsedMacroInfo>,
+    /// Patterns that bind by `ref mut` or destructure a struct or variant by name ([`PatternBindInfo`]).
+    pub pattern_binds: Vec<PatternBindInfo>,
     /// `let` type annotations, in source order.
     pub let_types: Vec<LetTypeInfo>,
     /// `cfg` and `cfg_attr` attributes on ghost statements (`proof { }`, `let ghost`, `let
@@ -1379,9 +1433,9 @@ fn struct_construction(e: &verus_syn::ExprStruct, in_verus: bool) -> Option<Cons
     })
 }
 
-/// The field names on a place (innermost first) and whether it starts at `self`: field accesses, indexing,
-/// parentheses, groups and dereferences are followed.
-fn place_fields(mut e: &verus_syn::Expr) -> (Vec<String>, bool) {
+/// The field names on a place (innermost first) and the identifier it starts at when that is a one-segment path:
+/// field accesses, indexing, parentheses, groups and dereferences are followed.
+fn place_fields(mut e: &verus_syn::Expr) -> (Vec<String>, Option<String>) {
     let mut out = Vec::new();
     loop {
         match e {
@@ -1396,22 +1450,25 @@ fn place_fields(mut e: &verus_syn::Expr) -> (Vec<String>, bool) {
             verus_syn::Expr::Paren(p) => e = &p.expr,
             verus_syn::Expr::Group(g) => e = &g.expr,
             verus_syn::Expr::Unary(u) if matches!(u.op, verus_syn::UnOp::Deref(_)) => e = &u.expr,
-            verus_syn::Expr::Path(p) => return (out, p.qself.is_none() && p.path.is_ident("self")),
-            _ => return (out, false),
+            verus_syn::Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                return (out, p.path.get_ident().map(ToString::to_string));
+            }
+            _ => return (out, None),
         }
     }
 }
 
 /// The field use of `place` ([`FieldUseInfo`]), `None` when it is not rooted in a field access.
 fn field_use(place: &verus_syn::Expr, how: FieldUse, in_verus: bool) -> Option<FieldUseInfo> {
-    let (fields, on_self) = place_fields(place);
+    let (fields, base) = place_fields(place);
     if fields.is_empty() {
         return None;
     }
     let (line, col) = pos(place.span());
     Some(FieldUseInfo {
         fields,
-        on_self,
+        on_self: base.as_deref() == Some("self"),
+        base,
         how,
         in_verus,
         line,
@@ -1437,15 +1494,146 @@ const fn is_compound_assign(op: &verus_syn::BinOp) -> bool {
     )
 }
 
-/// Every identifier in a token stream, groups included.
-fn stream_idents(ts: TokenStream, out: &mut Vec<String>) {
+/// Every identifier in a token stream, groups included, and those right after a `.`.
+fn stream_idents(ts: TokenStream, out: &mut Vec<String>, dotted: &mut Vec<String>) {
+    let mut after_dot = false;
     for t in ts {
+        let dot = matches!(&t, TokenTree::Punct(p) if p.as_char() == '.');
         match t {
-            TokenTree::Ident(i) => out.push(i.to_string()),
-            TokenTree::Group(g) => stream_idents(g.stream(), out),
+            TokenTree::Ident(i) => {
+                if after_dot {
+                    dotted.push(i.to_string());
+                }
+                out.push(i.to_string());
+            }
+            TokenTree::Group(g) => stream_idents(g.stream(), out, dotted),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
+        after_dot = dot;
     }
+}
+
+/// The attribute paths the `cfg_attr`s in `attrs` apply, whatever their predicates, normalized as [`attr_names`]
+/// (`verifier(x)` and `verifier::x` are both `verifier::x`).
+fn cfg_attr_names(attrs: &[verus_syn::Attribute]) -> Vec<String> {
+    let mut nested = Vec::new();
+    for a in attrs.iter().filter(|a| a.path().is_ident("cfg_attr")) {
+        if let verus_syn::Meta::List(l) = &a.meta {
+            cfg_attr_metas(l.tokens.clone(), &mut nested);
+        }
+    }
+    nested
+        .into_iter()
+        .map(|n| match n.arg_idents.first() {
+            Some(i) if n.path == "verifier" => format!("verifier::{i}"),
+            _ => n.path,
+        })
+        .collect()
+}
+
+/// The traits the `cfg_attr(.., derive(..))`s in `attrs` derive, whatever their predicates, each at its attribute.
+fn cfg_derives(attrs: &[verus_syn::Attribute]) -> Vec<DeriveInfo> {
+    let mut out = Vec::new();
+    for a in attrs.iter().filter(|a| a.path().is_ident("cfg_attr")) {
+        let verus_syn::Meta::List(l) = &a.meta else {
+            continue;
+        };
+        let mut nested = Vec::new();
+        cfg_attr_metas(l.tokens.clone(), &mut nested);
+        let (line, col) = pos(a.pound_token.span);
+        for n in nested.into_iter().filter(|n| n.path == "derive") {
+            out.extend(
+                n.arg_idents
+                    .into_iter()
+                    .map(|name| DeriveInfo { name, line, col }),
+            );
+        }
+    }
+    out
+}
+
+/// What a pattern is matched against ([`Scrutinee`]).
+fn scrutinee(e: &verus_syn::Expr) -> Scrutinee {
+    let one = |e: &verus_syn::Expr| match strip_parens(e) {
+        verus_syn::Expr::Path(p) if p.qself.is_none() => {
+            p.path.get_ident().map(ToString::to_string)
+        }
+        _ => None,
+    };
+    match strip_parens(e) {
+        verus_syn::Expr::Reference(r) if r.mutability.is_some() => Scrutinee::MutRef,
+        verus_syn::Expr::Unary(u) if matches!(u.op, verus_syn::UnOp::Deref(_)) => {
+            one(&u.expr).map_or(Scrutinee::Other, Scrutinee::Deref)
+        }
+        x => match one(x) {
+            Some(s) if s == "self" => Scrutinee::SelfValue,
+            Some(s) => Scrutinee::Path(s),
+            None => {
+                let (fields, base) = place_fields(x);
+                if fields.is_empty() {
+                    Scrutinee::Other
+                } else {
+                    Scrutinee::Field { fields, base }
+                }
+            }
+        },
+    }
+}
+
+/// The struct paths a pattern destructures by name with a binding, and whether it binds by `ref mut`.
+#[derive(Default)]
+struct BindFinder {
+    paths: Vec<String>,
+    ref_mut: bool,
+}
+
+impl<'ast> Visit<'ast> for BindFinder {
+    fn visit_pat_struct(&mut self, i: &'ast verus_syn::PatStruct) {
+        if !i.fields.is_empty() {
+            self.paths.push(path_string(&i.path));
+        }
+        visit::visit_pat_struct(self, i);
+    }
+
+    fn visit_pat_tuple_struct(&mut self, i: &'ast verus_syn::PatTupleStruct) {
+        if i.elems
+            .iter()
+            .any(|e| !matches!(e, verus_syn::Pat::Wild(_) | verus_syn::Pat::Rest(_)))
+        {
+            self.paths.push(path_string(&i.path));
+        }
+        visit::visit_pat_tuple_struct(self, i);
+    }
+
+    fn visit_pat_ident(&mut self, i: &'ast verus_syn::PatIdent) {
+        if i.by_ref.is_some() && i.mutability.is_some() {
+            self.ref_mut = true;
+        }
+        visit::visit_pat_ident(self, i);
+    }
+}
+
+/// The [`PatternBindInfo`] of `pat` matched against `value`, `None` when it neither binds by `ref mut` nor
+/// destructures by name.
+fn pattern_bind(
+    pat: &verus_syn::Pat,
+    value: &verus_syn::Expr,
+    in_verus: bool,
+) -> Option<PatternBindInfo> {
+    let mut b = BindFinder::default();
+    b.visit_pat(pat);
+    if b.paths.is_empty() && !b.ref_mut {
+        return None;
+    }
+    let (line, col) = pat_pos(pat).unwrap_or_else(|| pos(value.span()));
+    Some(PatternBindInfo {
+        paths: b.paths,
+        ref_mut: b.ref_mut,
+        scrutinee: scrutinee(value),
+        in_verus,
+        line,
+        col,
+    })
 }
 
 /// A macro's arguments as the expressions they may build values in: comma-separated expressions; an element
@@ -1498,10 +1686,12 @@ fn macro_facts(m: &verus_syn::Macro, in_verus: bool, out: &mut MacroFacts) {
         .map(|s| s.ident.to_string())
         .unwrap_or_default();
     let Some(args) = macro_arg_exprs(m, &name) else {
-        let mut idents = Vec::new();
-        stream_idents(m.tokens.clone(), &mut idents);
+        let (mut idents, mut dotted) = (Vec::new(), Vec::new());
+        stream_idents(m.tokens.clone(), &mut idents, &mut dotted);
         idents.sort_unstable();
         idents.dedup();
+        dotted.sort_unstable();
+        dotted.dedup();
         let (line, col) = m
             .path
             .segments
@@ -1510,6 +1700,7 @@ fn macro_facts(m: &verus_syn::Macro, in_verus: bool, out: &mut MacroFacts) {
         out.unparsed.push(UnparsedMacroInfo {
             name,
             idents,
+            dotted,
             in_verus,
             line,
             col,
@@ -1925,6 +2116,7 @@ fn struct_fields(fields: &verus_syn::Fields) -> Vec<StructField> {
                 ty: compact(quote_tokens(&f.ty)),
                 tree: type_tree(&f.ty),
                 public: is_pub(&f.vis),
+                restricted: matches!(f.vis, verus_syn::Visibility::Restricted(_)),
                 line,
                 col,
             }
@@ -2231,6 +2423,7 @@ impl Collector {
             impl_trait,
             in_trait: self.in_trait,
             attrs: attrs.iter().flat_map(attr_names).collect(),
+            cfg_attrs: cfg_attr_names(attrs),
             params,
             ensures,
             requires,
@@ -2592,6 +2785,7 @@ impl<'ast> Visit<'ast> for Collector {
             single_field,
             fields: struct_fields(&i.fields),
             derives: derives(&i.attrs),
+            cfg_derives: cfg_derives(&i.attrs),
             repr: repr_idents(&i.attrs),
             type_params: type_params(&i.generics),
             target: None,
@@ -2752,6 +2946,7 @@ impl<'ast> Visit<'ast> for Collector {
             single_field: None,
             fields: Vec::new(),
             derives: derives(&i.attrs),
+            cfg_derives: cfg_derives(&i.attrs),
             repr: repr_idents(&i.attrs),
             type_params: type_params(&i.generics),
             target: None,
@@ -2776,6 +2971,7 @@ impl<'ast> Visit<'ast> for Collector {
             single_field: None,
             fields: Vec::new(),
             derives: Vec::new(),
+            cfg_derives: Vec::new(),
             repr: Vec::new(),
             type_params: type_params(&i.generics),
             target: Some(compact(quote_tokens(&i.ty))),
@@ -3015,7 +3211,28 @@ impl<'ast> Visit<'ast> for Collector {
                 col,
             });
         }
+        if let Some(init) = &l.init {
+            self.out
+                .pattern_binds
+                .extend(pattern_bind(&l.pat, &init.expr, self.in_verus));
+        }
         visit::visit_local(self, l);
+    }
+
+    fn visit_expr_match(&mut self, e: &'ast verus_syn::ExprMatch) {
+        for a in &e.arms {
+            self.out
+                .pattern_binds
+                .extend(pattern_bind(&a.pat, &e.expr, self.in_verus));
+        }
+        visit::visit_expr_match(self, e);
+    }
+
+    fn visit_expr_let(&mut self, e: &'ast verus_syn::ExprLet) {
+        self.out
+            .pattern_binds
+            .extend(pattern_bind(&e.pat, &e.expr, self.in_verus));
+        visit::visit_expr_let(self, e);
     }
 
     fn visit_expr_call(&mut self, e: &'ast verus_syn::ExprCall) {
@@ -3228,6 +3445,7 @@ impl ParsedFile {
         out.constructions.sort_by_key(|c| (c.line, c.col));
         out.field_uses.sort_by_key(|c| (c.line, c.col));
         out.unparsed_macros.sort_by_key(|c| (c.line, c.col));
+        out.pattern_binds.sort_by_key(|c| (c.line, c.col));
         out.reveal_targets.sort_by_key(|r| (r.line, r.col));
         out.items.sort_by_key(|i| (i.line, i.col));
         out.surface.sort_by_key(|i| (i.line, i.col));

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.41
+
+- `type_invariant_construction` closes the second review's bypasses:
+  - field writes through patterns: a `ref mut` binding of a place through a field of the type, and a struct,
+    tuple-struct or variant pattern naming the type (or `Self`) that binds a field, matched against `self` in a
+    `&mut self` method, a `&mut` borrow or a `&mut` parameter, or binding by `ref mut`; enum variant fields too;
+  - a positional field write counts on a parameter whose type names the type, not only on `self`;
+  - an unreadable macro body that uses `Self` or a field name after a `.` in the type's module fails closed, and a
+    `macro_rules!` definition is judged even inside `verus!`;
+  - `cfg_attr` is expanded: a derive or an `external_body` it applies counts;
+  - a field visible outside the type's module (`pub`, `pub(crate)`, ..) is a finding;
+  - `into_iter` is no longer a built-in read-only method (on a `&mut` field it hands out `&mut` items).
+- New parse facts: `ParsedFile::pattern_binds` (`PatternBindInfo`, `Scrutinee`), `FnInfo::cfg_attrs`,
+  `TypeDef::cfg_derives`, `StructField::restricted`, `FieldUseInfo::base`, `UnparsedMacroInfo::dotted`. No existing
+  rule reads them.
+
 ## 0.8.40
 
 - `no_feature_cfg_in_verus` also judges cfg around verified code: a `#[cfg(..)]` or `#[cfg_attr(..)]` on a `verus!`
