@@ -17,7 +17,9 @@
 //!   refused, such as a project's development and parked features):
 //!   * in a file holding verified code (a `verus!` invocation, or an `include!` of a file holding one), every such site
 //!     outside the `verus!` bodies;
-//!   * in any other file of a crate holding verified code, every `cfg` or `cfg_attr` on a module holding verified code
+//!   * in any other file of a compilation unit holding verified code (a crate root's module tree: `src/lib.rs`,
+//!     `src/main.rs`, each `tests/*.rs` and so on; an integration test is its own unit), every `cfg` or `cfg_attr` on a
+//!     module holding verified code
 //!     (inline, or out of line through `name.rs`, `name/mod.rs`, `#[path]` or a `cfg_attr(.., path = ..)`, nested
 //!     modules followed), a module file's own `#![cfg]` when it holds verified code, and every one on a `use`, `type`,
 //!     `extern crate` or macro invocation item (an `include!` or a macro expanding to verified code; not
@@ -46,7 +48,7 @@ use crate::diag::Diagnostic;
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, params};
 use crate::rules::forbid_type_pattern::name_matches;
-use crate::workspace::WorkspaceCtx;
+use crate::workspace::{Workspace, WorkspaceCtx};
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -399,13 +401,19 @@ fn inner_attrs(toks: &[Tok], from: usize) -> Vec<usize> {
     out
 }
 
-/// `a` joined to `b` with `/` (`b` alone when `a` is empty).
+/// `a` joined to `b` with `/` (`b` alone when `a` is empty), `.` and `..` segments resolved.
 fn join(a: &str, b: &str) -> String {
-    if a.is_empty() {
-        b.to_string()
-    } else {
-        format!("{a}/{b}")
+    let mut out: Vec<&str> = Vec::new();
+    for seg in a.split('/').chain(b.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
     }
+    out.join("/")
 }
 
 /// The directory a file's out-of-line child modules live in: beside a `lib.rs`, `main.rs` or `mod.rs`, else under the
@@ -511,25 +519,47 @@ fn includes(f: &ParsedFile) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// What the workspace knows about verified code: per file, its `verus!` bodies, `mod` items and `include!`s, and
-/// whether it holds verified code directly (a `verus!` invocation or an `include!` of a file holding verified code)
-/// or at all (through its modules too).
+/// Is `rel`, a path inside a crate's directory, the root of one of its compilation units: `src/lib.rs`,
+/// `src/main.rs`, `build.rs`, or a file (or a directory's `main.rs`) right under `src/bin`, `tests`, `benches` or
+/// `examples`?
+fn is_root(rel: &str) -> bool {
+    if matches!(rel, "src/lib.rs" | "src/main.rs" | "build.rs") {
+        return true;
+    }
+    ["src/bin/", "tests/", "benches/", "examples/"]
+        .iter()
+        .find_map(|d| rel.strip_prefix(d))
+        .is_some_and(|rest| match rest.split_once('/') {
+            None => true,
+            Some((_, f)) => f == "main.rs",
+        })
+}
+
+/// What the workspace knows about verified code: per file, its `verus!` bodies, `mod` items and `include!`s, whether
+/// it holds verified code directly (a `verus!` invocation or an `include!` of a file holding verified code) or at all
+/// (through its modules too), and the compilation units it is part of (the crate roots whose module tree reaches it;
+/// a file no root reaches is in its crate's catch-all unit), of which `verified` lists those holding verified code.
 struct Facts<'a> {
     bodies: BTreeMap<&'a str, Vec<(usize, usize)>>,
     mods: BTreeMap<&'a str, Vec<ModItem>>,
     incs: BTreeMap<&'a str, Vec<(usize, String)>>,
     direct: BTreeSet<String>,
     holds: BTreeSet<String>,
+    units: BTreeMap<&'a str, BTreeSet<String>>,
+    verified: BTreeSet<String>,
 }
 
 impl<'a> Facts<'a> {
-    fn of(files: &'a [ParsedFile]) -> Self {
+    fn of(ws: &'a Workspace) -> Self {
+        let files = &ws.files;
         let mut facts = Facts {
             bodies: BTreeMap::new(),
             mods: BTreeMap::new(),
             incs: BTreeMap::new(),
             direct: BTreeSet::new(),
             holds: BTreeSet::new(),
+            units: BTreeMap::new(),
+            verified: BTreeSet::new(),
         };
         for f in files {
             let p = f.path.as_str();
@@ -573,7 +603,54 @@ impl<'a> Facts<'a> {
             }
             facts.holds.extend(more);
         }
+        // Compilation units: each crate root's module tree (out-of-line modules and `include!`s followed).
+        let paths: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let dir_of = |f: &ParsedFile| f.crate_index.map_or("", |i| ws.crates[i].dir.as_str());
+        for f in files {
+            let d = dir_of(f);
+            let rel = if d.is_empty() {
+                f.path.as_str()
+            } else {
+                f.path
+                    .strip_prefix(d)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .unwrap_or("")
+            };
+            if !is_root(rel) {
+                continue;
+            }
+            let mut todo = vec![f.path.as_str()];
+            while let Some(p) = todo.pop() {
+                if !facts.units.entry(p).or_default().insert(f.path.clone()) {
+                    continue;
+                }
+                let next = facts.mods[p]
+                    .iter()
+                    .flat_map(|m| m.files.iter())
+                    .chain(facts.incs[p].iter().map(|(_, c)| c));
+                todo.extend(next.filter_map(|c| paths.get(c.as_str()).copied()));
+            }
+        }
+        for f in files {
+            let catch_all = format!("{}/*", dir_of(f));
+            facts
+                .units
+                .entry(f.path.as_str())
+                .or_insert_with(|| BTreeSet::from([catch_all]));
+        }
+        for p in &facts.direct {
+            facts
+                .verified
+                .extend(facts.units[p.as_str()].iter().cloned());
+        }
         facts
+    }
+
+    /// Is file `p` part of a compilation unit holding verified code?
+    fn in_verified_unit(&self, p: &str) -> bool {
+        self.units
+            .get(p)
+            .is_some_and(|us| us.iter().any(|u| self.verified.contains(u)))
     }
 
     /// Does module `m` of file `path` hold verified code (its body, or one of its candidate files)?
@@ -734,7 +811,7 @@ impl Rule {
         &self,
         f: &'f ParsedFile,
         facts: &Facts<'_>,
-        crate_verified: bool,
+        unit_verified: bool,
     ) -> Vec<(Site<'f>, Place)> {
         let toks = &f.tokens;
         let p = f.path.as_str();
@@ -757,7 +834,7 @@ impl Rule {
                 .map(|m| m.0.clone())
         };
         let direct = facts.direct.contains(p);
-        let crate_verified = crate_verified || direct;
+        let unit_verified = unit_verified || direct;
         let mut out = Vec::new();
         // Labels for the attributes that gate something specific: `verus!` blocks and modules holding verified code.
         let mut gated: BTreeMap<usize, String> = BTreeMap::new();
@@ -799,12 +876,12 @@ impl Rule {
                 ))
             } else if toks[h].is_punct("#") && !toks[h + 1].is_punct("!") {
                 item_kind(toks, after_attrs(toks, h))
-                    .map(|k| format!("{k} in a crate holding verified code"))
+                    .map(|k| format!("{k} in a compilation unit holding verified code"))
             } else {
                 None
             };
             match what {
-                Some(w) if crate_verified => out.push((s, Place::Outer(w))),
+                Some(w) if unit_verified => out.push((s, Place::Outer(w))),
                 _ if direct => out.push((
                     s,
                     Place::Outer("code outside `verus!` in a file holding verified code".into()),
@@ -878,15 +955,7 @@ impl AstRule for Rule {
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let facts = Facts::of(&ctx.ws.files);
-        let mut verified_crates: BTreeSet<usize> = BTreeSet::new();
-        for f in &ctx.ws.files {
-            if let Some(ci) = f.crate_index
-                && facts.direct.contains(f.path.as_str())
-            {
-                verified_crates.insert(ci);
-            }
-        }
+        let facts = Facts::of(ctx.ws);
         let mut defaults: BTreeMap<Option<usize>, (String, BTreeSet<String>)> = BTreeMap::new();
         for f in ctx.files() {
             let ci = f.crate_index;
@@ -897,9 +966,9 @@ impl AstRule for Rule {
                 }
                 None => (String::new(), BTreeSet::new()),
             });
-            let crate_verified = ci.is_some_and(|i| verified_crates.contains(&i));
+            let unit_verified = facts.in_verified_unit(&f.path);
             let mut found = Vec::new();
-            for (s, place) in self.file_sites(f, &facts, crate_verified) {
+            for (s, place) in self.file_sites(f, &facts, unit_verified) {
                 self.judge(f, &s, &place, (&krate.0, &krate.1), &mut found);
             }
             found.sort_by_key(|d| (d.line, d.col));
@@ -1182,12 +1251,36 @@ mod tests {
             "{d:#?}"
         );
         assert!(
-            d[0].message
-                .contains("on a `use` item in a crate holding verified code names feature `rel`"),
+            d[0].message.contains(
+                "on a `use` item in a compilation unit holding verified code names feature `rel`"
+            ),
             "{d:#?}"
         );
         assert!(d[4].message.contains("a `include!` invocation"), "{d:#?}");
         assert!(d[6].message.contains("inside `macro_rules! m`"), "{d:#?}");
+        // An integration test and a binary whose module tree holds no verified code are their own units.
+        let own = check_files(
+            OUTER,
+            &[
+                ("a/src/lib.rs", "mod v;\n"),
+                ("a/src/v.rs", "verus! { fn f() {} }\n"),
+                ("a/tests/it.rs", "#[cfg(feature = \"rel\")]\nuse a::f;\n"),
+                (
+                    "a/src/main.rs",
+                    "mod cli;\n#[cfg(feature = \"rel\")]\nuse a::f;\n",
+                ),
+                ("a/src/cli.rs", "#[cfg(feature = \"rel\")]\nuse a::g;\n"),
+                (
+                    "a/src/bin/tool.rs",
+                    "#[path = \"../v.rs\"]\nmod shared;\n#[cfg(feature = \"rel\")]\nuse a::h;\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            at(&own),
+            [("a/src/bin/tool.rs", 3)],
+            "only the binary whose tree reaches `v.rs`: {own:#?}"
+        );
     }
 
     #[test]
