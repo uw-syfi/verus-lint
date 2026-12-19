@@ -378,7 +378,8 @@ mod tests {
     fn excluded_paths_pass_and_types_are_found_outside_the_included_files() {
         let forge = "impl Table { pub fn forge() -> Table { Table { n: 0 } } }\n";
         let files = [("tcb/src/table.rs", TYPE), ("tcb/src/forge.rs", forge)];
-        assert!(run_with("exclude = [\"tcb/**\"]", &files).is_empty());
+        let m = run_with("exclude = [\"tcb/**\"]", &files);
+        assert!(m.is_empty(), "{m:?}");
         // The declaration is outside `include`, the construction inside: still refused.
         let m = run_with("include = [\"tcb/src/forge.rs\"]", &files);
         assert_eq!(m.len(), 1, "{m:?}");
