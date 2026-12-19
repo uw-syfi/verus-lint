@@ -289,8 +289,10 @@ pub enum FieldUse {
     Method(String),
 }
 
-/// A place rooted in a field access that an expression may change: an assignment's left side, a `&mut` operand
-/// or a method call's receiver, reached through field accesses, indexing, parentheses and dereferences.
+/// A field place an expression may change.
+///
+/// An assignment's left side, a `&mut` operand or a method call's receiver, rooted in a field access and reached
+/// through field accesses, indexing, parentheses and dereferences.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FieldUseInfo {
     /// The field names on the place, innermost first (`x.a.b` gives `b`, `a`); a positional field by its index.
