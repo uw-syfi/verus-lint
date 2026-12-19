@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.39
+
+- `type_invariant_construction` closes bypasses found in review:
+  - macro arguments separated by `;` (`vec![T { .. }; n]`) and a pattern-taking macro's scrutinee and guard are read;
+    every path in macro arguments counts, whatever its case; a macro whose arguments do not parse (a `macro_rules!`
+    body, a macro with its own syntax) and that names a type with a type invariant is a finding (fail closed);
+  - names for a type are resolved over its whole crate (`use .. as` renames and `type` aliases in any file,
+    transitively, lowercase ones included), and a variant imported by `use E::V` resolves to `E`; a glob import of an
+    invariant enum's variants is a finding;
+  - field writes are findings: in the type's module or below, outside checked `verus!` code, an assignment (plain or
+    compound) through one of its fields, a `&mut` borrow of one, or a method call on one other than a read-only one
+    (built-in list plus `read_methods`); a positional field counts only on `self`;
+  - a function nested in an unchecked one is unchecked;
+  - a derive of one of `forbid_derives` (default `Default`, `Deserialize`) on the type is a finding.
+- New parse facts: `ParsedFile::field_uses` (`FieldUseInfo`) and `ParsedFile::unparsed_macros`
+  (`UnparsedMacroInfo`); `ExprPathInfo::in_verus`.
+
 ## 0.8.38
 
 - New rule `no_feature_cfg_in_verus` (file): a `#[cfg(..)]` or `#[cfg_attr(..)]` (inner or outer) or a `cfg!(..)` inside
