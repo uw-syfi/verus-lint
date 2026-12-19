@@ -4,10 +4,17 @@
 //! * `patterns`: token patterns anywhere in code (`choose|`, `nonlinear_arith`, `integer_ring`).
 //! * `spec_signature_types`: types that may not appear in a `spec fn` signature (`Seq<u8>`:
 //!   raw bytes stay at the byte boundary).
-//! * `allow`: per-item exceptions, `[{ file = "a/src/x.rs", item = "f" }]`: a `patterns` finding
-//!   inside the function `item` of `file` (the innermost function whose lines hold it; a method is
-//!   `Type::name` or its bare name) is kept out. An entry that keeps out no finding of its file is
-//!   itself a finding, so the list only shrinks as the sites go.
+//! * `variants`: enum variants named only where allowed, `[{ type = "Mode", variant = "Dev" }]`, in
+//!   every spelling that reaches them: `Mode::Dev` (path-qualified too), `N::Dev` for a name `N`
+//!   standing for `Mode` anywhere in the workspace (a `use .. as N` rename or a `type N = ..` alias
+//!   naming it, transitively), `Self::Dev` in a function of an `impl` of one of those names, and a
+//!   `use` importing the variant by name (`use ..::Mode::Dev`, `use ..::Mode::{Dev}`, with or without
+//!   `as`) or all of them (`use ..::Mode::*`), which would hide its later bare uses.
+//! * `allow`: per-item exceptions, `[{ file = "a/src/x.rs", item = "f" }]`: a `patterns` or
+//!   `variants` finding inside the item `item` of `file` (the innermost function whose lines hold
+//!   it, a method being `Type::name` or its bare name; outside any function, the `const` or `static`
+//!   holding it) is kept out. An entry that keeps out no finding of its file is itself a finding, so
+//!   the list only shrinks as the sites go.
 //!
 //! ```toml
 //! [ast.rules.bytes]
@@ -18,12 +25,14 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::{FnInfo, FnMode, ParsedFile};
+use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
-use crate::registry::{AstRule, params};
+use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// Rule id.
 pub const ID: &str = "quarantined_syntax";
@@ -40,6 +49,14 @@ struct Allow {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Variant {
+    #[serde(rename = "type")]
+    ty: String,
+    variant: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Params {
     #[serde(default)]
     patterns: Vec<String>,
@@ -47,6 +64,8 @@ struct Params {
     allow: Vec<Allow>,
     #[serde(default)]
     spec_signature_types: Vec<String>,
+    #[serde(default)]
+    variants: Vec<Variant>,
     reason: Option<String>,
     help: Option<String>,
 }
@@ -55,6 +74,8 @@ struct Rule {
     p: Params,
     pats: Vec<Pattern>,
     types: Vec<String>,
+    /// Per variant type, every name standing for it across the workspace (computed once per run).
+    names: OnceLock<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// Build the rule.
@@ -63,8 +84,8 @@ struct Rule {
 /// Unknown or malformed parameters, or nothing to quarantine.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    if p.patterns.is_empty() && p.spec_signature_types.is_empty() {
-        bail!("rule `{ID}`: set `patterns` or `spec_signature_types`");
+    if p.patterns.is_empty() && p.spec_signature_types.is_empty() && p.variants.is_empty() {
+        bail!("rule `{ID}`: set `patterns`, `spec_signature_types` or `variants`");
     }
     let pats = p
         .patterns
@@ -76,7 +97,71 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .iter()
         .map(|t| t.split_whitespace().collect())
         .collect();
-    Ok(Box::new(Rule { p, pats, types }))
+    Ok(Box::new(Rule {
+        p,
+        pats,
+        types,
+        names: OnceLock::new(),
+    }))
+}
+
+/// For each type `ty`, the names standing for it in the workspace: itself, each `use .. as` rename
+/// of one of them, and each `type` alias whose target names one of them, transitively.
+fn type_names(files: &[ParsedFile], tys: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for &ty in tys {
+        let mut names = BTreeSet::from([ty.to_string()]);
+        loop {
+            let mut more = Vec::new();
+            for f in files {
+                for r in &f.use_renames {
+                    if names.contains(&r.name) && !names.contains(&r.rename) {
+                        more.push(r.rename.clone());
+                    }
+                }
+                for a in &f.type_aliases {
+                    if !names.contains(&a.name) && a.target_idents.iter().any(|t| names.contains(t))
+                    {
+                        more.push(a.name.clone());
+                    }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            names.extend(more);
+        }
+        out.insert(ty.to_string(), names);
+    }
+    out
+}
+
+/// The name of the `const` or `static` item holding token `i` (outside any function), if any.
+fn enclosing_const(toks: &[Tok], i: usize) -> Option<&str> {
+    let mut depth = 0i32;
+    let mut k = i;
+    while k > 0 {
+        k -= 1;
+        match toks[k].kind {
+            TokKind::Close => depth += 1,
+            TokKind::Open if depth == 0 => break,
+            TokKind::Open => depth -= 1,
+            _ if depth == 0 && toks[k].is_punct(";") => break,
+            _ => {}
+        }
+    }
+    (k..i).find_map(|j| {
+        let named = toks.get(j + 1).filter(|n| n.kind == TokKind::Ident)?;
+        (toks[j].is_ident("const") || toks[j].is_ident("static")).then_some(named.text.as_str())
+    })
+}
+
+/// One variant finding: where, and how the variant is spelled there.
+struct VariantSite {
+    line: u32,
+    col: u32,
+    tok: usize,
+    spelling: String,
 }
 
 impl AstRule for Rule {
@@ -84,7 +169,16 @@ impl AstRule for Rule {
         ID
     }
 
-    fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+    /// `variants` resolve the names standing for a type across the workspace.
+    fn scope(&self) -> Scope {
+        if self.p.variants.is_empty() {
+            Scope::File
+        } else {
+            Scope::Workspace
+        }
+    }
+
+    fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let reason = self
             .p
             .reason
@@ -95,25 +189,51 @@ impl AstRule for Rule {
         );
         let allows: Vec<&Allow> = self.p.allow.iter().filter(|a| a.file == f.path).collect();
         let mut used = vec![false; allows.len()];
+        // The allow entry keeping out a finding at token `i`, if any.
+        let allowed_at = |i: usize| -> Option<usize> {
+            let t = &f.tokens[i];
+            if let Some(func) = enclosing_fn(f, t.line) {
+                let qualified = func
+                    .impl_self
+                    .as_ref()
+                    .map(|s| format!("{s}::{}", func.name));
+                return allows.iter().position(|a| {
+                    a.item == func.name || qualified.as_deref() == Some(a.item.as_str())
+                });
+            }
+            let item = enclosing_const(&f.tokens, i)?;
+            allows.iter().position(|a| a.item == item)
+        };
         for pat in &self.pats {
             for i in pat.find_all(&f.tokens) {
                 let t = &f.tokens[i];
-                if let Some(func) = enclosing_fn(f, t.line) {
-                    let qualified = func
-                        .impl_self
-                        .as_ref()
-                        .map(|s| format!("{s}::{}", func.name));
-                    if let Some(k) = allows.iter().position(|a| {
-                        a.item == func.name || qualified.as_deref() == Some(a.item.as_str())
-                    }) {
-                        used[k] = true;
-                        continue;
-                    }
+                if let Some(k) = allowed_at(i) {
+                    used[k] = true;
+                    continue;
                 }
                 out.push(
                     Diagnostic::at(&f.path, t.line, t.col, format!("`{}` {reason}", pat.text))
                         .help(help),
                 );
+            }
+        }
+        if !self.p.variants.is_empty() {
+            let names = self.names.get_or_init(|| {
+                let tys: Vec<&str> = self.p.variants.iter().map(|v| v.ty.as_str()).collect();
+                type_names(&ctx.ws.files, &tys)
+            });
+            for v in &self.p.variants {
+                for s in variant_sites(f, &names[&v.ty], v) {
+                    if let Some(k) = allowed_at(s.tok) {
+                        used[k] = true;
+                        continue;
+                    }
+                    let msg = format!(
+                        "`{}::{}`, named as {}, {reason}",
+                        v.ty, v.variant, s.spelling
+                    );
+                    out.push(Diagnostic::at(&f.path, s.line, s.col, msg).help(help));
+                }
             }
         }
         for (a, _) in allows.iter().zip(&used).filter(|(_, u)| !**u) {
@@ -146,6 +266,66 @@ impl AstRule for Rule {
             }
         }
     }
+}
+
+/// Every spelling of variant `v` in `f`, given the names standing for its type.
+fn variant_sites(f: &ParsedFile, names: &BTreeSet<String>, v: &Variant) -> Vec<VariantSite> {
+    let toks = &f.tokens;
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let path_to_variant = toks.get(i + 1).is_some_and(|n| n.is_punct(":"))
+            && toks.get(i + 2).is_some_and(|n| n.is_punct(":"))
+            && toks.get(i + 3).is_some_and(|n| n.is_ident(&v.variant));
+        if !path_to_variant || t.kind != TokKind::Ident {
+            continue;
+        }
+        let spelling = if names.contains(&t.text) {
+            Some(format!("`{}::{}`", t.text, v.variant))
+        } else if t.is_ident("Self") {
+            enclosing_fn(f, t.line)
+                .and_then(|func| func.impl_self.as_deref())
+                .map(|s| s.split(['<', ' ']).next().unwrap_or(s))
+                .filter(|s| names.contains(*s))
+                .map(|s| format!("`Self::{}` in `impl {s}`", v.variant))
+        } else {
+            None
+        };
+        if let Some(spelling) = spelling {
+            out.push(VariantSite {
+                line: t.line,
+                col: t.col,
+                tok: i,
+                spelling,
+            });
+        }
+    }
+    // Imports by name or by glob: `use` paths ending in `<name>::<variant>` or `<name>::*`.
+    for u in &f.use_paths {
+        let mut segs = u.path.rsplit("::");
+        let (Some(last), Some(owner)) = (segs.next(), segs.next()) else {
+            continue;
+        };
+        if !names.contains(owner) || (last != v.variant && last != "*") {
+            continue;
+        }
+        let tok = toks
+            .iter()
+            .position(|t| t.line == u.line && t.col == u.col)
+            .unwrap_or(0);
+        let how = if last == "*" {
+            "a glob import"
+        } else {
+            "an import"
+        };
+        out.push(VariantSite {
+            line: u.line,
+            col: u.col,
+            tok,
+            spelling: format!("{how} (`use {}`) that hides its later uses", u.path),
+        });
+    }
+    out.sort_by_key(|s| (s.line, s.col));
+    out
 }
 
 /// The innermost function of `f` whose lines hold `line`.
@@ -216,6 +396,67 @@ mod tests {
         assert!(
             d.iter().any(|x| x.line == 8),
             "the `other` site stays: {d:#?}"
+        );
+    }
+
+    #[test]
+    fn a_variant_is_refused_in_every_spelling_and_allowed_per_item() {
+        let mode = "pub enum Mode {\n    Dev,\n    Release,\n}\n\
+                    pub fn is_on(m: Mode) -> bool {\n    match m {\n        Mode::Dev => false,\n        Mode::Release => true,\n    }\n}\n\
+                    pub fn helper() -> Mode {\n    Mode::Release\n}\n";
+        let use_site = "use m::Mode as M;\nuse m::Mode::*;\nuse m::Mode::{Dev as D};\ntype T = m::Mode;\n\
+                        pub const PICK: m::Mode = m::Mode::Dev;\n\
+                        fn a() { let _ = M::Dev; }\nfn b() { let _ = T::Dev; }\nfn c() { let _ = crate::m::Mode::Dev; }\n\
+                        impl Mode {\n    fn d() -> Self {\n        Self::Dev\n    }\n}\n\
+                        fn e() { let _ = Other::Dev; }\n";
+        let cfg = "variants = [{ type = \"Mode\", variant = \"Dev\" }]\nallow = [\
+                   { file = \"a/src/m.rs\", item = \"is_on\" }, { file = \"a/src/user.rs\", item = \"PICK\" }]";
+        let d = check_snippet(
+            "quarantined_syntax",
+            cfg,
+            &[("a/src/m.rs", mode), ("a/src/user.rs", use_site)],
+        )
+        .unwrap();
+        let got: Vec<(&str, u32)> = d
+            .iter()
+            .map(|x| (x.file.as_deref().unwrap_or(""), x.line))
+            .collect();
+        // `is_on`'s pattern and the `PICK` const are allowed items; `Other::Dev` names another type.
+        assert_eq!(
+            got,
+            [
+                ("a/src/user.rs", 2),
+                ("a/src/user.rs", 3),
+                ("a/src/user.rs", 6),
+                ("a/src/user.rs", 7),
+                ("a/src/user.rs", 8),
+                ("a/src/user.rs", 11)
+            ],
+            "{d:#?}"
+        );
+        assert!(
+            d[0].message.contains("a glob import (`use m::Mode::*`)"),
+            "{d:#?}"
+        );
+        assert!(
+            d[1].message.contains("an import (`use m::Mode::Dev`)"),
+            "{d:#?}"
+        );
+        assert!(d[2].message.contains("named as `M::Dev`"), "{d:#?}");
+        assert!(
+            d[5].message.contains("`Self::Dev` in `impl Mode`"),
+            "{d:#?}"
+        );
+        let no_allow = check_snippet(
+            "quarantined_syntax",
+            "variants = [{ type = \"Mode\", variant = \"Dev\" }]",
+            &[("a/src/m.rs", mode)],
+        )
+        .unwrap();
+        assert_eq!(
+            no_allow.len(),
+            1,
+            "the match arm, with no allow entry: {no_allow:#?}"
         );
     }
 
