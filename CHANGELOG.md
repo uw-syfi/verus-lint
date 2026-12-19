@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.37
+
+- New rule `type_invariant_construction` (workspace): Verus checks a `#[verifier::type_invariant]` only at constructions
+  inside `verus!` code it verifies, so a plain-Rust construction in the same module skips it. The rule finds every type
+  with a type invariant by its own declaration (an inherent impl function with one of `type_invariant_attrs`, anywhere in
+  the workspace) and refuses each unchecked construction of it in its crate: a struct expression, a tuple- or
+  unit-struct path or an enum variant (also through `Self`, a `use .. as` rename or a `type` alias), outside `verus!`
+  or in a function with one of `unchecked_fn_attrs` (default `verifier::external_body`, `verifier::external`).
+  `allow = [{ file, item, count }]` is a downward-only ratchet per function.
+- New parse fact `ParsedFile::constructions` (`ConstructionInfo`): struct expressions and capitalized paths used as
+  values or callees, with whether they sit inside `verus!`; the comma-separated expression arguments of a macro call
+  count, a pattern-taking macro's (`matches!`) do not.
+
 ## 0.8.36
 
 - `doc_link_targets` judges which features plain `cargo doc --workspace` turns on by resolving them as cargo does:

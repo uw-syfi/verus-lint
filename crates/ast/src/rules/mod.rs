@@ -45,11 +45,12 @@ pub mod single_home_newtype;
 pub mod spec_readability;
 mod tautology;
 pub mod tcb_boundary;
+pub mod type_invariant_construction;
 
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 40] = [
+    let all: [(&'static str, &'static str, crate::Factory); 41] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -69,6 +70,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             tcb_boundary::ID,
             tcb_boundary::SUMMARY,
             tcb_boundary::factory,
+        ),
+        (
+            type_invariant_construction::ID,
+            type_invariant_construction::SUMMARY,
+            type_invariant_construction::factory,
         ),
         (
             restricted_constructors::ID,
