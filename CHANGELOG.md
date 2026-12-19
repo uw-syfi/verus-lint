@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.38
+
+- New rule `no_feature_cfg_in_verus` (file): a `#[cfg(..)]` or `#[cfg_attr(..)]` (inner or outer) or a `cfg!(..)` inside
+  a `verus!` body whose predicate names a cargo feature (`feature = "f"`, inside `not`, `any` and `all` too; for
+  `cfg_attr`, anywhere in its arguments) outside `allow_features` (globs: `*` at either end) is a finding. Verus checks
+  one feature set per run, so a feature-selected item or branch inside verified code gives a build with the feature
+  a body no run without it checked. A `cfg` outside every `verus!` body, or on the `verus!` invocation itself, and a
+  predicate with no feature (`test`, `verus_keep_ghost`) are not judged.
+
 ## 0.8.37
 
 - New rule `type_invariant_construction` (workspace): Verus checks a `#[verifier::type_invariant]` only at constructions
