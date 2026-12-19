@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.45
+
+- `quarantined_syntax` takes `variants = [{ type, variant }]`: an enum variant named only where allowed, in every
+  spelling that reaches it: `Type::V` (path-qualified too), `N::V` for a name `N` standing for the type anywhere in the
+  workspace (a `use .. as N` rename or a `type N = ..` alias naming it, transitively), `Self::V` in a function of an
+  `impl` of one of those names, and a `use` importing the variant by name (`use ..::Type::V`, `use ..::Type::{V}`, with
+  or without `as`) or by glob (`use ..::Type::*`). The instance's scope is then the workspace.
+- `quarantined_syntax` `allow` entries also name a `const` or `static` item holding the site, outside any function.
+
 ## 0.8.44
 
 - `no_feature_cfg_in_verus` closes the second review (the forks the outer check missed):

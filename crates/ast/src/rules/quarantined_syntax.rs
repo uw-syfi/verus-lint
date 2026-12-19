@@ -27,7 +27,7 @@
 use crate::diag::Diagnostic;
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
-use crate::registry::{AstRule, params};
+use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -167,6 +167,15 @@ struct VariantSite {
 impl AstRule for Rule {
     fn id(&self) -> &'static str {
         ID
+    }
+
+    /// `variants` resolve the names standing for a type across the workspace.
+    fn scope(&self) -> Scope {
+        if self.p.variants.is_empty() {
+            Scope::File
+        } else {
+            Scope::Workspace
+        }
     }
 
     fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
