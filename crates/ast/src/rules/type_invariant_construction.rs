@@ -18,8 +18,9 @@
 //!   `T::V(..)`, `T::V` or `Self::V` with `V` capitalized, or an imported variant `V`;
 //! * **a field write**, in `T`'s module or a module below it (where its private fields are visible): an assignment,
 //!   plain or compound, to a place through one of `T`'s fields, a `&mut` borrow of one, or a method call on one
-//!   whose name is not in `read_methods` (`self.v.clear()`). Any value's field of that name counts, since the rule
-//!   sees no types; a positional field (`.0`) counts only on `self`;
+//!   (`self.v.clear()`) unless the method is a read-only one: a built-in list (`len`, `iter`, `get`, `clone`, ..)
+//!   plus `read_methods`. Any value's field of that name counts, since the rule sees no types; a positional field
+//!   (`.0`) counts only on `self`;
 //! * **a macro the rule cannot read**: a macro call whose arguments are not comma- or `;`-separated expressions (a
 //!   `macro_rules!` body, a macro with its own syntax) and that names `T`, one of its names, or `Self` inside
 //!   `impl T`. Readable macro arguments are judged like other code; a pattern-taking macro's (`matches!`) scrutinee
@@ -40,6 +41,7 @@
 //! [ast.rules.type-invariant-construction]
 //! kind = "type_invariant_construction"
 //! exclude = ["core/tcb/**"]
+//! read_methods = ["offset", "length"]
 //! allow = [{ file = "src/reader.rs", item = "Table::read", count = 1 }]
 //! ```
 
@@ -68,7 +70,8 @@ fn default_unchecked() -> Vec<String> {
 fn default_derives() -> Vec<String> {
     strings(&["Default", "Deserialize"])
 }
-fn default_read_methods() -> Vec<String> {
+/// The method names the rule takes as read-only without configuration; `read_methods` adds to them.
+fn builtin_read_methods() -> Vec<String> {
     strings(&[
         "len",
         "is_empty",
@@ -134,7 +137,7 @@ struct Params {
     type_invariant_attrs: Vec<String>,
     #[serde(default = "default_unchecked")]
     unchecked_fn_attrs: Vec<String>,
-    #[serde(default = "default_read_methods")]
+    #[serde(default)]
     read_methods: Vec<String>,
     #[serde(default = "default_derives")]
     forbid_derives: Vec<String>,
@@ -149,7 +152,9 @@ struct Rule(Params);
 /// # Errors
 /// Unknown or malformed parameters.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    Ok(Box::new(Rule(params(ID, t)?)))
+    let mut p: Params = params(ID, t)?;
+    p.read_methods.extend(builtin_read_methods());
+    Ok(Box::new(Rule(p)))
 }
 
 /// A crate (its index) and a name in it.
@@ -944,5 +949,12 @@ mod tests {
             m[0].contains("field `0` of `Pos`") && m[0].contains("Pos::w"),
             "{m:?}"
         );
+    }
+
+    #[test]
+    fn configured_read_methods_pass() {
+        let src = format!("{TYPE}impl Table {{ fn show(&self) -> u64 {{ self.n.offset() }} }}\n");
+        assert_eq!(run(&src).len(), 1);
+        assert!(run_with("read_methods = [\"offset\"]", &[(FILE, &src)]).is_empty());
     }
 }
