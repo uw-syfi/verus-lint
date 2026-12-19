@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.42
+
+- `require_witness` takes `trusted` with `trusted_ledger = { path, columns }`: premises the witness may require like
+  `assumed` ones that are permanent trusted facts, not open holes (a fact about the real exponential no verifier can
+  define). Each must be a row of the trust ledger (a backticked span, `()` dropped, in one of `columns` of a table in
+  the markdown file or directory `path`); a name the ledger does not hold, or also in `assumed`, is a finding.
+  `assumed` keeps its meaning, so a project can count only `assumed` names as open holes.
+
 ## 0.8.41
 
 - `type_invariant_construction` closes the second review's bypasses:
