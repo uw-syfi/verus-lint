@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.43
+
+- `require_witness`: a `trusted` name matches only a ledger row's leading name (the first backticked span of its
+  cell), so a name mentioned later in a cell (`` `exp_facts()` (read by `hole_x`) ``) is not a row.
+- `type_invariant_construction`: an unreadable macro body in the type's module that reaches a field a macro argument
+  names (`$s.$f`) or a positional field (`$s.0`) fails closed (a range `0..$n` is not a field access); a `&'a mut self`
+  receiver counts as `&mut self` for destructuring.
+
 ## 0.8.42
 
 - `require_witness` takes `trusted` with `trusted_ledger = { path, columns }`: premises the witness may require like
