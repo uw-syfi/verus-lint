@@ -186,15 +186,14 @@ fn split_commas(toks: &[Tok]) -> Vec<&[Tok]> {
 
 /// One configuration option a predicate reads: `name` or `name = "value"`, and whether an odd number of `not`s
 /// encloses it. `value` is `None` for a bare name or a value that is not a string literal (a macro variable).
-struct Atom<'a> {
-    at: &'a Tok,
+struct Atom {
     name: String,
     value: Option<String>,
     negated: bool,
 }
 
 /// The atoms of the predicate `toks`, its polarity `negated` so far.
-fn pred_atoms<'a>(toks: &'a [Tok], negated: bool, out: &mut Vec<Atom<'a>>) {
+fn pred_atoms<'a>(toks: &'a [Tok], negated: bool, out: &mut Vec<Atom>) {
     let Some(first) = toks.first() else {
         return;
     };
@@ -215,7 +214,6 @@ fn pred_atoms<'a>(toks: &'a [Tok], negated: bool, out: &mut Vec<Atom<'a>>) {
         .then(|| toks[2].str_value().map(str::to_string))
         .flatten();
     out.push(Atom {
-        at: first,
         name: first.text.clone(),
         value,
         negated,
@@ -227,12 +225,12 @@ fn pred_atoms<'a>(toks: &'a [Tok], negated: bool, out: &mut Vec<Atom<'a>>) {
 struct Site<'a> {
     at: &'a Tok,
     shape: &'static str,
-    atoms: Vec<Atom<'a>>,
+    atoms: Vec<Atom>,
     paths: Vec<String>,
 }
 
 /// The atoms and `path` values of a `cfg_attr`'s arguments `args` (a predicate, then attributes).
-fn cfg_attr_args<'a>(args: &'a [Tok], atoms: &mut Vec<Atom<'a>>, paths: &mut Vec<String>) {
+fn cfg_attr_args<'a>(args: &'a [Tok], atoms: &mut Vec<Atom>, paths: &mut Vec<String>) {
     let pieces = split_commas(args);
     let Some((pred, attrs)) = pieces.split_first() else {
         return;
@@ -475,13 +473,15 @@ fn mod_items(f: &ParsedFile) -> Vec<ModItem> {
             } else {
                 dir.clone()
             };
-            let mut files: Vec<String> = match path_value(toks, &hashes) {
-                Some(p) => vec![join(&rel_base, &p)],
-                None => vec![
-                    join(&dir, &format!("{}.rs", name.text)),
-                    join(&dir, &format!("{}/mod.rs", name.text)),
-                ],
-            };
+            let mut files: Vec<String> = path_value(toks, &hashes).map_or_else(
+                || {
+                    vec![
+                        join(&dir, &format!("{}.rs", name.text)),
+                        join(&dir, &format!("{}/mod.rs", name.text)),
+                    ]
+                },
+                |p| vec![join(&rel_base, &p)],
+            );
             for &h in &hashes {
                 if let Some(s) = attr_site(toks, h) {
                     files.extend(s.paths.iter().map(|p| join(&rel_base, p)));
@@ -654,21 +654,22 @@ impl<'a> Facts<'a> {
     }
 
     /// Does module `m` of file `path` hold verified code (its body, or one of its candidate files)?
-    fn mod_holds(&self, f: &ParsedFile, m: &ModItem) -> bool {
+    fn mod_holds(&self, file: &ParsedFile, m: &ModItem) -> bool {
         if m.files.iter().any(|c| self.holds.contains(c)) {
             return true;
         }
-        let Some((a, b)) = m.body else {
+        let Some((open, close)) = m.body else {
             return false;
         };
-        let p = f.path.as_str();
-        holds_verus(&f.tokens[a..b])
-            || self.mods[p]
+        let within = |k: usize| open < k && k < close;
+        let path = file.path.as_str();
+        holds_verus(&file.tokens[open..close])
+            || self.mods[path]
                 .iter()
-                .any(|n| a < n.kw && n.kw < b && n.files.iter().any(|c| self.holds.contains(c)))
-            || self.incs[p]
+                .any(|n| within(n.kw) && n.files.iter().any(|c| self.holds.contains(c)))
+            || self.incs[path]
                 .iter()
-                .any(|(i, c)| a < *i && *i < b && self.direct.contains(c))
+                .any(|(k, c)| within(*k) && self.direct.contains(c))
     }
 }
 
