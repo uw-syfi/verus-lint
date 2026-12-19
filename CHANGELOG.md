@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.40
+
+- `no_feature_cfg_in_verus` also judges cfg around verified code: a `#[cfg(..)]` or `#[cfg_attr(..)]` on a `verus!`
+  invocation, on an inline `mod` whose body holds a `verus!` invocation, or on an out-of-line `mod name;` whose file
+  (`name.rs`, `name/mod.rs` or its `#[path]`) holds one, and a module file's own inner `#![cfg(..)]` when the file
+  holds one. Each feature such a site names must match the new `outer_allow_features` (default: `allow_features`):
+  gating a whole block or module is how optional verified items stay out of a build, so the list names the features
+  the shipped build is refused. Before, a `#[cfg(feature = "release")] verus! { .. }` beside its `not(..)` twin passed.
+
 ## 0.8.39
 
 - `type_invariant_construction` closes bypasses found in review:
