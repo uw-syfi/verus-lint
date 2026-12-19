@@ -1,40 +1,52 @@
-//! `type_invariant_construction`: a value of a type with a type invariant is built only where Verus checks the
-//! invariant.
+//! `type_invariant_construction`: a value of a type with a type invariant is built and changed only where Verus
+//! checks the invariant.
 //!
-//! Verus checks a `#[verifier::type_invariant]` at each construction of the type inside a `verus!` body it verifies.
-//! Plain Rust in the same module, outside `verus!` or in the body of a function Verus does not check (one marked
-//! with an `unchecked_fn_attrs` attribute, default `verifier::external_body` and `verifier::external`), can build the
-//! type from its private fields and skip the invariant: an unverified mint of every fact the invariant states.
+//! Verus checks a `#[verifier::type_invariant]` at each construction of the type, and at each change to its fields,
+//! inside a `verus!` body it verifies. Plain Rust in the same module, outside `verus!` or in the body of a function
+//! Verus does not check (one marked with an `unchecked_fn_attrs` attribute, default `verifier::external_body` and
+//! `verifier::external`, or nested in one), can build the type from its private fields, or change them, and skip the
+//! invariant: an unverified mint of every fact the invariant states.
 //!
 //! The rule finds the types by their own declarations: every type `T` with an inherent `impl T` holding a function
 //! marked with one of `type_invariant_attrs` (default `verifier::type_invariant`), in any file of the workspace, not
-//! only the included ones. A construction of `T` in an included file of the same crate is a finding when it is
-//! unchecked:
+//! only the included ones. Names that stand for `T` are resolved over `T`'s whole crate: a `use .. as` rename and a
+//! `type` alias whose target names `T`, in any file, transitively, and in the file at hand a single variant imported
+//! by `use E::V`. In an included file of `T`'s crate, each of these is a finding where it is unchecked:
 //!
-//! * a struct expression `T { .. }` (also through a `use .. as` rename or a `type` alias whose target names `T`),
-//!   or `Self { .. }` inside a function of an `impl T`;
-//! * a tuple-struct or unit-struct path used as a callee or value, `T(..)`, `T`, `Self(..)`;
-//! * for an enum `T`, a variant `T::V { .. }`, `T::V(..)`, `T::V` or `Self::V`, with `V` capitalized.
+//! * **a construction**: a struct expression `T { .. }`, or `Self { .. }` inside a function of an `impl T`; a tuple-
+//!   or unit-struct path used as a callee or value, `T(..)`, `T`, `Self(..)`; for an enum `T`, a variant `T::V { .. }`,
+//!   `T::V(..)`, `T::V` or `Self::V` with `V` capitalized, or an imported variant `V`;
+//! * **a field write**, in `T`'s module or a module below it (where its private fields are visible): an assignment,
+//!   plain or compound, to a place through one of `T`'s fields, a `&mut` borrow of one, or a method call on one
+//!   (`self.v.clear()`) unless the method is a read-only one: a built-in list (`len`, `iter`, `get`, `clone`, ..)
+//!   plus `read_methods`. Any value's field of that name counts, since the rule sees no types; a positional field
+//!   (`.0`) counts only on `self`;
+//! * **a macro the rule cannot read**: a macro call whose arguments are not comma- or `;`-separated expressions (a
+//!   `macro_rules!` body, a macro with its own syntax) and that names `T`, one of its names, or `Self` inside
+//!   `impl T`. Readable macro arguments are judged like other code; a pattern-taking macro's (`matches!`) scrutinee
+//!   and guard are, its pattern builds nothing;
+//! * **a derive of one of `forbid_derives`** (default `Default`, `Deserialize`) on `T`: each builds `T` with no check;
+//! * **a glob import of an enum `T`'s variants** (`use T::*`): it would hide their constructions.
 //!
-//! The comma-separated expression arguments of a macro call count (`vec![T { .. }]`). Fields are private to their
-//! module, so a construction in another crate does not compile; a type of the same name in another crate is a
-//! different type and is not judged. Not seen: a variant imported by a glob (`use E::*; V(..)`), a construction
-//! written inside a `macro_rules!` body, and a construction through a generic `Default` or `From`.
+//! Fields are private to their module, so another crate cannot build or change `T`; a type of the same name in
+//! another crate is a different type and is not judged. Not seen: a construction or write through a generic
+//! (`Default::default()`, `From`, a `&mut T` handed to a function outside the module), and interior mutability.
 //!
 //! * `allow`: `[{ file, item, count }]`, a downward-only ratchet. Function `item` (`name`, or `Type::name` for a
-//!   method) of `file` may hold exactly `count` unchecked constructions. More is a finding at each of them, so the
-//!   ratchet never grows; fewer, or an entry whose function holds none, is a finding at the file's first line
-//!   (lower `count`, or delete the entry).
+//!   method) of `file` may hold exactly `count` findings. More is a finding at each of them, so the ratchet never
+//!   grows; fewer, or an entry whose function holds none, is a finding at the file's first line (lower `count`, or
+//!   delete the entry).
 //!
 //! ```toml
 //! [ast.rules.type-invariant-construction]
 //! kind = "type_invariant_construction"
 //! exclude = ["core/tcb/**"]
+//! read_methods = ["offset", "length"]
 //! allow = [{ file = "src/reader.rs", item = "Table::read", count = 1 }]
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::{ConstructionInfo, FnInfo, ParsedFile, TypeKind};
+use crate::parse::{FieldUse, FnInfo, ParsedFile, TypeDef, TypeKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
@@ -44,16 +56,70 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Rule id.
 pub const ID: &str = "type_invariant_construction";
 /// One-line summary.
-pub const SUMMARY: &str = "a type with a type invariant is built only inside verus! code Verus checks (downward-only per-function ratchet)";
+pub const SUMMARY: &str = "a type with a type invariant is built and changed only inside verus! code Verus checks (downward-only per-function ratchet)";
 
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(ToString::to_string).collect()
+}
 fn default_inv() -> Vec<String> {
-    vec!["verifier::type_invariant".to_string()]
+    strings(&["verifier::type_invariant"])
 }
 fn default_unchecked() -> Vec<String> {
-    vec![
-        "verifier::external_body".to_string(),
-        "verifier::external".to_string(),
-    ]
+    strings(&["verifier::external_body", "verifier::external"])
+}
+fn default_derives() -> Vec<String> {
+    strings(&["Default", "Deserialize"])
+}
+/// The method names the rule takes as read-only without configuration; `read_methods` adds to them.
+fn builtin_read_methods() -> Vec<String> {
+    strings(&[
+        "len",
+        "is_empty",
+        "iter",
+        "get",
+        "first",
+        "last",
+        "contains",
+        "contains_key",
+        "as_slice",
+        "as_ref",
+        "as_deref",
+        "as_str",
+        "as_bytes",
+        "clone",
+        "cloned",
+        "copied",
+        "to_vec",
+        "to_owned",
+        "to_string",
+        "into_iter",
+        "eq",
+        "ne",
+        "cmp",
+        "partial_cmp",
+        "starts_with",
+        "ends_with",
+        "binary_search",
+        "chunks",
+        "windows",
+        "keys",
+        "values",
+        "is_some",
+        "is_none",
+        "is_ok",
+        "is_err",
+        "hash",
+        "fmt",
+        "map",
+        "unwrap",
+        "expect",
+        "unwrap_or",
+        "ok_or",
+        "and_then",
+        "count",
+        "min",
+        "max",
+    ])
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +138,10 @@ struct Params {
     #[serde(default = "default_unchecked")]
     unchecked_fn_attrs: Vec<String>,
     #[serde(default)]
+    read_methods: Vec<String>,
+    #[serde(default = "default_derives")]
+    forbid_derives: Vec<String>,
+    #[serde(default)]
     allow: Vec<Allow>,
 }
 
@@ -82,13 +152,74 @@ struct Rule(Params);
 /// # Errors
 /// Unknown or malformed parameters.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    Ok(Box::new(Rule(params(ID, t)?)))
+    let mut p: Params = params(ID, t)?;
+    p.read_methods.extend(builtin_read_methods());
+    Ok(Box::new(Rule(p)))
 }
 
-/// A type with a type invariant: its crate and its name.
-type InvType<'a> = (Option<usize>, &'a str);
+/// A crate (its index) and a name in it.
+type Key<'a> = (Option<usize>, &'a str);
 
-/// The innermost function whose body holds `(line, col)`.
+/// A type with a type invariant.
+struct Inv<'a> {
+    name: &'a str,
+    enum_: bool,
+    /// The file that declares it, and its definition there (`None` when no file of its crate defines the name).
+    file: &'a str,
+    def: Option<&'a TypeDef>,
+}
+
+impl Inv<'_> {
+    /// Its field names (a positional field by its index); none for an enum.
+    fn fields(&self) -> BTreeSet<String> {
+        self.def
+            .filter(|_| !self.enum_)
+            .map_or_else(BTreeSet::new, |d| {
+                d.fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| x.name.clone().unwrap_or_else(|| i.to_string()))
+                    .collect()
+            })
+    }
+
+    /// Is `path` in its module or a module below it (where its private fields are visible)?
+    fn sees_fields(&self, path: &str) -> bool {
+        let (dir, name) = self.file.rsplit_once('/').unwrap_or(("", self.file));
+        let below = if matches!(name, "lib.rs" | "main.rs" | "mod.rs") {
+            dir.to_string()
+        } else {
+            self.file.trim_end_matches(".rs").to_string()
+        };
+        path == self.file || below.is_empty() || path.starts_with(&format!("{below}/"))
+    }
+}
+
+/// What the rule knows of the workspace: the types with a type invariant, and the names that stand for others.
+struct Index<'a> {
+    invs: BTreeMap<Key<'a>, Inv<'a>>,
+    /// Per crate, a local name and the names it stands for: `use a::T as U`, `type U = .. T ..`.
+    aliases: BTreeMap<Key<'a>, BTreeSet<&'a str>>,
+}
+
+impl<'a> Index<'a> {
+    /// The types with a type invariant that `name` stands for in crate `k`: itself, and what its aliases reach.
+    fn resolve(&self, k: Option<usize>, name: &'a str) -> Vec<&Inv<'a>> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut todo = vec![name];
+        let mut out = Vec::new();
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            out.extend(self.invs.get(&(k, n)));
+            todo.extend(self.aliases.get(&(k, n)).into_iter().flatten().copied());
+        }
+        out
+    }
+}
+
+/// The innermost function whose body holds `at`.
 fn enclosing(f: &ParsedFile, at: (u32, u32)) -> Option<&FnInfo> {
     f.fns
         .iter()
@@ -105,20 +236,117 @@ fn item_key(func: Option<&FnInfo>) -> String {
     })
 }
 
-/// One unchecked construction: the function it is in, the type and where.
-struct Site<'a> {
+/// Capitalized, or `Self`: how a type or variant name is spelled.
+fn typeish(s: &str) -> bool {
+    s == "Self" || s.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+/// One finding: the function it is in, where, what, and what to do.
+struct Site {
     item: String,
-    ty: &'a str,
-    c: &'a ConstructionInfo,
+    line: u32,
+    col: u32,
+    what: String,
+    /// The finding is about code in a function: its message names the function and says it is unchecked.
+    in_code: bool,
+    help: &'static str,
+}
+
+const BUILT_HELP: &str = "build it inside `verus!` in a function Verus checks (a constructor whose ensures the \
+                          invariant holds), so Verus proves the invariant at the construction";
+const FIELD_HELP: &str = "change the field inside `verus!` in a function Verus checks, so Verus proves the invariant \
+                          after the change (or add the method to `read_methods` if it only reads)";
+const MACRO_HELP: &str = "a construction or field write inside it would go unseen: write it outside the macro, inside \
+                          `verus!`, or give the macro expression arguments";
+const DERIVE_HELP: &str = "drop the derive and write the constructor inside `verus!`";
+const GLOB_HELP: &str = "import the enum and name each variant through it";
+
+/// The file at hand: the index, the file, and its variant imports.
+struct FileCtx<'a, 'i> {
+    idx: &'i Index<'a>,
+    f: &'a ParsedFile,
+    /// `use E::V`: variant `V` of enum `E` (a type with a type invariant) under the name `V`.
+    variants: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> FileCtx<'a, '_> {
+    /// `name`, with `Self` read as `func`'s impl type (`None` outside one).
+    fn unself(name: &'a str, func: Option<&'a FnInfo>) -> Option<&'a str> {
+        if name == "Self" {
+            func.and_then(|g| g.impl_self.as_deref())
+        } else {
+            Some(name)
+        }
+    }
+
+    /// The type with a type invariant that type name `name` stands for (an enum, a struct, or either).
+    fn inv_of(&self, name: &'a str, enum_: Option<bool>) -> Option<&'a str> {
+        self.idx
+            .resolve(self.f.crate_index, name)
+            .into_iter()
+            .find(|t| enum_.is_none_or(|e| t.enum_ == e))
+            .map(|t| t.name)
+    }
+
+    /// The enum with a type invariant whose variant `name` (or a name it stands for) was imported here.
+    fn variant_of(&self, name: &'a str) -> Option<&'a str> {
+        std::iter::once(name)
+            .chain(
+                self.idx
+                    .aliases
+                    .get(&(self.f.crate_index, name))
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
+            .find_map(|n| self.variants.get(n).copied())
+    }
+
+    /// The type a construction path builds, if it is one with a type invariant: a struct by the last segment, an
+    /// imported variant by its one segment, an enum by the segment before a capitalized variant.
+    fn built(&self, path: &'a str, func: Option<&'a FnInfo>) -> Option<&'a str> {
+        let segs: Vec<&'a str> = path.split("::").collect();
+        let n = segs.len();
+        let last = *segs.last()?;
+        if let Some(t) = Self::unself(last, func).and_then(|s| self.inv_of(s, Some(false))) {
+            return Some(t);
+        }
+        if n == 1 {
+            return self.variant_of(last);
+        }
+        if !last.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        Self::unself(segs[n - 2], func).and_then(|s| self.inv_of(s, Some(true)))
+    }
+
+    /// The type with a type invariant an identifier names, if any (a type, a name for one, `Self`, a variant).
+    fn mentioned(&self, ident: &'a str, func: Option<&'a FnInfo>) -> Option<&'a str> {
+        Self::unself(ident, func)
+            .and_then(|s| self.inv_of(s, None))
+            .or_else(|| self.variant_of(ident))
+    }
+
+    /// Is the site at `at`, written inside `verus!` or not, unchecked: outside `verus!`, or in (or nested in) a
+    /// function Verus does not check?
+    fn unchecked(&self, in_verus: bool, at: (u32, u32), unchecked_attrs: &[String]) -> bool {
+        !in_verus
+            || self.f.fns.iter().any(|g| {
+                g.body_span.is_some_and(|(a, b)| a <= at && at <= b)
+                    && g.attrs.iter().any(|x| unchecked_attrs.contains(x))
+            })
+    }
 }
 
 impl Rule {
-    /// Every type with a type invariant, over the whole workspace; for each, whether it is an enum.
-    fn types<'a>(&self, ctx: &WorkspaceCtx<'a>) -> BTreeMap<InvType<'a>, bool> {
-        let mut inv: BTreeSet<InvType<'a>> = BTreeSet::new();
-        let mut enums: BTreeSet<InvType<'a>> = BTreeSet::new();
+    /// The types with a type invariant and the names that stand for others, over the whole workspace.
+    fn index<'a>(&self, ctx: &WorkspaceCtx<'a>) -> Index<'a> {
         let ws = ctx.ws;
+        let mut decl: BTreeMap<Key<'a>, (&'a str, &'a TypeDef)> = BTreeMap::new();
+        let mut inv: BTreeSet<Key<'a>> = BTreeSet::new();
+        let mut aliases: BTreeMap<Key<'a>, BTreeSet<&'a str>> = BTreeMap::new();
         for f in &ws.files {
+            let k = f.crate_index;
             for func in &f.fns {
                 if func.impl_trait.is_none()
                     && let Some(s) = &func.impl_self
@@ -127,75 +355,192 @@ impl Rule {
                         .iter()
                         .any(|a| self.0.type_invariant_attrs.contains(a))
                 {
-                    inv.insert((f.crate_index, s));
+                    inv.insert((k, s));
                 }
             }
-            for t in f.types.iter().filter(|t| t.kind == TypeKind::Enum) {
-                enums.insert((f.crate_index, &t.name));
+            for t in f.types.iter().filter(|t| t.kind != TypeKind::Alias) {
+                decl.entry((k, &t.name)).or_insert((&f.path, t));
+            }
+            for r in &f.use_renames {
+                aliases.entry((k, &r.rename)).or_default().insert(&r.name);
+            }
+            for a in &f.type_aliases {
+                aliases
+                    .entry((k, &a.name))
+                    .or_default()
+                    .extend(a.target_idents.iter().map(String::as_str));
             }
         }
-        inv.into_iter().map(|k| (k, enums.contains(&k))).collect()
+        let invs = inv
+            .into_iter()
+            .map(|(k, name)| {
+                let d = decl.get(&(k, name));
+                let t = Inv {
+                    name,
+                    enum_: d.is_some_and(|(_, t)| t.kind == TypeKind::Enum),
+                    file: d.map_or("", |(p, _)| p),
+                    def: d.map(|(_, t)| *t),
+                };
+                ((k, name), t)
+            })
+            .collect();
+        Index { invs, aliases }
     }
 
-    /// The unchecked constructions of a type with a type invariant in `f`.
-    fn sites<'a>(&self, f: &'a ParsedFile, types: &BTreeMap<InvType<'a>, bool>) -> Vec<Site<'a>> {
-        // Local names that stand for another type: `use a::T as U` and `type U = .. T ..`.
-        let mut names: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for r in &f.use_renames {
-            names.entry(&r.rename).or_default().push(&r.name);
-        }
-        for a in &f.type_aliases {
-            names
-                .entry(&a.name)
-                .or_default()
-                .extend(a.target_idents.iter().map(String::as_str));
-        }
-        let lookup = |name: &'a str, enum_: bool| -> Option<&'a str> {
-            std::iter::once(name)
-                .chain(names.get(name).into_iter().flatten().copied())
-                .find_map(|n| {
-                    types
-                        .get_key_value(&(f.crate_index, n))
-                        .filter(|(_, e)| **e == enum_)
-                        .map(|((_, t), _)| *t)
-                })
-        };
+    /// The findings of one file, each with the function it is in.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass per kind of finding, each a few lines"
+    )]
+    fn sites<'a>(&self, f: &'a ParsedFile, idx: &Index<'a>) -> Vec<Site> {
+        let k = f.crate_index;
         let mut out = Vec::new();
-        for c in &f.constructions {
-            let func = enclosing(f, (c.line, c.col));
-            let checked = c.in_verus
-                && !func.is_some_and(|g| {
-                    g.attrs
-                        .iter()
-                        .any(|a| self.0.unchecked_fn_attrs.contains(a))
-                });
-            if checked {
+        let mut variants: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+        let mut cx = FileCtx {
+            idx,
+            f,
+            variants: BTreeMap::new(),
+        };
+        for u in &f.use_paths {
+            let segs: Vec<&'a str> = u.path.split("::").collect();
+            let n = segs.len();
+            if n < 2 {
                 continue;
             }
-            let segs: Vec<&'a str> = c.path.split("::").collect();
-            let resolve = |s: &'a str| -> Option<&'a str> {
-                if s == "Self" {
-                    func.and_then(|g| g.impl_self.as_deref())
-                } else {
-                    Some(s)
-                }
+            let Some(e) = cx.inv_of(segs[n - 2], Some(true)) else {
+                continue;
             };
+            if segs[n - 1] == "*" {
+                out.push(Site {
+                    item: String::new(),
+                    line: u.line,
+                    col: u.col,
+                    what: format!(
+                        "`use {}` imports the variants of `{e}` (which has a type invariant) by glob, which hides \
+                         their constructions from this rule",
+                        u.path
+                    ),
+                    in_code: false,
+                    help: GLOB_HELP,
+                });
+            } else if segs[n - 1].starts_with(|c: char| c.is_ascii_uppercase()) {
+                variants.insert(segs[n - 1], e);
+            }
+        }
+        cx.variants = variants;
+        let unchecked = &self.0.unchecked_fn_attrs;
+        // Constructions: struct expressions and capitalized paths, and every path inside macro arguments; plus
+        // lowercase paths (a lowercase name for a type), which only `expr_paths` holds.
+        let lower = f.expr_paths.iter().filter(|p| {
+            let segs: Vec<&str> = p.path.split("::").collect();
             let n = segs.len();
-            // A struct: the last segment names it. An enum: the one before a capitalized variant.
-            let as_struct = segs
-                .last()
-                .copied()
-                .and_then(resolve)
-                .and_then(|s| lookup(s, false));
-            let as_enum = (n >= 2 && segs[n - 1].starts_with(|ch: char| ch.is_ascii_uppercase()))
-                .then(|| resolve(segs[n - 2]))
-                .flatten()
-                .and_then(|s| lookup(s, true));
-            if let Some(ty) = as_struct.or(as_enum) {
+            !(segs.last().is_some_and(|s| typeish(s)) || (n >= 2 && typeish(segs[n - 2])))
+        });
+        let paths = f
+            .constructions
+            .iter()
+            .map(|c| (c.path.as_str(), c.in_verus, c.line, c.col))
+            .chain(lower.map(|p| (p.path.as_str(), p.in_verus, p.line, p.col)));
+        for (path, in_verus, line, col) in paths {
+            if !cx.unchecked(in_verus, (line, col), unchecked) {
+                continue;
+            }
+            let func = enclosing(f, (line, col));
+            if let Some(ty) = cx.built(path, func) {
                 out.push(Site {
                     item: item_key(func),
-                    ty,
-                    c,
+                    line,
+                    col,
+                    what: format!("`{ty}` has a type invariant and is built"),
+                    in_code: true,
+                    help: BUILT_HELP,
+                });
+            }
+        }
+        // Field writes, in the module of a struct with a type invariant or below it.
+        let structs: Vec<(&Inv<'a>, BTreeSet<String>)> = idx
+            .invs
+            .iter()
+            .filter(|((kk, _), t)| *kk == k && !t.enum_ && t.sees_fields(&f.path))
+            .map(|(_, t)| (t, t.fields()))
+            .collect();
+        for u in &f.field_uses {
+            if structs.is_empty() || !cx.unchecked(u.in_verus, (u.line, u.col), unchecked) {
+                continue;
+            }
+            let how = match &u.how {
+                FieldUse::Method(m) if self.0.read_methods.contains(m) => continue,
+                FieldUse::Method(m) => format!("the receiver of `.{m}()`"),
+                FieldUse::Assign => "assigned".to_string(),
+                FieldUse::MutRef => "borrowed `&mut`".to_string(),
+            };
+            let hit = structs.iter().find_map(|(t, names)| {
+                u.fields
+                    .iter()
+                    .find(|x| {
+                        names.contains(*x)
+                            && (u.on_self || !x.starts_with(|c: char| c.is_ascii_digit()))
+                    })
+                    .map(|x| (t.name, x))
+            });
+            if let Some((ty, field)) = hit {
+                let func = enclosing(f, (u.line, u.col));
+                out.push(Site {
+                    item: item_key(func),
+                    line: u.line,
+                    col: u.col,
+                    what: format!(
+                        "field `{field}` of `{ty}` (which has a type invariant) is {how}"
+                    ),
+                    in_code: true,
+                    help: FIELD_HELP,
+                });
+            }
+        }
+        // Macros the rule cannot read that name a type with a type invariant.
+        for m in &f.unparsed_macros {
+            if !cx.unchecked(m.in_verus, (m.line, m.col), unchecked) {
+                continue;
+            }
+            let func = enclosing(f, (m.line, m.col));
+            if let Some(ty) = m.idents.iter().find_map(|i| cx.mentioned(i, func)) {
+                out.push(Site {
+                    item: item_key(func),
+                    line: m.line,
+                    col: m.col,
+                    what: format!(
+                        "macro `{}!` names `{ty}` (which has a type invariant) in arguments this rule cannot read",
+                        m.name
+                    ),
+                    in_code: true,
+                    help: MACRO_HELP,
+                });
+            }
+        }
+        // Derives that build the type unchecked.
+        for t in &f.types {
+            if idx
+                .invs
+                .get(&(k, t.name.as_str()))
+                .is_none_or(|i| i.file != f.path)
+            {
+                continue;
+            }
+            for d in t
+                .derives
+                .iter()
+                .filter(|d| self.0.forbid_derives.contains(&d.name))
+            {
+                out.push(Site {
+                    item: String::new(),
+                    line: d.line,
+                    col: d.col,
+                    what: format!(
+                        "`{}` has a type invariant and derives `{}`, which builds it without the invariant",
+                        t.name, d.name
+                    ),
+                    in_code: false,
+                    help: DERIVE_HELP,
                 });
             }
         }
@@ -213,15 +558,13 @@ impl AstRule for Rule {
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let types = self.types(ctx);
-        if types.is_empty() {
+        let idx = self.index(ctx);
+        if idx.invs.is_empty() {
             return;
         }
-        let help = "build it inside `verus!` in a function Verus checks (a constructor whose ensures the invariant \
-                    holds), so Verus proves the invariant at the construction";
         for f in ctx.files() {
-            let sites = self.sites(f, &types);
-            let mut by_item: BTreeMap<&str, Vec<&Site<'_>>> = BTreeMap::new();
+            let sites = self.sites(f, &idx);
+            let mut by_item: BTreeMap<&str, Vec<&Site>> = BTreeMap::new();
             for s in &sites {
                 by_item.entry(&s.item).or_default().push(s);
             }
@@ -234,7 +577,7 @@ impl AstRule for Rule {
                             1,
                             1,
                             format!(
-                                "allow entry `{}` allows {} unchecked construction(s), but the function holds {n}",
+                                "allow entry `{}` allows {} finding(s), but the function holds {n}",
                                 a.item, a.count
                             ),
                         )
@@ -265,7 +608,7 @@ impl AstRule for Rule {
                     String::new()
                 } else {
                     format!(
-                        " ({} such constructions{at}, its allow entry allows {allowed})",
+                        " ({} such findings{at}, its allow entry allows {allowed})",
                         list.len()
                     )
                 };
@@ -273,21 +616,21 @@ impl AstRule for Rule {
                     out.push(
                         Diagnostic::at(
                             &f.path,
-                            s.c.line,
-                            s.c.col,
-                            format!(
-                                "`{}` has a type invariant and is built{at} where Verus does not check it{over}",
-                                s.ty
-                            ),
+                            s.line,
+                            s.col,
+                            if s.in_code {
+                                format!("{}{at} where Verus does not check it{over}", s.what)
+                            } else {
+                                format!("{}{over}", s.what)
+                            },
                         )
-                        .help(help),
+                        .help(s.help),
                     );
                 }
             }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use crate::check_snippet;
@@ -440,5 +783,179 @@ mod tests {
         let m = run_with(&cfg, &[(FILE, TYPE)]);
         assert_eq!(m.len(), 1, "{m:?}");
         assert!(m[0].contains("but the function holds 0"), "{m:?}");
+    }
+
+    /// Two types with a type invariant, a tuple struct and an enum, beside `TYPE`'s `Table`.
+    const MORE: &str = "verus! {\n\
+        pub struct Pos(u64);\n\
+        impl Pos { #[verifier::type_invariant] spec fn inv(self) -> bool { self.0 > 0 } }\n\
+        pub enum Kind { Leaf(u64), Empty }\n\
+        impl Kind { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n\
+        }\n";
+
+    fn run_more(extra: &str) -> Vec<String> {
+        run(&format!("{TYPE}{MORE}{extra}"))
+    }
+
+    #[test]
+    fn semicolon_macro_arguments_are_read() {
+        let m = run_more("fn a() -> Vec<Pos> { vec![Pos(0); 3] }\n");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(
+            m[0].contains("`Pos` has a type invariant and is built in `a`"),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_macro_naming_the_type_fails_closed() {
+        let m = run_more(
+            "macro_rules! forge { () => { Table { n: 0 } } }\n\
+             macro_rules! plain { () => { 1 } }\n\
+             fn b() -> u64 { plain!() }\n",
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(
+            m[0].contains("macro `macro_rules!` names `Table`") && m[0].contains("cannot read"),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_macro_judges_its_scrutinee_and_guard_not_its_pattern() {
+        let m = run_more(
+            "fn c(x: Option<Pos>) -> bool { matches!(x, Some(Pos(_))) }\n\
+             fn d(x: u64) -> bool { matches!(x, 1 if Some(Pos(0)).is_some()) }\n",
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].contains("in `d`"), "{m:?}");
+    }
+
+    #[test]
+    fn crate_wide_aliases_are_resolved() {
+        let parent = format!("{TYPE}pub(crate) type A = Table;\nmod child;\n");
+        let child = "impl super::A { fn f() -> Self { Self { n: 0 } } }\n\
+                     fn g() -> super::A { super::A { n: 0 } }\n";
+        let files = [
+            ("engine/src/lib.rs", parent.as_str()),
+            ("engine/src/child.rs", child),
+        ];
+        let m = run_with("", &files);
+        assert_eq!(m.len(), 2, "{m:#?}");
+        assert!(
+            m.iter().all(|x| x.starts_with("engine/src/child.rs")),
+            "{m:#?}"
+        );
+    }
+
+    #[test]
+    fn lowercase_renames_and_imported_variants_are_resolved() {
+        let m = run_more(
+            "use self::Pos as pos;\n\
+             use self::Kind::Leaf;\n\
+             fn e() -> Pos { pos(0) }\n\
+             fn f() -> Kind { Leaf(0) }\n",
+        );
+        assert_eq!(m.len(), 2, "{m:#?}");
+        assert!(
+            m.iter()
+                .any(|x| x.contains("`Pos`") && x.contains("in `e`")),
+            "{m:#?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("`Kind`") && x.contains("in `f`")),
+            "{m:#?}"
+        );
+    }
+
+    #[test]
+    fn a_glob_import_of_the_variants_is_refused() {
+        let m = run_more("use self::Kind::*;\n");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].contains("imports the variants of `Kind`"), "{m:?}");
+    }
+
+    #[test]
+    fn a_function_nested_in_an_external_body_is_unchecked() {
+        let src = format!(
+            "{TYPE}verus! {{\n#[verifier::external_body]\npub fn outer() -> u64 {{\n    fn inner() -> Table {{ Table {{ n: 0 }} }}\n    0\n}}\n}}\n"
+        );
+        let m = run(&src);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].contains("in `inner`"), "{m:?}");
+    }
+
+    #[test]
+    fn a_default_or_deserialize_derive_is_refused() {
+        let src = "verus! {\n#[derive(Default, Clone, Deserialize)]\npub struct Table { n: u64 }\n\
+                   impl Table { #[verifier::type_invariant] spec fn inv(self) -> bool { self.n > 0 } }\n}\n";
+        let m = run(src);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m.iter().any(|x| x.contains("derives `Default`")), "{m:?}");
+        assert!(
+            m.iter().any(|x| x.contains("derives `Deserialize`")),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn plain_rust_field_writes_are_refused_and_reads_pass() {
+        let src = "verus! {\n\
+            pub struct Log { n: u64, out: Vec<u64>, text: String }\n\
+            impl Log { #[verifier::type_invariant] spec fn inv(self) -> bool { self.n > 0 } }\n\
+            }\n\
+            impl Log {\n\
+                fn set(&mut self) { self.n = 0; }\n\
+                fn bump(&mut self) { self.n += 1; }\n\
+                fn lend(&mut self) -> &mut u64 { &mut self.n }\n\
+                fn clear(&mut self) { self.out.clear(); }\n\
+                fn swap(x: &mut Log) -> u64 { std::mem::replace(&mut x.n, 0) }\n\
+                fn note(&mut self) { let _ = write!(self.text, \"x\"); }\n\
+                fn read(&self) -> usize { self.out.len() + self.out.iter().count() }\n\
+            }\n";
+        let m = run(src);
+        assert_eq!(m.len(), 6, "{m:#?}");
+        for (item, how) in [
+            ("Log::set", "is assigned"),
+            ("Log::bump", "is assigned"),
+            ("Log::lend", "borrowed `&mut`"),
+            ("Log::clear", "the receiver of `.clear()`"),
+            ("Log::swap", "borrowed `&mut`"),
+            ("Log::note", "the receiver of `.write_fmt()`"),
+        ] {
+            assert!(
+                m.iter().any(|x| x.contains(item) && x.contains(how)),
+                "{item}: {m:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_writes_outside_the_module_or_on_other_tuples_pass() {
+        // Another module (not below the type's) and a positional field of a value that is not `self`.
+        let other = "pub struct Other { n: u64 }\nfn z(o: &mut Other) { o.n = 0; }\n";
+        let files = [
+            ("engine/src/table.rs", TYPE),
+            ("engine/src/other.rs", other),
+        ];
+        let m = run_with("", &files);
+        assert!(m.is_empty(), "{m:?}");
+        let m = run_more(
+            "fn y(mut p: (u64, u64)) -> u64 { p.0 = 1; p.0 }\nimpl Pos { fn w(&mut self) { self.0 = 0; } }\n",
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(
+            m[0].contains("field `0` of `Pos`") && m[0].contains("Pos::w"),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn configured_read_methods_pass() {
+        let src = format!("{TYPE}impl Table {{ fn show(&self) -> u64 {{ self.n.offset() }} }}\n");
+        assert_eq!(run(&src).len(), 1);
+        let m = run_with("read_methods = [\"offset\"]", &[(FILE, &src)]);
+        assert!(m.is_empty(), "{m:?}");
     }
 }
