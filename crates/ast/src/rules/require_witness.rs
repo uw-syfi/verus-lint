@@ -29,8 +29,9 @@
 //!   counts an `assumed` name as an open hole until it closes.
 //! * `trusted` (default none) with `trusted_ledger = { path, columns }`: premises the witness may require like
 //!   `assumed` ones, that are permanent trusted facts rather than open holes (the real exponential's, which no
-//!   verifier can define). Each must be a row of the trust ledger: a backticked span, `()` or arguments dropped, in
-//!   one of `columns` of a table in the markdown file or directory `path`. A `trusted` name the ledger does not hold,
+//!   verifier can define). Each must be a row of the trust ledger: the leading name of a row, the first backticked
+//!   span of its cell in one of `columns` (`()` or arguments dropped), in a table of the markdown file or directory
+//!   `path`. A name mentioned later in a cell (`` `exp_facts()` (read by `hole_x`) ``) is not a row. A `trusted` name the ledger does not hold,
 //!   or one also in `assumed`, is a finding.
 //! * Its `ensures` states each premise as a top-level conjunct: a call `p(..)` (any path, any
 //!   turbofish) for every conjunct of the theorem's `requires` and every name in `premises`.
@@ -627,7 +628,7 @@ impl Rule {
                 ledger
                     .rows_with(&[c.as_str()])
                     .into_iter()
-                    .flat_map(move |r| crate::ledger::backticked(r.cell(c)))
+                    .filter_map(move |r| crate::ledger::backticked(r.cell(c)).into_iter().next())
             })
             .map(|n| n.split('(').next().unwrap_or(&n).trim().to_string())
             .collect();
@@ -1106,6 +1107,31 @@ mod tests {
                 &files
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn a_name_mentioned_after_a_rows_leading_name_is_not_a_row() {
+        let ledger = "| Premise | What it assumes |\n| --- | --- |\n| `exp_facts()` (read by `hole_land`) | laws |\n";
+        let theorem =
+            "pub proof fn served(sd: Deploy)\n    requires hole_land(), deploy_ok(sd),\n{}\n";
+        let w = format!(
+            "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires hole_land(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
+        );
+        let cfg = format!(
+            "{CFG}\ntrusted = [\"hole_land\"]\ntrusted_ledger = {{ path = \"docs/trust.md\", columns = [\"Premise\"] }}"
+        );
+        let d = check_snippet(
+            "require_witness",
+            &cfg,
+            &[("a/src/lib.rs", w.as_str()), ("docs/trust.md", ledger)],
+        )
+        .unwrap();
+        assert!(
+            d.iter().any(|x| x
+                .message
+                .contains("trusted premise `hole_land` is named by no row")),
+            "{d:#?}"
         );
     }
 }

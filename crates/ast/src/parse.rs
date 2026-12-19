@@ -324,7 +324,8 @@ pub struct UnparsedMacroInfo {
     pub name: String,
     /// Every identifier in its arguments, sorted and deduplicated.
     pub idents: Vec<String>,
-    /// The identifiers right after a `.` (field names, as in `$s.n = 0`), sorted and deduplicated.
+    /// What follows a `.` (field names as in `$s.n = 0`, numbers as in `$s.0`, and `$` as in `$s.$f`), sorted and
+    /// deduplicated.
     pub dotted: Vec<String>,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
@@ -1496,9 +1497,11 @@ const fn is_compound_assign(op: &verus_syn::BinOp) -> bool {
     )
 }
 
-/// Every identifier in a token stream, groups included, and those right after a `.`.
+/// Every identifier in a token stream, groups included, and what follows a `.`: an identifier, a number (a
+/// positional field), or `$` (a field a macro argument names, as in `$s.$f`).
 fn stream_idents(ts: TokenStream, out: &mut Vec<String>, dotted: &mut Vec<String>) {
-    let mut after_dot = false;
+    // A `.` is a field access unless it is part of `..` (a range), whose second dot ends it.
+    let (mut after_dot, mut prev_dot) = (false, false);
     for t in ts {
         let dot = matches!(&t, TokenTree::Punct(p) if p.as_char() == '.');
         match t {
@@ -1509,9 +1512,12 @@ fn stream_idents(ts: TokenStream, out: &mut Vec<String>, dotted: &mut Vec<String
                 out.push(i.to_string());
             }
             TokenTree::Group(g) => stream_idents(g.stream(), out, dotted),
+            TokenTree::Punct(p) if after_dot && p.as_char() == '$' => dotted.push("$".to_string()),
+            TokenTree::Literal(l) if after_dot => dotted.push(l.to_string()),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
-        after_dot = dot;
+        after_dot = dot && !prev_dot;
+        prev_dot = dot;
     }
 }
 

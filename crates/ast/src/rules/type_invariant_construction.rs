@@ -23,11 +23,13 @@
 //!   (`.0`) counts on `self` and on a parameter whose type names `T`;
 //! * **a pattern that binds into it**, in the same places: a `ref mut` binding of a place through one of its fields
 //!   (`let ref mut r = self.n;`, `if let Some(ref mut x) = self.opt`), or a struct, tuple-struct or variant pattern
-//!   naming `T` (or `Self`) that binds a field, matched against `self` in a `&mut self` method, a `&mut` borrow or a
+//!   naming `T` (or `Self`) that binds a field, matched against `self` in a `&mut self` method (`&'a mut self`
+//!   too), a `&mut` borrow or a
 //!   `&mut` parameter, or binding by `ref mut` (`let T { decls, .. } = self;`, `match self { T::V(n) => .. }`);
 //! * **a macro the rule cannot read**: a macro call whose arguments are not comma- or `;`-separated expressions (a
 //!   `macro_rules!` body, a macro with its own syntax) and that names `T`, one of its names, or `Self` inside
-//!   `impl T`; or, in `T`'s module or below, `Self` or a field of `T` after a `.`. A `macro_rules!` body is judged
+//!   `impl T`; or, in `T`'s module or below, `Self`, a field of `T` after a `.` (positional ones too), or a field
+//!   a macro argument names (`$s.$f`). A `macro_rules!` body is judged
 //!   even inside `verus!`, since it expands elsewhere. Readable macro arguments are judged like other code; a
 //!   pattern-taking macro's (`matches!`) scrutinee and guard are, its pattern builds nothing;
 //! * **a derive of one of `forbid_derives`** (default `Default`, `Deserialize`) on `T`, also inside a `cfg_attr`:
@@ -248,13 +250,26 @@ fn item_key(func: Option<&FnInfo>) -> String {
 
 /// A `&mut` reference type, written without spaces (`&mutT`, `&'amutT`).
 fn is_mut_ref(ty: &str) -> bool {
+    // With spaces gone a lifetime runs into `mut` (`&'amutT`): the lifetime is the identifier before the first `mut`.
     ty.strip_prefix("&'").map_or_else(
         || ty.starts_with("&mut"),
         |rest| {
-            rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
-                .starts_with("mut")
+            rest.find("mut").is_some_and(|i| {
+                i > 0 && rest[..i].chars().all(|c| c.is_alphanumeric() || c == '_')
+            })
         },
     )
+}
+
+/// A `&mut self` receiver in a signature written without spaces: `&mutself`, `&'amutself`, `self:&mutSelf`,
+/// `self:&'amutSelf` (an owned `mut self` is not one).
+fn mut_self_receiver(sig: &str) -> bool {
+    sig.match_indices("mutself").any(|(i, _)| {
+        let before = sig[..i].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+        before.ends_with('&') || before.ends_with("&'")
+    }) || sig
+        .match_indices("self:")
+        .any(|(i, _)| is_mut_ref(&sig[i + 5..]))
 }
 
 /// Capitalized, or `Self`: how a type or variant name is spelled.
@@ -381,11 +396,7 @@ impl<'a> FileCtx<'a, '_> {
     /// Can a pattern matched against `s` in `func` bind into a live value by default binding modes: `self` in a
     /// `&mut self` method, a `&mut` borrow, or a `&mut` parameter (dereferenced or not)?
     fn writable(&self, s: &Scrutinee, func: Option<&'a FnInfo>) -> bool {
-        let mut_self = || {
-            func.is_some_and(|g| {
-                g.signature.contains("&mutself") || g.signature.contains("self:&mut")
-            })
-        };
+        let mut_self = || func.is_some_and(|g| mut_self_receiver(&g.signature));
         match s {
             Scrutinee::MutRef => true,
             Scrutinee::SelfValue => mut_self(),
@@ -663,7 +674,18 @@ impl Rule {
                         .map(|d| format!("names field `{d}` of `{}`", t.name))
                 })
             };
-            if let Some(why) = named.or_else(selfish).or_else(field) {
+            let any_field = || {
+                m.dotted
+                    .iter()
+                    .any(|d| d == "$")
+                    .then(|| {
+                        structs.first().map(|(t, _)| {
+                            format!("reaches a field a macro argument names (`.$f`) in the module of `{}`", t.name)
+                        })
+                    })
+                    .flatten()
+            };
+            if let Some(why) = named.or_else(selfish).or_else(field).or_else(any_field) {
                 out.push(Site {
                     item: item_key(func),
                     line: m.line,
@@ -1257,5 +1279,53 @@ mod tests {
         );
         assert_eq!(m.len(), 1, "{m:?}");
         assert!(m[0].contains("the receiver of `.into_iter()`"), "{m:?}");
+    }
+
+    #[test]
+    fn generic_field_macros_and_lifetime_receivers_are_refused() {
+        let m = run_more(
+            "macro_rules! set { ($s:expr, $f:ident, $v:expr) => { $s.$f = $v } }\n\
+             macro_rules! zero0 { ($s:expr) => { $s.0 = 0 } }\n\
+             macro_rules! span { ($n:expr) => { for i in 0..$n { let _ = i; } } }\n\
+             impl Table { fn r<'a>(&'a mut self) { let Table { n } = self; *n = 0; } }\n\
+             impl Table { fn s(&'a self) -> u64 { let Table { n } = self; *n } }\n",
+        );
+        assert_eq!(m.len(), 3, "{m:#?}");
+        assert!(
+            m.iter()
+                .any(|x| x.contains("macro `macro_rules!` reaches a field a macro argument names")),
+            "{m:#?}"
+        );
+        assert!(
+            m.iter().any(|x| x.contains("names field `0` of `Pos`")),
+            "{m:#?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("destructured from a mutable place") && x.contains("Table::r")),
+            "{m:#?}"
+        );
+    }
+
+    #[test]
+    fn mut_self_receivers_are_read_from_the_signature() {
+        use super::mut_self_receiver;
+        for s in [
+            "fnf(&mutself)",
+            "fnf<'a>(&'amutself)",
+            "fnf(self:&mutSelf)",
+            "fnf(self:&'amutSelf,x:u8)",
+        ] {
+            assert!(mut_self_receiver(s), "{s}");
+        }
+        for s in [
+            "fnf(&self)",
+            "fnf(mutself)",
+            "fnf(self)",
+            "fnf(&'aself)",
+            "fnf(self:&Self)",
+        ] {
+            assert!(!mut_self_receiver(s), "{s}");
+        }
     }
 }
