@@ -55,7 +55,9 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::{FieldUse, FnInfo, ParsedFile, PatternBindInfo, Scrutinee, TypeDef, TypeKind};
+use crate::parse::{
+    FieldUse, FnInfo, ParsedFile, PatternBindInfo, Scrutinee, SiteKind, TypeDef, TypeKind,
+};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
@@ -244,6 +246,17 @@ fn item_key(func: Option<&FnInfo>) -> String {
     })
 }
 
+/// A `&mut` reference type, written without spaces (`&mutT`, `&'amutT`).
+fn is_mut_ref(ty: &str) -> bool {
+    ty.strip_prefix("&'").map_or_else(
+        || ty.starts_with("&mut"),
+        |rest| {
+            rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+                .starts_with("mut")
+        },
+    )
+}
+
 /// Capitalized, or `Self`: how a type or variant name is spelled.
 fn typeish(s: &str) -> bool {
     s == "Self" || s.starts_with(|c: char| c.is_ascii_uppercase())
@@ -339,14 +352,29 @@ impl<'a> FileCtx<'a, '_> {
     /// Does parameter `name` of `func` have a type that names `ty` (or a name for it)? With `mut_ref`, only a
     /// `&mut` one counts.
     fn param_names(&self, func: Option<&'a FnInfo>, name: &str, ty: &str, mut_ref: bool) -> bool {
-        func.into_iter()
-            .flat_map(|g| &g.params)
-            .filter(|p| p.name.as_deref() == Some(name) && (!mut_ref || p.ty.starts_with("&mut")))
-            .any(|p| {
-                ty.is_empty()
-                    || p.ty
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .any(|w| !w.is_empty() && self.inv_of(w, None) == Some(ty))
+        let Some(g) = func else {
+            return false;
+        };
+        let typed = g
+            .params
+            .iter()
+            .any(|p| p.name.as_deref() == Some(name) && (!mut_ref || is_mut_ref(&p.ty)));
+        if !typed {
+            return false;
+        }
+        // The parameter's written type and every type inside it (`&mut Pos`, `Pos`): one names `ty` by its last
+        // segment, generic arguments dropped.
+        ty.is_empty()
+            || self.f.type_sites.iter().any(|t| {
+                t.kind == SiteKind::Param
+                    && t.owner == g.name
+                    && t.name.as_deref() == Some(name)
+                    && (g.line..=g.params_end.0).contains(&t.line)
+                    && t.nodes.iter().any(|n| {
+                        let head = n.split('<').next().unwrap_or(n);
+                        let last = head.rsplit("::").next().unwrap_or(head);
+                        self.inv_of(last, None) == Some(ty)
+                    })
             })
     }
 
@@ -386,7 +414,6 @@ impl Rule {
     /// binding of a place through one of its fields, or a destructuring of it (or of a variant) by name from a
     /// mutable place or with a `ref mut` binding. `structs` are the struct types whose fields this file sees.
     fn bind_finding<'a>(
-        &self,
         cx: &FileCtx<'a, '_>,
         structs: &[(&Inv<'a>, BTreeSet<String>)],
         b: &'a PatternBindInfo,
@@ -517,7 +544,7 @@ impl Rule {
         let unchecked = &self.0.unchecked_fn_attrs;
         // Constructions: struct expressions and capitalized paths, and every path inside macro arguments; plus
         // lowercase paths (a lowercase name for a type), which only `expr_paths` holds.
-        let lower = f.expr_paths.iter().filter(|p| {
+        let lower = f.expr_paths.iter().filter(|p| !p.in_pattern).filter(|p| {
             let segs: Vec<&str> = p.path.split("::").collect();
             let n = segs.len();
             !(segs.last().is_some_and(|s| typeish(s)) || (n >= 2 && typeish(segs[n - 2])))
@@ -593,7 +620,7 @@ impl Rule {
             if !cx.unchecked(b.in_verus, (b.line, b.col), unchecked) {
                 continue;
             }
-            if let Some(what) = self.bind_finding(&cx, &structs, b) {
+            if let Some(what) = Self::bind_finding(&cx, &structs, b) {
                 let func = enclosing(f, (b.line, b.col));
                 out.push(Site {
                     item: item_key(func),

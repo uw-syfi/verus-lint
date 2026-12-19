@@ -182,6 +182,8 @@ pub struct ExprPathInfo {
     pub generic_args: Vec<TypeTree>,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
+    /// A path pattern (`E::V =>`, which syntax trees spell as a path expression), not an expression.
+    pub in_pattern: bool,
     /// Line.
     pub line: u32,
     /// Column.
@@ -1716,7 +1718,11 @@ fn macro_facts(m: &verus_syn::Macro, in_verus: bool, out: &mut MacroFacts) {
             in_verus,
         ));
     }
-    let mut f = MacroArgFinder { in_verus, out };
+    let mut f = MacroArgFinder {
+        in_verus,
+        in_pat: false,
+        out,
+    };
     for a in &args {
         f.visit_expr(a);
     }
@@ -1733,6 +1739,8 @@ struct MacroFacts {
 /// Visits a macro call's argument expressions ([`macro_facts`]).
 struct MacroArgFinder<'a> {
     in_verus: bool,
+    /// Inside a pattern: a path there matches a value, it builds none.
+    in_pat: bool,
     out: &'a mut MacroFacts,
 }
 
@@ -1743,12 +1751,18 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
     }
 
     fn visit_expr_path(&mut self, e: &'ast verus_syn::ExprPath) {
-        if e.qself.is_none() {
+        if e.qself.is_none() && !self.in_pat {
             self.out
                 .ctors
                 .extend(path_construction(&e.path, self.in_verus, true));
         }
         visit::visit_expr_path(self, e);
+    }
+
+    fn visit_pat(&mut self, p: &'ast verus_syn::Pat) {
+        let was = std::mem::replace(&mut self.in_pat, true);
+        visit::visit_pat(self, p);
+        self.in_pat = was;
     }
 
     fn visit_expr_assign(&mut self, e: &'ast verus_syn::ExprAssign) {
@@ -2237,6 +2251,8 @@ fn path_attr(attrs: &[verus_syn::Attribute]) -> Option<String> {
 )]
 struct Collector {
     in_verus: bool,
+    /// Inside a pattern: a path there matches a value, it builds none.
+    in_pat: bool,
     out: ParsedFile,
     error: Option<String>,
     /// Enclosing `impl` (self type, trait).
@@ -3173,10 +3189,11 @@ impl<'ast> Visit<'ast> for Collector {
             path: segs.join("::"),
             generic_args,
             in_verus: self.in_verus,
+            in_pattern: self.in_pat,
             line,
             col,
         });
-        if e.qself.is_none() {
+        if e.qself.is_none() && !self.in_pat {
             self.out
                 .constructions
                 .extend(path_construction(&e.path, self.in_verus, false));
@@ -3217,6 +3234,12 @@ impl<'ast> Visit<'ast> for Collector {
                 .extend(pattern_bind(&l.pat, &init.expr, self.in_verus));
         }
         visit::visit_local(self, l);
+    }
+
+    fn visit_pat(&mut self, p: &'ast verus_syn::Pat) {
+        let was = std::mem::replace(&mut self.in_pat, true);
+        visit::visit_pat(self, p);
+        self.in_pat = was;
     }
 
     fn visit_expr_match(&mut self, e: &'ast verus_syn::ExprMatch) {
