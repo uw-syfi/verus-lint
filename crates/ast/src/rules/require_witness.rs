@@ -25,7 +25,13 @@
 //!   no proof can discharge but the release discloses (a fact about mathematics, such as the
 //!   exponential's, that the verifier cannot define). Each conjunct of the witness's `requires`
 //!   must then be a call to one of these names; any other `requires` conjunct, or a clause with a
-//!   top-level `==>` or `||`, is still a finding. An assumed name is not asked of the `ensures`.
+//!   top-level `==>` or `||`, is still a finding. An assumed name is not asked of the `ensures`. A project
+//!   counts an `assumed` name as an open hole until it closes.
+//! * `trusted` (default none) with `trusted_ledger = { path, columns }`: premises the witness may require like
+//!   `assumed` ones, that are permanent trusted facts rather than open holes (the real exponential's, which no
+//!   verifier can define). Each must be a row of the trust ledger: a backticked span, `()` or arguments dropped, in
+//!   one of `columns` of a table in the markdown file or directory `path`. A `trusted` name the ledger does not hold,
+//!   or one also in `assumed`, is a finding.
 //! * Its `ensures` states each premise as a top-level conjunct: a call `p(..)` (any path, any
 //!   turbofish) for every conjunct of the theorem's `requires` and every name in `premises`.
 //!   Conjuncts split at `,`, `&&` and `&&&`, through parentheses and into the body of an
@@ -56,6 +62,7 @@ use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, bail};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 
 /// Rule id.
 pub const ID: &str = "require_witness";
@@ -74,11 +81,22 @@ struct Params {
     #[serde(default)]
     assumed: Vec<String>,
     #[serde(default)]
+    trusted: Vec<String>,
+    trusted_ledger: Option<TrustedLedger>,
+    #[serde(default)]
     exec: bool,
     #[serde(default)]
     refuse_empty_seq: bool,
     #[serde(default)]
     empty_seq_ok: Vec<String>,
+}
+
+/// Where the `trusted` premises' rows are: a markdown file or directory, and the columns that name them.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedLedger {
+    path: String,
+    columns: Vec<String>,
 }
 
 struct Rule(Params);
@@ -91,6 +109,15 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
     if p.theorem.is_empty() || p.witness.is_empty() || p.distinct_from.is_empty() {
         bail!("rule `{ID}`: `theorem`, `witness` and `distinct_from` must be non-empty");
+    }
+    if !p.trusted.is_empty()
+        && p.trusted_ledger
+            .as_ref()
+            .is_none_or(|l| l.columns.is_empty())
+    {
+        bail!(
+            "rule `{ID}`: `trusted` needs `trusted_ledger = {{ path, columns }}`, the rows that name them"
+        );
     }
     Ok(Box::new(Rule(p)))
 }
@@ -386,7 +413,7 @@ impl Rule {
             );
         }
         names.extend(self.0.premises.iter().cloned());
-        names.retain(|n| !self.0.assumed.contains(n));
+        names.retain(|n| !self.0.assumed.contains(n) && !self.0.trusted.contains(n));
         names.sort();
         names.dedup();
         names
@@ -433,14 +460,22 @@ impl Rule {
         }
         if !w.requires.is_empty() {
             let (conj, opaque) = conjuncts(&w.requires);
+            let listed = |n: &str| self.0.assumed.iter().chain(&self.0.trusted).any(|a| a == n);
             let unlisted = conj
                 .iter()
-                .any(|c| !call_head(c).is_some_and(|(n, _)| self.0.assumed.iter().any(|a| a == n)));
+                .any(|c| !call_head(c).is_some_and(|(n, _)| listed(n)));
             if unlisted || !opaque.is_empty() {
-                let allowed = if self.0.assumed.is_empty() {
+                let mut lists = Vec::new();
+                if !self.0.assumed.is_empty() {
+                    lists.push(format!("`assumed` ({})", self.0.assumed.join(", ")));
+                }
+                if !self.0.trusted.is_empty() {
+                    lists.push(format!("`trusted` ({})", self.0.trusted.join(", ")));
+                }
+                let allowed = if lists.is_empty() {
                     String::new()
                 } else {
-                    format!(" but the rule's `assumed` ({})", self.0.assumed.join(", "))
+                    format!(" but the rule's {}", lists.join(" and "))
                 };
                 bad.push(format!(
                     "has requires `{}`: a witness assumes nothing{allowed}",
@@ -569,6 +604,49 @@ impl Rule {
             );
         }
     }
+
+    /// Each `trusted` name is a row of the trust ledger and not also `assumed`.
+    fn check_trusted(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let Some(l) = &self.0.trusted_ledger else {
+            return;
+        };
+        if self.0.trusted.is_empty() {
+            return;
+        }
+        let Some(ledger) = ctx.ledger(&l.path) else {
+            out.push(Diagnostic::workspace(format!(
+                "trust ledger `{}` (the rows of the `trusted` premises) is not in the workspace",
+                l.path
+            )));
+            return;
+        };
+        let rows: BTreeSet<String> = l
+            .columns
+            .iter()
+            .flat_map(|c| {
+                ledger
+                    .rows_with(&[c.as_str()])
+                    .into_iter()
+                    .flat_map(move |r| crate::ledger::backticked(r.cell(c)))
+            })
+            .map(|n| n.split('(').next().unwrap_or(&n).trim().to_string())
+            .collect();
+        for n in &self.0.trusted {
+            if self.0.assumed.contains(n) {
+                out.push(Diagnostic::workspace(format!(
+                    "premise `{n}` is both `assumed` (an open hole) and `trusted` (a permanent trusted fact)"
+                )).help("keep it in one list: `assumed` until it is proved, or `trusted` with its ledger row"));
+            }
+            if !rows.contains(n) {
+                out.push(Diagnostic::workspace(format!(
+                    "trusted premise `{n}` is named by no row of the trust ledger `{}` (columns {})",
+                    l.path,
+                    l.columns.join(", ")
+                )).help("a trusted premise needs its row in the trust ledger, reviewed like any trust change; until \
+                         then it is an `assumed` hole"));
+            }
+        }
+    }
 }
 
 impl AstRule for Rule {
@@ -581,6 +659,7 @@ impl AstRule for Rule {
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        self.check_trusted(ctx, out);
         let premises = match find(ctx, &self.0.theorem) {
             Ok((f, th)) => self.premises(f, th, out),
             Err(n) => {
@@ -978,5 +1057,55 @@ mod tests {
         let d = check_snippet("require_witness", CFG, &[("a/src/lib.rs", src)]).unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("has a top-level `==>`"), "{d:#?}");
+    }
+
+    #[test]
+    fn trusted_premises_need_a_ledger_row_and_are_not_holes() {
+        let ledger = "| Premise | What it assumes |\n| --- | --- |\n| `exp_facts()` | the exponential's laws |\n";
+        let theorem =
+            "pub proof fn served(sd: Deploy)\n    requires exp_facts(), deploy_ok(sd),\n{}\n";
+        let ok = format!(
+            "verus! {{\n{theorem}proof fn lemma_witness() -> (sd: Deploy)\n    requires exp_facts(),\n    ensures deploy_ok(sd), sd.rho != exact(),\n{{ mk() }}\n}}\n"
+        );
+        let cfg = format!(
+            "{CFG}\ntrusted = [\"exp_facts\"]\ntrusted_ledger = {{ path = \"docs/trust.md\", columns = [\"Premise\"] }}"
+        );
+        let files = [("a/src/lib.rs", ok.as_str()), ("docs/trust.md", ledger)];
+        let d = check_snippet("require_witness", &cfg, &files).unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // Negative control: a trusted name the ledger does not hold.
+        let cfg2 = cfg.replace(
+            "trusted = [\"exp_facts\"]",
+            "trusted = [\"exp_facts\", \"lowering_laws\"]",
+        );
+        let d = check_snippet("require_witness", &cfg2, &files).unwrap();
+        assert!(
+            d.iter().any(|x| x
+                .message
+                .contains("trusted premise `lowering_laws` is named by no row")),
+            "{d:#?}"
+        );
+        // A name in both lists is refused; a missing ledger file is refused.
+        let both = format!("{cfg}\nassumed = [\"exp_facts\"]");
+        let d = check_snippet("require_witness", &both, &files).unwrap();
+        assert!(
+            d.iter().any(|x| x.message.contains("both `assumed`")),
+            "{d:#?}"
+        );
+        let d = check_snippet("require_witness", &cfg, &files[..1]).unwrap();
+        assert!(
+            d.iter()
+                .any(|x| x.message.contains("is not in the workspace")),
+            "{d:#?}"
+        );
+        // `trusted` without a ledger is a configuration error.
+        assert!(
+            check_snippet(
+                "require_witness",
+                &format!("{CFG}\ntrusted = [\"exp_facts\"]"),
+                &files
+            )
+            .is_err()
+        );
     }
 }
