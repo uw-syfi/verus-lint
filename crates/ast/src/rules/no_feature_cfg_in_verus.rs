@@ -1358,9 +1358,10 @@ mod tests {
             "{d:#?}"
         );
         assert!(d[2].message.contains("`target_os`"), "{d:#?}");
+        let unjudged = check(src);
         assert!(
-            check(src).is_empty(),
-            "without `allow_cfgs` no cfg name is judged"
+            unjudged.is_empty(),
+            "without `allow_cfgs` no cfg name is judged: {unjudged:#?}"
         );
     }
 
@@ -1368,7 +1369,8 @@ mod tests {
     fn a_feature_spelled_by_a_macro_variable_is_not_judged() {
         let src = "verus! { fn f() {} }\nmacro_rules! m {\n    ($own:literal) => {\n        \
                    #[cfg(any(not(feature = \"mut-scoped\"), feature = $own))]\n        pub mod x;\n    };\n}\n";
-        assert!(check_files(OUTER, &[("a/src/lib.rs", src)]).is_empty());
+        let d = check_files(OUTER, &[("a/src/lib.rs", src)]);
+        assert!(d.is_empty(), "{d:#?}");
     }
 
     #[test]
