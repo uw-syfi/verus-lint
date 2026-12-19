@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.44
+
+- `no_feature_cfg_in_verus` closes the second review (the forks the outer check missed):
+  - a crate's default features (`[features] default`, with the features they turn on) are on in the checked run and
+    off in a build without default features: one named under `not(..)` is refused at every site even when allowed,
+    and one named inside a `verus!` body at all;
+  - in a file holding verified code, every `cfg`, `cfg_attr` and `cfg!` outside the `verus!` bodies is judged against
+    `outer_allow_features`; in the rest of a compilation unit holding verified code (a crate root's module tree; an
+    integration test or a binary is its own unit), so are those on `use`, `type`, `extern crate` and macro
+    invocation items (not `compile_error!`) and every one inside a `macro_rules!` body: a `use` swapped under a
+    feature makes a verified caller call another function;
+  - holding verified code is followed through nested modules, a module file's own `#![cfg]`, `#[path]`,
+    `cfg_attr(.., path = ..)` (every candidate file), `include!`, and a path-spelled `::vstd::prelude::verus!`;
+  - `allow_cfgs` (optional): every cfg name with no feature a judged predicate reads (`test`, a build script's custom
+    cfg) must match it;
+  - a `cfg_attr`'s predicate and the `cfg`s it applies are judged; its other attributes are not (`allow(..)` names no
+    feature).
+
 ## 0.8.43
 
 - `require_witness`: a `trusted` name matches only a ledger row's leading name (the first backticked span of its
