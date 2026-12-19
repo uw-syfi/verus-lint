@@ -193,7 +193,7 @@ struct Atom {
 }
 
 /// The atoms of the predicate `toks`, its polarity `negated` so far.
-fn pred_atoms<'a>(toks: &'a [Tok], negated: bool, out: &mut Vec<Atom>) {
+fn pred_atoms(toks: &[Tok], negated: bool, out: &mut Vec<Atom>) {
     let Some(first) = toks.first() else {
         return;
     };
@@ -230,7 +230,7 @@ struct Site<'a> {
 }
 
 /// The atoms and `path` values of a `cfg_attr`'s arguments `args` (a predicate, then attributes).
-fn cfg_attr_args<'a>(args: &'a [Tok], atoms: &mut Vec<Atom>, paths: &mut Vec<String>) {
+fn cfg_attr_args(args: &[Tok], atoms: &mut Vec<Atom>, paths: &mut Vec<String>) {
     let pieces = split_commas(args);
     let Some((pred, attrs)) = pieces.split_first() else {
         return;
@@ -585,7 +585,7 @@ impl<'a> Facts<'a> {
             }
             facts.direct.extend(more);
         }
-        facts.holds = facts.direct.clone();
+        facts.holds.clone_from(&facts.direct);
         loop {
             let more: Vec<String> = facts
                 .mods
@@ -806,99 +806,101 @@ impl Rule {
             ));
         }
     }
+}
 
-    /// Every judged site of `f`, with its place.
-    fn file_sites<'f>(
-        &self,
-        f: &'f ParsedFile,
-        facts: &Facts<'_>,
-        unit_verified: bool,
-    ) -> Vec<(Site<'f>, Place)> {
-        let toks = &f.tokens;
-        let p = f.path.as_str();
-        let bodies = &facts.bodies[p];
-        let inside = |k: usize| bodies.iter().any(|&(a, b)| a < k && k < b);
-        let macros: Vec<(String, usize, usize)> = (0..toks.len())
-            .filter(|&i| {
-                toks[i].is_ident("macro_rules") && toks.get(i + 1).is_some_and(|t| t.is_punct("!"))
-            })
-            .filter_map(|i| {
-                let name = toks.get(i + 2)?.text.clone();
-                let close = match_delim(toks, i + 3)?;
-                Some((name, i + 3, close))
-            })
-            .collect();
-        let in_macro = |k: usize| {
-            macros
-                .iter()
-                .find(|&&(_, a, b)| a < k && k < b)
-                .map(|m| m.0.clone())
-        };
-        let direct = facts.direct.contains(p);
-        let unit_verified = unit_verified || direct;
-        let mut out = Vec::new();
-        // Labels for the attributes that gate something specific: `verus!` blocks and modules holding verified code.
-        let mut gated: BTreeMap<usize, String> = BTreeMap::new();
-        if facts.holds.contains(p) {
-            for h in inner_attrs(toks, 0) {
-                gated.insert(h, "this module, which holds verified code".into());
-            }
+/// Every judged site of `f`, with its place.
+fn file_sites<'f>(
+    f: &'f ParsedFile,
+    facts: &Facts<'_>,
+    unit_verified: bool,
+) -> Vec<(Site<'f>, Place)> {
+    let toks = &f.tokens;
+    let p = f.path.as_str();
+    let bodies = &facts.bodies[p];
+    let inside = |k: usize| bodies.iter().any(|&(a, b)| a < k && k < b);
+    let macros: Vec<(String, usize, usize)> = (0..toks.len())
+        .filter(|&i| {
+            toks[i].is_ident("macro_rules") && toks.get(i + 1).is_some_and(|t| t.is_punct("!"))
+        })
+        .filter_map(|i| {
+            let name = toks.get(i + 2)?.text.clone();
+            let close = match_delim(toks, i + 3)?;
+            Some((name, i + 3, close))
+        })
+        .collect();
+    let in_macro = |k: usize| {
+        macros
+            .iter()
+            .find(|&&(_, a, b)| a < k && k < b)
+            .map(|m| m.0.clone())
+    };
+    let direct = facts.direct.contains(p);
+    let unit_verified = unit_verified || direct;
+    let mut out = Vec::new();
+    // Labels for the attributes that gate something specific: `verus!` blocks and modules holding verified code.
+    let mut gated: BTreeMap<usize, String> = BTreeMap::new();
+    if facts.holds.contains(p) {
+        for h in inner_attrs(toks, 0) {
+            gated.insert(h, "this module, which holds verified code".into());
         }
-        for &(open, _) in bodies {
-            for h in attrs_before(toks, path_start(toks, open - 2)) {
-                gated.insert(h, "a `verus!` block".into());
-            }
+    }
+    for &(open, _) in bodies {
+        for h in attrs_before(toks, path_start(toks, open - 2)) {
+            gated.insert(h, "a `verus!` block".into());
         }
-        for m in &facts.mods[p] {
-            if facts.mod_holds(f, m) {
-                let what = format!("module `{}`, which holds verified code", m.name);
-                for &h in &m.hashes {
+    }
+    for m in &facts.mods[p] {
+        if facts.mod_holds(f, m) {
+            let what = format!("module `{}`, which holds verified code", m.name);
+            for &h in &m.hashes {
+                gated.insert(h, what.clone());
+            }
+            if let Some((a, _)) = m.body {
+                for h in inner_attrs(toks, a + 1) {
                     gated.insert(h, what.clone());
                 }
-                if let Some((a, _)) = m.body {
-                    for h in inner_attrs(toks, a + 1) {
-                        gated.insert(h, what.clone());
-                    }
-                }
             }
         }
-        for h in attr_and_macro_heads(toks, 0, toks.len()) {
-            if inside(h) {
-                continue;
-            }
-            let Some(s) = site_at(toks, h) else {
-                continue;
-            };
-            let what = if let Some(w) = gated.get(&h) {
-                Some(w.clone())
-            } else if let Some(m) = in_macro(h) {
-                Some(format!(
-                    "code inside `macro_rules! {m}`, which may expand to verified code"
-                ))
-            } else if toks[h].is_punct("#") && !toks[h + 1].is_punct("!") {
-                item_kind(toks, after_attrs(toks, h))
-                    .map(|k| format!("{k} in a compilation unit holding verified code"))
-            } else {
-                None
-            };
-            match what {
-                Some(w) if unit_verified => out.push((s, Place::Outer(w))),
-                _ if direct => out.push((
-                    s,
-                    Place::Outer("code outside `verus!` in a file holding verified code".into()),
-                )),
-                _ => {}
-            }
-        }
-        for &(open, close) in bodies {
-            for h in attr_and_macro_heads(toks, open + 1, close) {
-                if let Some(s) = site_at(toks, h) {
-                    out.push((s, Place::Inner));
-                }
-            }
-        }
-        out
     }
+    for h in attr_and_macro_heads(toks, 0, toks.len()) {
+        if inside(h) {
+            continue;
+        }
+        let Some(s) = site_at(toks, h) else {
+            continue;
+        };
+        let outer_attr = toks[h].is_punct("#") && !toks[h + 1].is_punct("!");
+        let what = gated
+            .get(&h)
+            .cloned()
+            .or_else(|| {
+                in_macro(h).map(|m| {
+                    format!("code inside `macro_rules! {m}`, which may expand to verified code")
+                })
+            })
+            .or_else(|| {
+                outer_attr
+                    .then(|| item_kind(toks, after_attrs(toks, h)))
+                    .flatten()
+                    .map(|k| format!("{k} in a compilation unit holding verified code"))
+            });
+        match what {
+            Some(w) if unit_verified => out.push((s, Place::Outer(w))),
+            _ if direct => out.push((
+                s,
+                Place::Outer("code outside `verus!` in a file holding verified code".into()),
+            )),
+            _ => {}
+        }
+    }
+    for &(open, close) in bodies {
+        for h in attr_and_macro_heads(toks, open + 1, close) {
+            if let Some(s) = site_at(toks, h) {
+                out.push((s, Place::Inner));
+            }
+        }
+    }
+    out
 }
 
 /// The kind of the item at `k` when a `cfg` on it can change what verified code names: a `use`, a `type` alias, an
@@ -960,16 +962,18 @@ impl AstRule for Rule {
         let mut defaults: BTreeMap<Option<usize>, (String, BTreeSet<String>)> = BTreeMap::new();
         for f in ctx.files() {
             let ci = f.crate_index;
-            let krate = defaults.entry(ci).or_insert_with(|| match ctx.crate_of(f) {
-                Some(c) => {
-                    let manifest = ctx.read(&join(&c.dir, "Cargo.toml")).unwrap_or_default();
-                    (c.name.clone(), default_features(&manifest))
-                }
-                None => (String::new(), BTreeSet::new()),
+            let krate = defaults.entry(ci).or_insert_with(|| {
+                ctx.crate_of(f).map_or_else(
+                    || (String::new(), BTreeSet::new()),
+                    |c| {
+                        let manifest = ctx.read(&join(&c.dir, "Cargo.toml")).unwrap_or_default();
+                        (c.name.clone(), default_features(&manifest))
+                    },
+                )
             });
             let unit_verified = facts.in_verified_unit(&f.path);
             let mut found = Vec::new();
-            for (s, place) in self.file_sites(f, &facts, unit_verified) {
+            for (s, place) in file_sites(f, &facts, unit_verified) {
                 self.judge(f, &s, &place, (&krate.0, &krate.1), &mut found);
             }
             found.sort_by_key(|d| (d.line, d.col));
