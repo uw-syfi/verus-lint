@@ -252,6 +252,27 @@ pub struct RestPattern {
     pub col: u32,
 }
 
+/// A place an expression builds a value of a named type from its parts.
+///
+/// Either a struct expression (`Foo { a, b }`, `Self { .. }`, `E::V { .. }`), or a path used as a value or
+/// callee whose last or second-to-last segment starts with an uppercase letter or is `Self` (`Foo(a)`, `Foo`,
+/// `E::V(a)`, `Self(a)`): what a tuple-struct, unit-struct or enum-variant construction looks like (Rust names
+/// types and variants in `CamelCase`). The comma-separated expression arguments of a macro call
+/// (`vec![Foo { .. }]`, `Some(..)` inside `assert_eq!`) count; a pattern-taking macro (`matches!`) does not.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConstructionInfo {
+    /// The path's segment identifiers joined by `::`, generic arguments dropped.
+    pub path: String,
+    /// A struct expression (`Foo { .. }`); else a path (`Foo(..)`, `Foo`, `E::V`).
+    pub braced: bool,
+    /// Inside a `verus! { }` body.
+    pub in_verus: bool,
+    /// Line of the path's first segment.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
 /// One `match` arm.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[allow(
@@ -932,6 +953,8 @@ pub struct ParsedFile {
     pub quantifiers: Vec<QuantInfo>,
     /// Paths used as expressions, in source order.
     pub expr_paths: Vec<ExprPathInfo>,
+    /// Struct, tuple-struct, unit-struct and enum-variant constructions ([`ConstructionInfo`]).
+    pub constructions: Vec<ConstructionInfo>,
     /// `let` type annotations, in source order.
     pub let_types: Vec<LetTypeInfo>,
     /// `cfg` and `cfg_attr` attributes on ghost statements (`proof { }`, `let ghost`, `let
@@ -1258,6 +1281,89 @@ impl<'ast> Visit<'ast> for RestFinder {
             });
         }
         visit::visit_pat_tuple_struct(self, i);
+    }
+}
+
+/// Macros whose arguments are patterns, not expressions: a path there matches a value, it builds none.
+const PATTERN_MACROS: [&str; 3] = ["matches", "assert_matches", "debug_assert_matches"];
+
+/// The construction a path expression may be ([`ConstructionInfo`]): `None` unless its last or
+/// second-to-last segment is capitalized or `Self`.
+fn path_construction(p: &verus_syn::Path, in_verus: bool) -> Option<ConstructionInfo> {
+    let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+    let typeish = |s: &String| s == "Self" || s.starts_with(|c: char| c.is_ascii_uppercase());
+    let n = segs.len();
+    if !(segs.last().is_some_and(typeish) || (n >= 2 && typeish(&segs[n - 2]))) {
+        return None;
+    }
+    let (line, col) = pos(p.segments.first()?.ident.span());
+    Some(ConstructionInfo {
+        path: segs.join("::"),
+        braced: false,
+        in_verus,
+        line,
+        col,
+    })
+}
+
+/// The construction of a struct expression.
+fn struct_construction(e: &verus_syn::ExprStruct, in_verus: bool) -> Option<ConstructionInfo> {
+    let (line, col) = pos(e.path.segments.first()?.ident.span());
+    Some(ConstructionInfo {
+        path: path_string(&e.path),
+        braced: true,
+        in_verus,
+        line,
+        col,
+    })
+}
+
+/// The constructions in a macro call's comma-separated expression arguments (none for a
+/// pattern-taking macro or arguments that are not expressions), nested macro calls included.
+fn macro_constructions(m: &verus_syn::Macro, in_verus: bool, out: &mut Vec<ConstructionInfo>) {
+    use verus_syn::parse::Parser;
+    let name = m
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default();
+    if PATTERN_MACROS.contains(&name.as_str()) {
+        return;
+    }
+    let parser = verus_syn::punctuated::Punctuated::<verus_syn::Expr, verus_syn::Token![,]>::parse_terminated;
+    let Ok(args) = parser.parse2(m.tokens.clone()) else {
+        return;
+    };
+    let mut f = CtorFinder {
+        in_verus,
+        out: Vec::new(),
+    };
+    for a in &args {
+        f.visit_expr(a);
+    }
+    out.extend(f.out);
+}
+
+/// Constructions inside a macro call's arguments ([`macro_constructions`]).
+struct CtorFinder {
+    in_verus: bool,
+    out: Vec<ConstructionInfo>,
+}
+
+impl<'ast> Visit<'ast> for CtorFinder {
+    fn visit_expr_struct(&mut self, e: &'ast verus_syn::ExprStruct) {
+        self.out.extend(struct_construction(e, self.in_verus));
+        visit::visit_expr_struct(self, e);
+    }
+
+    fn visit_expr_path(&mut self, e: &'ast verus_syn::ExprPath) {
+        self.out.extend(path_construction(&e.path, self.in_verus));
+        visit::visit_expr_path(self, e);
+    }
+
+    fn visit_macro(&mut self, m: &'ast verus_syn::Macro) {
+        macro_constructions(m, self.in_verus, &mut self.out);
     }
 }
 
@@ -2621,7 +2727,19 @@ impl<'ast> Visit<'ast> for Collector {
             line,
             col,
         });
+        if e.qself.is_none() {
+            self.out
+                .constructions
+                .extend(path_construction(&e.path, self.in_verus));
+        }
         visit::visit_expr_path(self, e);
+    }
+
+    fn visit_expr_struct(&mut self, e: &'ast verus_syn::ExprStruct) {
+        self.out
+            .constructions
+            .extend(struct_construction(e, self.in_verus));
+        visit::visit_expr_struct(self, e);
     }
 
     fn visit_local(&mut self, l: &'ast verus_syn::Local) {
@@ -2770,6 +2888,9 @@ impl<'ast> Visit<'ast> for Collector {
         {
             // An item macro whose body is items (`cfg_if! { .. }`-style): read the items in place.
             self.visit_file(&f);
+        } else {
+            // An expression macro (`vec![..]`, `assert_eq!(..)`): its arguments may build values.
+            macro_constructions(m, self.in_verus, &mut self.out.constructions);
         }
         visit::visit_macro(self, m);
     }
@@ -2843,6 +2964,7 @@ impl ParsedFile {
         out.macros.sort_by_key(|m| m.line);
         out.arms.sort_by_key(|a| (a.line, a.col));
         out.closures.sort_by_key(|c| (c.line, c.col));
+        out.constructions.sort_by_key(|c| (c.line, c.col));
         out.reveal_targets.sort_by_key(|r| (r.line, r.col));
         out.items.sort_by_key(|i| (i.line, i.col));
         out.surface.sort_by_key(|i| (i.line, i.col));
