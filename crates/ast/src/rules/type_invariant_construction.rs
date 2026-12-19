@@ -955,6 +955,7 @@ mod tests {
     fn configured_read_methods_pass() {
         let src = format!("{TYPE}impl Table {{ fn show(&self) -> u64 {{ self.n.offset() }} }}\n");
         assert_eq!(run(&src).len(), 1);
-        assert!(run_with("read_methods = [\"offset\"]", &[(FILE, &src)]).is_empty());
+        let m = run_with("read_methods = [\"offset\"]", &[(FILE, &src)]);
+        assert!(m.is_empty(), "{m:?}");
     }
 }
