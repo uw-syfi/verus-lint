@@ -589,8 +589,11 @@ mod tests {
     #[test]
     fn unknown_parameters_are_refused() {
         let files = [TRAIT_CRATE, TRAIT_SRC];
-        let e = check_snippet("ghost_trait_impl", "allow = []", &files).unwrap_err();
-        assert!(e.to_string().contains("unknown field `allow`"), "{e}");
+        let e = check_snippet("ghost_trait_impl", "exempt = []", &files).unwrap_err();
+        assert!(e.to_string().contains("unknown field `exempt`"), "{e}");
+        let e =
+            check_snippet("ghost_trait_impl", "allow = [{ file = \"a.rs\" }]", &files).unwrap_err();
+        assert!(e.to_string().contains("impl"), "{e}");
         let e = check_snippet("ghost_trait_impl", "contracts = \"yes\"", &files).unwrap_err();
         assert!(e.to_string().contains("contracts"), "{e}");
     }
