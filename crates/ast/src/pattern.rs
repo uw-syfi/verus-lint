@@ -51,7 +51,8 @@ impl Aliases {
         let raw = |s: &str| s.strip_prefix("r#").unwrap_or(s).to_string();
         let name = raw(name);
         let path: Vec<String> = path.iter().map(|s| raw(s)).collect();
-        if path.is_empty() || (path.len() == 1 && path[0] == name) {
+        // `use a as _;` binds no name.
+        if name == "_" || path.is_empty() || (path.len() == 1 && path[0] == name) {
             return;
         }
         if let Some(last) = path.last() {
@@ -236,6 +237,17 @@ impl Pattern {
         let r = names.iter().any(Option::is_some).then(|| Resolve {
             aliases,
             names: &names,
+            sieve: names
+                .iter()
+                .map(|ns| {
+                    let mut b = [0u64; 4];
+                    for n in ns.iter().copied().flatten() {
+                        let h = sieve_hash(n);
+                        b[h / 64] |= 1 << (h % 64);
+                    }
+                    b
+                })
+                .collect(),
             leading: self
                 .leading_segments()
                 .into_iter()
@@ -360,6 +372,8 @@ impl Pattern {
 struct Resolve<'a> {
     aliases: &'a Aliases,
     names: &'a [Option<&'a BTreeSet<String>>],
+    /// Per part, a 256-bit filter of `names` ([`sieve_hash`]): most tokens fail it at once.
+    sieve: Vec<[u64; 4]>,
     /// The pattern's leading runs (`k`, the part after the run) whose last segment some name
     /// stands for.
     leading: Vec<(usize, usize)>,
@@ -368,10 +382,23 @@ struct Resolve<'a> {
 impl Resolve<'_> {
     /// Whether identifier token `t` stands for a path ending in part `p`'s identifier.
     fn stands_for(&self, p: usize, t: &Tok) -> bool {
-        t.kind == TokKind::Ident
-            && self.names[p]
-                .is_some_and(|ns| ns.contains(t.text.strip_prefix("r#").unwrap_or(&t.text)))
+        let Some(ns) = self.names[p] else {
+            return false;
+        };
+        let n = t.text.strip_prefix("r#").unwrap_or(&t.text);
+        let h = sieve_hash(n);
+        t.kind == TokKind::Ident && self.sieve[p][h / 64] & (1 << (h % 64)) != 0 && ns.contains(n)
     }
+}
+
+/// A byte from an identifier's length and first and last bytes.
+fn sieve_hash(n: &str) -> usize {
+    let b = n.as_bytes();
+    let (first, last) = (
+        b.first().copied().unwrap_or(0),
+        b.last().copied().unwrap_or(0),
+    );
+    (b.len().wrapping_mul(37) ^ usize::from(first).wrapping_mul(11) ^ usize::from(last)) & 255
 }
 
 /// Whether the token at `i` is the name a definition binds, not a use: right after `fn` or
