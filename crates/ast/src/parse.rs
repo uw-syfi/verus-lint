@@ -715,8 +715,12 @@ pub fn type_tree(ty: &verus_syn::Type) -> TypeTree {
 pub struct UseRename {
     /// The original name.
     pub name: String,
+    /// The path segments before the original name (`a`, `b`), as written.
+    pub path: Vec<String>,
     /// The new name.
     pub rename: String,
+    /// Visible outside its module (`pub`, `pub(crate)`, `pub(super)`, `pub(in ..)`).
+    pub exported: bool,
     /// Line.
     pub line: u32,
     /// Column.
@@ -730,6 +734,11 @@ pub struct TypeAlias {
     pub name: String,
     /// Identifiers the target type mentions.
     pub target_idents: Vec<String>,
+    /// The segments of the target's path when the target is a plain path type (`a::B<T>` gives
+    /// `a`, `B`; a reference, tuple or qualified path gives none).
+    pub head: Vec<String>,
+    /// Visible outside its module (`pub`, `pub(crate)`, `pub(super)`, `pub(in ..)`).
+    pub exported: bool,
     /// Line.
     pub line: u32,
     /// Column.
@@ -2663,19 +2672,33 @@ fn quote_tokens<T: quote::ToTokens + ?Sized>(t: &T) -> TokenStream {
     ts
 }
 
-fn use_renames(tree: &verus_syn::UseTree, out: &mut Vec<UseRename>) {
+fn use_renames(
+    tree: &verus_syn::UseTree,
+    path: &mut Vec<String>,
+    exported: bool,
+    out: &mut Vec<UseRename>,
+) {
     match tree {
-        verus_syn::UseTree::Path(p) => use_renames(&p.tree, out),
+        verus_syn::UseTree::Path(p) => {
+            path.push(p.ident.to_string());
+            use_renames(&p.tree, path, exported, out);
+            path.pop();
+        }
         verus_syn::UseTree::Rename(r) => {
             let (line, col) = pos(r.ident.span());
             out.push(UseRename {
                 name: r.ident.to_string(),
+                path: path.clone(),
                 rename: r.rename.to_string(),
+                exported,
                 line,
                 col,
             });
         }
-        verus_syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_renames(t, out)),
+        verus_syn::UseTree::Group(g) => g
+            .items
+            .iter()
+            .for_each(|t| use_renames(t, path, exported, out)),
         verus_syn::UseTree::Name(_) | verus_syn::UseTree::Glob(_) => {}
     }
 }
@@ -2980,7 +3003,12 @@ impl<'ast> Visit<'ast> for Collector {
 
     fn visit_item_use(&mut self, i: &'ast verus_syn::ItemUse) {
         self.test_item(&i.attrs, || i.semi_token.span);
-        use_renames(&i.tree, &mut self.out.use_renames);
+        use_renames(
+            &i.tree,
+            &mut Vec::new(),
+            !matches!(i.vis, verus_syn::Visibility::Inherited),
+            &mut self.out.use_renames,
+        );
         use_paths(&i.tree, "", &mut self.out.use_paths);
         visit::visit_item_use(self, i);
     }
@@ -3039,9 +3067,20 @@ impl<'ast> Visit<'ast> for Collector {
         );
         let mut target_idents = Vec::new();
         idents_in(quote_tokens(&i.ty), &mut target_idents);
+        let head = match &*i.ty {
+            verus_syn::Type::Path(tp) if tp.qself.is_none() => tp
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
         self.out.type_aliases.push(TypeAlias {
             name: i.ident.to_string(),
             target_idents,
+            head,
+            exported: !matches!(i.vis, verus_syn::Visibility::Inherited),
             line,
             col,
         });

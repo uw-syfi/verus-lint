@@ -368,7 +368,7 @@ impl AstRule for Rule {
             .as_deref()
             .unwrap_or("outside the trusted code");
         for pat in &self.forbid {
-            for i in pat.find_all(&f.tokens) {
+            for i in pat.find_all(&f.tokens, ctx.ws.aliases(f)) {
                 let t = &f.tokens[i];
                 out.push(
                     Diagnostic::at(&f.path, t.line, t.col, format!("`{}` {reason}", pat.text))
@@ -384,7 +384,7 @@ impl AstRule for Rule {
             .map(|l| l.row_names())
             .unwrap_or_default();
         for pat in &self.tagged {
-            for i in pat.find_all(&f.tokens) {
+            for i in pat.find_all(&f.tokens, ctx.ws.aliases(f)) {
                 let t = &f.tokens[i];
                 let from = t.line.saturating_sub(cfg.window).max(1);
                 let window: Vec<&str> = (from..=t.line).map(|l| f.line_text(l)).collect();

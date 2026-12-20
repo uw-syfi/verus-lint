@@ -13,10 +13,111 @@
 //! the self type of a qualified path (`<Ghost<u8>>::assume_new`, `<vstd::Ghost>::assume_new`).
 //! Likewise a call's turbofish before its parenthesis is skipped (`f::<T>(` matches `f(`).
 //! A pattern that writes generic arguments itself (`Seq<u8>`, `A::<T>::b`) matches them as
-//! written. Imports and aliases are not resolved: `use vstd::prelude::Tracked as T;` then
-//! `T::assume_new()` does not match `Tracked::assume_new`.
+//! written.
+//!
+//! Renamed imports and type aliases are resolved ([`Aliases`]): after `use vstd::prelude::Tracked
+//! as T;` or `type T<A> = Tracked<A>;`, `T::assume_new()` matches `Tracked::assume_new`, and after
+//! `use a::b as X;`, `X::c` matches `a::b::c`. A rule sees the renames and aliases of the file it
+//! judges plus every exported one (`pub`, `pub(crate)`, ..) in the workspace, so a re-export in
+//! one file and a use in another still match; chains (`use Tracked as T; type U = T<u8>;`)
+//! resolve to their end. Resolution goes by name, not by scope: an alias name hides no use
+//! anywhere, at the cost of matching an unrelated item that shares an alias's name.
+//!
+//! In a macro body a metavariable stands for any path segment but the last (`$t::assume_new`
+//! and `<$t>::assume_new` match `Tracked::assume_new`; `$crate` is not a metavariable), so a
+//! macro that builds a call to a forbidden name from its argument is itself a match.
 
-use crate::parse::{Tok, TokKind};
+use crate::parse::{ParsedFile, Tok, TokKind};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The paths a renamed import or a type alias may name, by the name it binds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Aliases {
+    map: BTreeMap<String, BTreeSet<Vec<String>>>,
+}
+
+/// Rounds of chain expansion in [`Aliases::close`]; a longer chain stops resolving there.
+const CHAIN_ROUNDS: usize = 8;
+/// Paths kept per name in [`Aliases::close`].
+const MAX_PATHS: usize = 64;
+
+impl Aliases {
+    /// Record that `name` may name `path` (a path that is just `name` records nothing).
+    pub fn add(&mut self, name: &str, path: Vec<String>) {
+        if path.is_empty() || (path.len() == 1 && path[0] == name) {
+            return;
+        }
+        self.map.entry(name.to_string()).or_default().insert(path);
+    }
+
+    /// The renames (`use a::B as C;`) and plain-path type aliases (`type C<T> = a::B<T>;`) of
+    /// `f`; with `exported_only`, only those visible outside their module.
+    #[must_use]
+    pub fn of_file(f: &ParsedFile, exported_only: bool) -> Self {
+        let mut a = Self::default();
+        for r in f.use_renames.iter().filter(|r| r.exported || !exported_only) {
+            let mut path = r.path.clone();
+            path.push(r.name.clone());
+            a.add(&r.rename, path);
+        }
+        for t in f.type_aliases.iter().filter(|t| t.exported || !exported_only) {
+            a.add(&t.name, t.head.clone());
+        }
+        a
+    }
+
+    /// Add every entry of `other`.
+    pub fn extend(&mut self, other: &Self) {
+        for (k, v) in &other.map {
+            self.map.entry(k.clone()).or_default().extend(v.iter().cloned());
+        }
+    }
+
+    /// No name is bound.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Resolve chains: a path whose first segment is itself bound also names that binding's
+    /// paths followed by its remaining segments.
+    pub fn close(&mut self) {
+        for _ in 0..CHAIN_ROUNDS {
+            let mut grew = false;
+            let snapshot = self.map.clone();
+            for paths in self.map.values_mut() {
+                let found: Vec<Vec<String>> = paths
+                    .iter()
+                    .filter_map(|p| snapshot.get(&p[0]).map(|qs| (p, qs)))
+                    .flat_map(|(p, qs)| {
+                        qs.iter().map(move |q| q.iter().chain(&p[1..]).cloned().collect())
+                    })
+                    .collect();
+                for q in found {
+                    if paths.len() < MAX_PATHS && paths.insert(q) {
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    /// A stable text of every binding (a cache key part).
+    #[must_use]
+    pub fn digest(&self) -> String {
+        format!("{:?}", self.map)
+    }
+
+    /// The paths the identifier token `t` may name.
+    fn paths<'a>(&'a self, t: &Tok) -> impl Iterator<Item = &'a Vec<String>> + 'a {
+        let name = (t.kind == TokKind::Ident)
+            .then(|| t.text.strip_prefix("r#").unwrap_or(&t.text).to_string());
+        name.and_then(|n| self.map.get(&n)).into_iter().flatten()
+    }
+}
 
 /// A compiled pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +131,15 @@ pub struct Pattern {
 enum Part {
     Ident(String),
     Punct(char),
+}
+
+impl Part {
+    fn ident(&self) -> Option<&String> {
+        match self {
+            Self::Ident(s) => Some(s),
+            Self::Punct(_) => None,
+        }
+    }
 }
 
 impl Pattern {
@@ -75,19 +185,64 @@ impl Pattern {
         }
     }
 
-    /// Indices of the first token of every match in `toks`.
+    /// Indices of the first token of every match in `toks`, resolving the renames and aliases
+    /// in `aliases`.
     #[must_use]
-    pub fn find_all(&self, toks: &[Tok]) -> Vec<usize> {
+    pub fn find_all(&self, toks: &[Tok], aliases: &Aliases) -> Vec<usize> {
         (0..toks.len())
-            .filter(|&i| self.matches_at(toks, i) && !(i > 0 && toks[i - 1].is_ident("fn")))
+            .filter(|&i| {
+                self.matches_at(toks, i, aliases) && !(i > 0 && toks[i - 1].is_ident("fn"))
+            })
             .collect()
     }
 
     /// Whether the pattern matches the tokens starting at `i`.
-    fn matches_at(&self, toks: &[Tok], i: usize) -> bool {
-        let mut t = i;
-        let mut seg = 0; // identifier segments of the pattern matched so far
+    fn matches_at(&self, toks: &[Tok], i: usize, aliases: &Aliases) -> bool {
+        if self.match_rest(toks, i, i, 0, 0, aliases) {
+            return true;
+        }
+        // A renamed path at the start may stand for the pattern's first segments: after
+        // `use a::b as X;`, `X` covers `a::b` of `a::b::c`.
+        let Some(tok) = toks.get(i) else { return false };
+        aliases.paths(tok).any(|path| {
+            self.leading_segments()
+                .into_iter()
+                .any(|(k, next)| {
+                    path.len() > k
+                        && path[path.len() - 1 - k..]
+                            .iter()
+                            .zip(self.parts.iter().filter_map(Part::ident))
+                            .all(|(a, b)| a == b)
+                        && self.match_rest(toks, i, i + 1, next, 1, aliases)
+                })
+        })
+    }
+
+    /// For each run of `k + 1 >= 2` leading path segments of the pattern, `k` and the index of
+    /// the part after the run's last segment.
+    fn leading_segments(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
         let mut p = 0;
+        let mut k = 0;
+        while matches!(self.parts.get(p), Some(Part::Ident(_))) && self.path_sep(p + 1) {
+            p += 3;
+            k += 1;
+            out.push((k, p + 1));
+        }
+        out
+    }
+
+    /// Whether the parts from `p` match the tokens from `t`, `seg` identifier segments of the
+    /// match starting at `i` already matched.
+    fn match_rest(
+        &self,
+        toks: &[Tok],
+        i: usize,
+        mut t: usize,
+        mut p: usize,
+        mut seg: usize,
+        aliases: &Aliases,
+    ) -> bool {
         while p < self.parts.len() {
             if self.path_sep(p) {
                 // Between two path segments: skip the earlier segment's generic arguments
@@ -112,12 +267,26 @@ impl Pattern {
                 // A call's turbofish: `assume_new::<T>(` is the call `assume_new(`.
                 t = skip_generics(toks, t);
             }
-            match toks.get(t) {
-                Some(tok) if Self::part_matches(&self.parts[p], tok) => {}
-                _ => return false,
-            }
-            if matches!(self.parts[p], Part::Ident(_)) {
+            if let Part::Ident(name) = &self.parts[p] {
+                if self.path_sep(p + 1) && is_metavariable(toks, t) {
+                    // `$t` in a macro body: any segment but the last.
+                    t += 2;
+                    seg += 1;
+                    p += 1;
+                    continue;
+                }
+                match toks.get(t) {
+                    Some(tok)
+                        if Self::part_matches(&self.parts[p], tok)
+                            || aliases.paths(tok).any(|path| path.last() == Some(name)) => {}
+                    _ => return false,
+                }
                 seg += 1;
+            } else {
+                match toks.get(t) {
+                    Some(tok) if Self::part_matches(&self.parts[p], tok) => {}
+                    _ => return false,
+                }
             }
             t += 1;
             p += 1;
@@ -133,6 +302,14 @@ impl Pattern {
             && self.parts.get(p + 1) == Some(&Part::Punct(':'))
             && matches!(self.parts.get(p + 2), Some(Part::Ident(_)))
     }
+}
+
+/// Whether tokens `t`, `t + 1` are a macro metavariable (`$name`, not `$crate`).
+fn is_metavariable(toks: &[Tok], t: usize) -> bool {
+    is_punct(toks.get(t), '$')
+        && toks
+            .get(t + 1)
+            .is_some_and(|n| n.kind == TokKind::Ident && n.text != "crate")
 }
 
 fn is_punct(t: Option<&Tok>, c: char) -> bool {
@@ -224,7 +401,9 @@ mod tests {
 
     fn hits(pat: &str, src: &str) -> usize {
         let f = ParsedFile::parse("x.rs", src.into(), false);
-        Pattern::new(pat).map_or(0, |p| p.find_all(&f.tokens).len())
+        let mut a = Aliases::of_file(&f, false);
+        a.close();
+        Pattern::new(pat).map_or(0, |p| p.find_all(&f.tokens, &a).len())
     }
 
     #[test]

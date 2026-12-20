@@ -386,7 +386,7 @@ pub fn run(
         .as_ref()
         .filter(|_| ws.parse_keys.len() == ws.files.len())
         .map(|c| {
-            let config = config_key(cfg, &insts);
+            let config = config_key(cfg, &insts, ws);
             ws.files
                 .par_iter()
                 .zip(&ws.parse_keys)
@@ -470,8 +470,14 @@ pub fn run(
 
 /// What every file-scope finding of this run depends on besides the file and its crate: the
 /// `test_files` globs and `test_features`, and each enabled instance's id and config (the file it came from aside).
-fn config_key(cfg: &AstConfig, insts: &[Instance]) -> Vec<u8> {
-    let mut out = format!("{:?} {:?}\n", cfg.test_files, cfg.test_features);
+fn config_key(cfg: &AstConfig, insts: &[Instance], ws: &Workspace) -> Vec<u8> {
+    // A file's path-pattern findings also read the workspace's exported renames and aliases.
+    let mut out = format!(
+        "{:?} {:?}\n{}\n",
+        cfg.test_files,
+        cfg.test_features,
+        ws.exported_aliases.digest()
+    );
     for inst in insts {
         if let Some(c) = cfg.rules.get(&inst.id) {
             let _ = writeln!(

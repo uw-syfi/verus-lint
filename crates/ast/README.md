@@ -137,7 +137,11 @@ Opinionated defaults, configured per project; none names a project path or ident
 Each rule's module documentation in `src/rules/` has a config example. Token patterns are
 spelled as the tokens they match: `assume(` is the identifier followed by a parenthesis,
 `admit()` an empty call, `Tracked::assume_new` a path, `println!` a macro, `choose|` the
-quantifier; a match right after `fn` is a definition and is skipped.
+quantifier; a match right after `fn` is a definition and is skipped. A path pattern matches
+whatever the generic arguments (`Tracked::<u8>::assume_new`, `<Tracked<u8>>::assume_new`),
+through renamed imports and type aliases (`use ..::Tracked as T;` or `type T = Tracked<u8>;`,
+then `T::assume_new`; the file's own plus every exported one in the workspace, chains
+resolved), and with a macro metavariable for any segment but the last (`$t::assume_new`).
 
 ## Project rules
 

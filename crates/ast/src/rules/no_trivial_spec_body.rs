@@ -95,7 +95,7 @@ impl AstRule for Rule {
         ID
     }
 
-    fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+    fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let help = self
             .p
             .help
@@ -156,7 +156,7 @@ impl AstRule for Rule {
             };
             let body = f.tokens_between(a, b);
             for pat in &self.exprs {
-                for i in pat.find_all(body) {
+                for i in pat.find_all(body, ctx.ws.aliases(f)) {
                     let t = &body[i];
                     out.push(
                         Diagnostic::at(

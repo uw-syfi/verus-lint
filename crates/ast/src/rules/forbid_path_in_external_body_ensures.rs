@@ -66,7 +66,7 @@ impl AstRule for Rule {
         ID
     }
 
-    fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+    fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let help = self.p.help.as_deref().unwrap_or(
             "a trusted function states only what its unchecked body does; prove the claim in verified code from that",
         );
@@ -75,7 +75,7 @@ impl AstRule for Rule {
                 continue;
             };
             for pat in &self.pats {
-                for i in pat.find_all(&func.ensures) {
+                for i in pat.find_all(&func.ensures, ctx.ws.aliases(f)) {
                     let t = &func.ensures[i];
                     out.push(
                         Diagnostic::at(

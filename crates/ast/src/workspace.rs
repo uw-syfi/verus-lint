@@ -3,6 +3,7 @@
 use crate::cache::ParseCache;
 use crate::ledger::Ledger;
 use crate::parse::ParsedFile;
+use crate::pattern::Aliases;
 use anyhow::{Context, Result};
 use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
@@ -43,6 +44,10 @@ pub struct Workspace {
     /// The `[ast] test_features` (`<crate>/<feature>` or `<feature>`): an item or `mod` gated only
     /// by them (with or without `test`) is test code ([`Workspace::apply_test_features`]).
     pub test_features: BTreeSet<String>,
+    /// Every exported rename and type alias of the workspace ([`Workspace::index_aliases`]).
+    pub(crate) exported_aliases: Aliases,
+    /// Per file, its own renames and aliases joined with `exported_aliases`, when it has any.
+    file_aliases: Vec<Option<Aliases>>,
 }
 
 /// Whether feature `x` of the crate named `krate` is in `[ast] test_features`: listed as
@@ -252,8 +257,11 @@ impl Workspace {
             ledgers: Mutex::default(),
             parse_keys,
             test_features: BTreeSet::new(),
+            exported_aliases: Aliases::default(),
+            file_aliases: Vec::new(),
         };
         ws.mark_cfg_test_module_files();
+        ws.index_aliases();
         Ok(ws)
     }
 
@@ -345,9 +353,47 @@ impl Workspace {
             ledgers: Mutex::default(),
             parse_keys: Vec::new(),
             test_features: BTreeSet::new(),
+            exported_aliases: Aliases::default(),
+            file_aliases: Vec::new(),
         };
         ws.mark_cfg_test_module_files();
+        ws.index_aliases();
         Ok(ws)
+    }
+
+    /// Index the renames and type aliases path patterns resolve ([`crate::pattern::Aliases`]):
+    /// every exported one of the workspace, and per file its own on top of those.
+    fn index_aliases(&mut self) {
+        let mut exported = Aliases::default();
+        for f in &self.files {
+            exported.extend(&Aliases::of_file(f, true));
+        }
+        let mut closed = exported.clone();
+        closed.close();
+        self.file_aliases = self
+            .files
+            .iter()
+            .map(|f| {
+                let own = Aliases::of_file(f, false);
+                (!own.is_empty()).then(|| {
+                    let mut a = exported.clone();
+                    a.extend(&own);
+                    a.close();
+                    a
+                })
+            })
+            .collect();
+        self.exported_aliases = closed;
+    }
+
+    /// The renames and aliases a path pattern resolves in `file`.
+    #[must_use]
+    pub fn aliases(&self, file: &ParsedFile) -> &Aliases {
+        self.files
+            .binary_search_by(|f| f.path.as_str().cmp(&file.path))
+            .ok()
+            .and_then(|i| self.file_aliases.get(i)?.as_ref())
+            .unwrap_or(&self.exported_aliases)
     }
 
     /// Treat code gated only by these features (each `<crate>/<feature>`, that crate's feature, or
