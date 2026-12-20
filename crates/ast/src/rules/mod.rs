@@ -35,6 +35,7 @@ pub mod no_wildcard_struct_pattern;
 pub mod pinned_uninterp_keys;
 pub mod planted_controls_reached;
 pub mod premise_hygiene;
+pub mod proof_reachable;
 pub mod public_surface;
 pub mod quarantined_syntax;
 pub mod repr_c_mirror;
@@ -53,7 +54,7 @@ pub mod type_invariant_construction;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 44] = [
+    let all: [(&'static str, &'static str, crate::Factory); 45] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -99,6 +100,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             planted_controls_reached::ID,
             planted_controls_reached::SUMMARY,
             planted_controls_reached::factory,
+        ),
+        (
+            proof_reachable::ID,
+            proof_reachable::SUMMARY,
+            proof_reachable::factory,
         ),
         (
             quarantined_syntax::ID,
