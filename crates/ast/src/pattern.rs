@@ -37,6 +37,8 @@ pub struct Aliases {
     /// Per last segment of a path in `map`, the names standing for such a path: a pattern
     /// identifier no path ends in resolves nothing, so it costs nothing.
     by_last: BTreeMap<String, BTreeSet<String>>,
+    /// A 256-bit filter of `by_last`'s keys ([`sieve_hash`]).
+    last_sieve: [u64; 4],
 }
 
 /// Rounds of chain expansion in [`Aliases::close`]; a longer chain stops resolving there.
@@ -56,12 +58,19 @@ impl Aliases {
             return;
         }
         if let Some(last) = path.last() {
-            self.by_last
-                .entry(last.clone())
-                .or_default()
-                .insert(name.clone());
+            self.note_last(last, name.clone());
         }
         self.map.entry(name).or_default().insert(path);
+    }
+
+    /// Record that `name` stands for a path ending in `last`.
+    fn note_last(&mut self, last: &str, name: String) {
+        let h = sieve_hash(last);
+        self.last_sieve[h / 64] |= 1 << (h % 64);
+        self.by_last
+            .entry(last.to_string())
+            .or_default()
+            .insert(name);
     }
 
     /// The renames (`use a::B as C;`) and plain-path type aliases (`type C<T> = a::B<T>;`) of
@@ -90,6 +99,9 @@ impl Aliases {
 
     /// Add every entry of `other`.
     pub fn extend(&mut self, other: &Self) {
+        for (a, b) in self.last_sieve.iter_mut().zip(other.last_sieve) {
+            *a |= b;
+        }
         for (k, v) in &other.by_last {
             self.by_last
                 .entry(k.clone())
@@ -132,13 +144,13 @@ impl Aliases {
                 break;
             }
             for (name, r) in grew {
-                let paths = self.map.entry(name.clone()).or_default();
-                if paths.len() < MAX_PATHS {
-                    if let Some(last) = r.last() {
-                        self.by_last.entry(last.clone()).or_default().insert(name);
-                    }
-                    paths.insert(r);
+                if self.map.get(&name).map_or(0, BTreeSet::len) >= MAX_PATHS {
+                    continue;
                 }
+                if let Some(last) = r.last() {
+                    self.note_last(last, name.clone());
+                }
+                self.map.entry(name).or_default().insert(r);
             }
         }
     }
@@ -229,11 +241,19 @@ impl Pattern {
     pub fn find_all(&self, toks: &[Tok], aliases: &Aliases) -> Vec<usize> {
         // Per part, the names that stand for a path ending in that identifier (most patterns
         // have none, and then resolution costs nothing).
-        let names: Vec<Option<&BTreeSet<String>>> = self
-            .parts
-            .iter()
-            .map(|p| p.ident().and_then(|s| aliases.by_last.get(s)))
-            .collect();
+        let stands = |s: &String| {
+            let h = sieve_hash(s);
+            aliases.last_sieve[h / 64] & (1 << (h % 64)) != 0 && aliases.by_last.contains_key(s)
+        };
+        let names: Vec<Option<&BTreeSet<String>>> =
+            if self.parts.iter().filter_map(Part::ident).any(stands) {
+                self.parts
+                    .iter()
+                    .map(|p| p.ident().and_then(|s| aliases.by_last.get(s)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let r = names.iter().any(Option::is_some).then(|| Resolve {
             aliases,
             names: &names,
