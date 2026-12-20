@@ -274,8 +274,24 @@ impl Pattern {
                 .filter(|&(_, next)| names[next - 1].is_some())
                 .collect(),
         });
+        // A match starts at a token that is the first part, a name standing for it or for a
+        // leading run, or a metavariable `$` (checked first: most tokens fail here).
+        let first = &self.parts[0];
+        let meta_first = matches!(first, Part::Ident(_)) && self.path_sep(1);
+        let could_start = |t: &Tok| {
+            Self::part_matches(first, t)
+                || (meta_first && t.text == "$")
+                || r.as_ref().is_some_and(|r| {
+                    r.stands_for(0, t)
+                        || r.leading.iter().any(|&(_, next)| r.stands_for(next - 1, t))
+                })
+        };
         (0..toks.len())
-            .filter(|&i| self.matches_at(toks, i, r.as_ref()) && !binding_site(toks, i))
+            .filter(|&i| {
+                could_start(&toks[i])
+                    && self.matches_at(toks, i, r.as_ref())
+                    && !binding_site(toks, i)
+            })
             .collect()
     }
 
