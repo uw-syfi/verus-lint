@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.46
+
+- `ghost_trait_impl` takes `contracts = true` (default false): a verified crate's trait also counts when it declares an
+  exec method (`exec fn` or no mode) with a `requires`, `ensures`, `returns` or `no_unwind` clause, with or without a
+  default body. An impl that defines such a method (a required one, or an override of a default) is refused when its
+  crate is not verified or when it is written outside `verus!`: it is plain Rust, nothing checks the contract, and
+  verified callers of the trait assume it. The finding names the trait, its file and line and the first such method;
+  the fix is the impl inside `verus!` in a verified crate (an `external_body` method where the contract is trusted).
+  An impl that keeps a verified default passes; an impl missing ghost items keeps the E0046 finding. Test code follows
+  the runner's `tests` key as before.
+- New parse fact: `TraitInfo::contract_fns`. The parse cache format is now 3.
+- `ghost_trait_impl` refuses an unknown parameter with serde's message (``unknown field `x` ``).
+
 ## 0.8.45
 
 - `quarantined_syntax` takes `variants = [{ type, variant }]`: an enum variant named only where allowed, in every

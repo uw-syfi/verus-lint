@@ -1,4 +1,5 @@
-//! `ghost_trait_impl`: an impl of a trait with ghost items compiles under Verus.
+//! `ghost_trait_impl`: an impl of a trait with ghost items compiles under Verus; with
+//! `contracts = true`, an impl of a trait method with a contract is checked by Verus.
 //!
 //! `cargo verus` compiles a crate with Verus only when its `Cargo.toml` sets
 //! `[package.metadata.verus] verify = true`; every other crate, `verify = false` included, is
@@ -20,41 +21,64 @@
 //! * in a verified crate, the impl is refused when it does not define every ghost item (an impl
 //!   written outside `verus!`).
 //!
+//! `contracts = true` (default false) also indexes a verified crate's trait that declares an
+//! exec method (`exec fn` or no mode) with a `requires`, `ensures`, `returns` or `no_unwind`
+//! clause. Verified code calling the method through the trait assumes that contract of whatever
+//! impl runs, so every impl that defines the method must be code Verus checks. An impl that
+//! defines one (a required method, or an override of a default) is refused when its crate is
+//! not verified, or when it is written outside `verus!` in a verified crate: both are plain
+//! Rust, nothing checks the contract, and plain cargo passes, so the assumption is trusted
+//! without being listed anywhere. A method with a default body counts too, since an override
+//! replaces the verified default; an impl that keeps the default defines nothing unchecked and
+//! passes. A `requires`-only method counts: Verus checks an impl's body under it (callee
+//! preconditions, arithmetic bounds), and an impl it never compiles has no such check. The
+//! finding names the trait, where it is defined and the first such method the impl defines;
+//! the fix is the impl inside `verus!` in a verified crate, where Verus proves it or a method
+//! marked `#[verifier::external_body]` lists the trust (a project confines `external_body`
+//! with its own rule). An impl with ghost items missing gets the E0046 finding instead.
+//!
 //! `cargo verus build` compiles no test code. Test files and `#[cfg(test)]` items follow the
 //! runner's `tests` key as usual; files declared by a parent's `#[cfg(test)] mod name;`
 //! ([`crate::Workspace::cfg_test_module_files`]) are always skipped.
 //!
-//! No parameters. Use `exclude` for an allowlist.
+//! Use `exclude` for an allowlist.
 //!
 //! ```toml
 //! [ast.rules.ghost-trait-impls-verify]
 //! kind = "ghost_trait_impl"
+//! contracts = true   # default false: only ghost items count
 //! ```
 
 use crate::diag::Diagnostic;
 use crate::parse::{ParsedFile, TraitImplInfo};
-use crate::registry::{AstRule, Scope};
+use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Rule id.
 pub const ID: &str = "ghost_trait_impl";
 /// One-line summary.
-pub const SUMMARY: &str =
-    "an impl of a trait with ghost items is in a verified crate and supplies them";
+pub const SUMMARY: &str = "an impl of a trait with ghost items is in a verified crate and supplies them \
+     (`contracts`: an impl of a method with a contract is code Verus checks)";
 
-struct Rule;
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    /// Also judge impls of exec methods with a contract clause.
+    #[serde(default)]
+    contracts: bool,
+}
 
-/// Build the rule. It takes no parameters.
+struct Rule(Params);
+
+/// Build the rule.
 ///
 /// # Errors
-/// Any parameter.
+/// Unknown or malformed parameters.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    if let Some(k) = t.keys().next() {
-        anyhow::bail!("rule `{ID}`: unknown parameter `{k}` (the rule takes none)");
-    }
-    Ok(Box::new(Rule))
+    Ok(Box::new(Rule(params(ID, t)?)))
 }
 
 /// What a crate's manifest says: verified, and the package names it depends on.
@@ -108,8 +132,25 @@ fn read_manifest(text: &str, ws_deps: Option<&toml::Table>) -> Manifest {
     Manifest { verified, deps }
 }
 
-/// A trait with ghost items: crate index, file, line, the ghost items.
-type GhostTrait<'a> = (usize, &'a str, u32, &'a [String]);
+/// A judged trait of a verified crate.
+struct Indexed<'a> {
+    /// Crate index.
+    krate: usize,
+    file: &'a str,
+    line: u32,
+    /// Ghost items an impl must supply.
+    ghost: &'a [String],
+    /// Exec methods with a contract (empty unless `contracts`).
+    contracts: &'a [String],
+}
+
+/// What is wrong with one impl of an indexed trait.
+enum Defect<'a> {
+    /// Ghost items it does not (or, unverified, cannot) supply.
+    Ghost(Vec<&'a str>),
+    /// Contract methods it defines in code Verus does not check.
+    Contract(Vec<&'a str>),
+}
 
 /// Per crate: verified, and the crates it reaches through its dependencies (itself included).
 fn crate_graph(ctx: &WorkspaceCtx<'_>) -> (Vec<bool>, Vec<BTreeSet<usize>>) {
@@ -154,46 +195,78 @@ fn crate_graph(ctx: &WorkspaceCtx<'_>) -> (Vec<bool>, Vec<BTreeSet<usize>>) {
     (manifests.iter().map(|m| m.verified).collect(), reach)
 }
 
-/// The finding for an impl in crate `krate` (`verified` or not) of the trait at `trait_at`
-/// that lacks the ghost items `missing`.
+/// The finding for an impl in crate `krate` (`verified` or not) of the trait at `trait_at`.
 fn finding(
     f: &ParsedFile,
     imp: &TraitImplInfo,
     krate: &str,
     verified: bool,
     trait_at: &str,
-    missing: &[&str],
+    defect: &Defect<'_>,
 ) -> Diagnostic {
     let what = format!(
         "`impl {} for {}`",
         imp.trait_path,
         imp.self_type.as_deref().unwrap_or("..")
     );
-    let items = missing
-        .iter()
-        .map(|m| format!("`{m}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
     let t = &imp.trait_name;
-    let (msg, help) = if verified {
-        (
-            format!(
-                "{what} does not define the ghost items {items} of `{t}` ({trait_at}); Verus \
-                 refuses it with E0046 (missing trait items), plain cargo does not"
-            ),
-            "write the impl inside `verus!` and define every ghost item",
-        )
-    } else {
-        (
-            format!(
-                "{what} is in crate `{krate}`, which Verus does not compile (no \
-                 `[package.metadata.verus] verify = true`), but `{t}` ({trait_at}) has ghost items \
-                 {items}: any Verus build that compiles `{krate}` fails with E0046 (missing trait \
-                 items), while plain cargo passes"
-            ),
-            "set `verify = true` and write the impl inside `verus!` (an `external_body` function \
-             where its contract is trusted), or move the impl into a verified crate",
-        )
+    let unverified = format!(
+        "{what} is in crate `{krate}`, which Verus does not compile (no \
+         `[package.metadata.verus] verify = true`)"
+    );
+    let (msg, help) = match defect {
+        Defect::Ghost(missing) => {
+            let items = missing
+                .iter()
+                .map(|m| format!("`{m}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if verified {
+                (
+                    format!(
+                        "{what} does not define the ghost items {items} of `{t}` ({trait_at}); \
+                         Verus refuses it with E0046 (missing trait items), plain cargo does not"
+                    ),
+                    "write the impl inside `verus!` and define every ghost item",
+                )
+            } else {
+                (
+                    format!(
+                        "{unverified}, but `{t}` ({trait_at}) has ghost items {items}: any Verus \
+                         build that compiles `{krate}` fails with E0046 (missing trait items), \
+                         while plain cargo passes"
+                    ),
+                    "set `verify = true` and write the impl inside `verus!` (an `external_body` \
+                     function where its contract is trusted), or move the impl into a verified \
+                     crate",
+                )
+            }
+        }
+        Defect::Contract(defined) => {
+            let first = defined.first().copied().unwrap_or_default();
+            let more = match defined.len() {
+                0 | 1 => String::new(),
+                n => format!(" (and {} more)", n - 1),
+            };
+            let tail = format!(
+                "`{t}` ({trait_at}) states a contract for `{first}`{more}, which this impl \
+                 defines: verified callers of `{t}` assume that contract, and nothing checks it"
+            );
+            if verified {
+                (
+                    format!("{what} is outside `verus!`, so Verus does not check it, but {tail}"),
+                    "write the impl inside `verus!`, so Verus proves the contract (an \
+                     `external_body` method, with its trust row, where the contract is trusted)",
+                )
+            } else {
+                (
+                    format!("{unverified}, but {tail}"),
+                    "set `verify = true` and write the impl inside `verus!`, so Verus proves the \
+                     contract (an `external_body` method, with its trust row, where the contract \
+                     is trusted), or move the impl into a verified crate",
+                )
+            }
+        }
     };
     Diagnostic::at(&f.path, imp.line, imp.col, msg).help(help)
 }
@@ -203,6 +276,29 @@ fn finding(
 fn names_other_crate(path: &str) -> bool {
     path.split_once("::")
         .is_some_and(|(first, _)| !matches!(first, "crate" | "self" | "super" | ""))
+}
+
+/// What is wrong with `imp` (in a `verified` crate or not) as an impl of `t`, if anything.
+fn defect<'a>(t: &Indexed<'a>, imp: &TraitImplInfo, verified: bool) -> Option<Defect<'a>> {
+    let missing: Vec<&str> = t
+        .ghost
+        .iter()
+        .filter(|r| !verified || !imp.items.contains(r))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Some(Defect::Ghost(missing));
+    }
+    if verified && imp.in_verus {
+        return None;
+    }
+    let defined: Vec<&str> = t
+        .contracts
+        .iter()
+        .filter(|c| imp.items.contains(c))
+        .map(String::as_str)
+        .collect();
+    (!defined.is_empty()).then_some(Defect::Contract(defined))
 }
 
 impl AstRule for Rule {
@@ -217,21 +313,28 @@ impl AstRule for Rule {
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let crates = ctx.crates();
         let (verified, reach) = crate_graph(ctx);
-        let mut ghost: BTreeMap<&str, Vec<GhostTrait<'_>>> = BTreeMap::new();
+        let mut index: BTreeMap<&str, Vec<Indexed<'_>>> = BTreeMap::new();
         for f in &ctx.ws.files {
             let Some(ci) = f.crate_index else { continue };
             if !verified[ci] {
                 continue;
             }
-            for t in f
-                .traits
-                .iter()
-                .filter(|t| !t.ghost_required.is_empty() && !f.is_test_line(t.line))
-            {
-                ghost
-                    .entry(&t.name)
-                    .or_default()
-                    .push((ci, &f.path, t.line, &t.ghost_required));
+            for t in f.traits.iter().filter(|t| !f.is_test_line(t.line)) {
+                let contracts: &[String] = if self.0.contracts {
+                    &t.contract_fns
+                } else {
+                    &[]
+                };
+                if t.ghost_required.is_empty() && contracts.is_empty() {
+                    continue;
+                }
+                index.entry(&t.name).or_default().push(Indexed {
+                    krate: ci,
+                    file: &f.path,
+                    line: t.line,
+                    ghost: &t.ghost_required,
+                    contracts,
+                });
             }
         }
         // Every trait name each crate declares: an unqualified impl path names the crate's own trait.
@@ -254,31 +357,27 @@ impl AstRule for Rule {
                 continue;
             }
             for imp in &f.trait_impls {
-                let Some(traits) = ghost.get(imp.trait_name.as_str()) else {
+                let Some(traits) = index.get(imp.trait_name.as_str()) else {
                     continue;
                 };
                 let own_only = local.contains(&(ci, imp.trait_name.as_str()))
                     && !names_other_crate(&imp.trait_path);
-                let found = traits.iter().find_map(|&(tc, tf, tl, req)| {
-                    if !reach[ci].contains(&tc) || (own_only && tc != ci) {
+                let found = traits.iter().find_map(|t| {
+                    if !reach[ci].contains(&t.krate) || (own_only && t.krate != ci) {
                         return None;
                     }
-                    let missing: Vec<&str> = req
-                        .iter()
-                        .filter(|r| !verified[ci] || !imp.items.contains(r))
-                        .map(String::as_str)
-                        .collect();
-                    (!missing.is_empty()).then_some((tc, tf, tl, missing))
+                    defect(t, imp, verified[ci]).map(|d| (t, d))
                 });
-                if let Some((tc, tf, tl, missing)) = found {
-                    let trait_at = format!("{tf}:{tl}, crate `{}`", crates[tc].name);
+                if let Some((t, d)) = found {
+                    let trait_at =
+                        format!("{}:{}, crate `{}`", t.file, t.line, crates[t.krate].name);
                     out.push(finding(
                         f,
                         imp,
                         &crates[ci].name,
                         verified[ci],
                         &trait_at,
-                        &missing,
+                        &d,
                     ));
                 }
             }
@@ -449,10 +548,172 @@ mod tests {
     }
 
     #[test]
-    fn parameters_are_refused() {
+    fn unknown_parameters_are_refused() {
         let files = [TRAIT_CRATE, TRAIT_SRC];
         let e = check_snippet("ghost_trait_impl", "allow = []", &files).unwrap_err();
-        assert!(e.to_string().contains("unknown parameter `allow`"), "{e}");
+        assert!(e.to_string().contains("unknown field `allow`"), "{e}");
+        let e = check_snippet("ghost_trait_impl", "contracts = \"yes\"", &files).unwrap_err();
+        assert!(e.to_string().contains("contracts"), "{e}");
+    }
+
+    /// A verified crate's traits whose exec methods state contracts, and one that states none.
+    const CONTRACT_SRC: (&str, &str) = (
+        "t/src/lib.rs",
+        "verus! {\npub trait Port {\n    fn name(&self) -> u64;\n    fn put(&mut self, x: u64)\n        requires x < 10;\n    \
+         fn get(&self) -> (r: u64)\n        ensures r < 10;\n}\n\
+         pub trait Defaulted {\n    fn plain(&self);\n    fn d(&self) -> (r: u64)\n        ensures r == 0,\n    { 0 }\n}\n\
+         pub trait Quiet {\n    fn q(&self)\n        no_unwind;\n    fn h(&self) -> u64\n        returns 0u64;\n}\n\
+         pub trait Free {\n    fn f(&self) -> u64;\n    proof fn p(&self) {}\n}\n}\n",
+    );
+
+    /// Plain-Rust impls of every [`CONTRACT_SRC`] trait, as a crate `name` would hold them.
+    const PLAIN_IMPLS: &str = "struct A;\n\
+         impl t::Port for A {\n    fn name(&self) -> u64 { 0 }\n    fn put(&mut self, x: u64) {}\n    fn get(&self) -> u64 { 0 }\n}\n\
+         impl t::Defaulted for A { fn plain(&self) {} }\n\
+         impl t::Defaulted for u8 { fn plain(&self) {} fn d(&self) -> u64 { 1 } }\n\
+         impl t::Quiet for A { fn q(&self) {} fn h(&self) -> u64 { 0 } }\n\
+         impl t::Free for A { fn f(&self) -> u64 { 0 } }\n";
+
+    fn unverified_crate(name: &str) -> String {
+        format!("[package]\nname = \"{name}\"\n[dependencies]\nt = {{ path = \"../t\" }}\n")
+    }
+
+    #[test]
+    fn contracts_refuse_an_unverified_impl() {
+        let manifest = unverified_crate("u");
+        let files = [
+            TRAIT_CRATE,
+            CONTRACT_SRC,
+            ("u/Cargo.toml", manifest.as_str()),
+            ("u/src/lib.rs", PLAIN_IMPLS),
+        ];
+        let d = check_snippet("ghost_trait_impl", "contracts = true", &files).unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        // Port (put first, get too), the Defaulted override, Quiet; not the kept default or Free.
+        assert_eq!(got, [2, 8, 9], "{d:#?}");
+        let m = &d[0].message;
+        assert!(
+            m.contains("crate `u`")
+                && m.contains("`Port` (t/src/lib.rs:2, crate `t`)")
+                && m.contains("contract for `put` (and 1 more)"),
+            "{d:#?}"
+        );
+        assert!(d[1].message.contains("contract for `d`,"), "{d:#?}");
+        assert!(
+            d[2].message.contains("contract for `q` (and 1 more)"),
+            "{d:#?}"
+        );
+        let help = d[0].help.as_deref().unwrap_or_default();
+        assert!(
+            help.contains("verify = true") && help.contains("external_body"),
+            "{d:#?}"
+        );
+        // `verify = false` is the same as no metadata.
+        let manifest = format!("{manifest}[package.metadata.verus]\nverify = false\n");
+        let files = [
+            TRAIT_CRATE,
+            CONTRACT_SRC,
+            ("u/Cargo.toml", manifest.as_str()),
+            ("u/src/lib.rs", PLAIN_IMPLS),
+        ];
+        let got: Vec<_> = check_snippet("ghost_trait_impl", "contracts = true", &files)
+            .unwrap()
+            .iter()
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(got, [2, 8, 9]);
+    }
+
+    #[test]
+    fn contracts_accept_a_verified_impl_inside_verus() {
+        let files = [
+            TRAIT_CRATE,
+            CONTRACT_SRC,
+            (
+                "v/Cargo.toml",
+                "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n[dependencies]\nt = { path = \"../t\" }\n",
+            ),
+            (
+                "v/src/lib.rs",
+                "verus! {\nstruct A;\nimpl t::Port for A {\n    fn name(&self) -> u64 { 0 }\n    fn put(&mut self, x: u64) {}\n    \
+                 #[verifier::external_body]\n    fn get(&self) -> (r: u64) { 0 }\n}\n\
+                 impl t::Quiet for A { fn q(&self) {} fn h(&self) -> u64 { 0 } }\n}\n\
+                 impl t::Defaulted for A { fn plain(&self) {} }\n\
+                 impl t::Free for A { fn f(&self) -> u64 { 0 } }\n\
+                 impl t::Defaulted for u8 { fn plain(&self) {} fn d(&self) -> u64 { 1 } }\n",
+            ),
+        ];
+        let d = check_snippet("ghost_trait_impl", "contracts = true", &files).unwrap();
+        // Only the override written outside `verus!`: plain Rust in a verified crate too.
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [13], "{d:#?}");
+        assert!(
+            d[0].message.contains("is outside `verus!`") && d[0].message.contains("`d`"),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn contracts_off_judges_only_ghost_items() {
+        let manifest = unverified_crate("u");
+        let files = [
+            TRAIT_CRATE,
+            CONTRACT_SRC,
+            ("u/Cargo.toml", manifest.as_str()),
+            ("u/src/lib.rs", PLAIN_IMPLS),
+        ];
+        assert_eq!(lines(&files), Vec::<(String, u32)>::new());
+        let d = check_snippet("ghost_trait_impl", "contracts = false", &files).unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn contracts_ghost_items_take_the_finding() {
+        // `Dev` has a ghost item and a contract method: the impl gets the E0046 finding.
+        let manifest = unverified_crate("u");
+        let files = [
+            TRAIT_CRATE,
+            TRAIT_SRC,
+            ("u/Cargo.toml", manifest.as_str()),
+            (
+                "u/src/lib.rs",
+                "struct D;\nimpl t::Dev for D { fn run(&mut self) -> u64 { 0 } }\n",
+            ),
+        ];
+        let d = check_snippet("ghost_trait_impl", "contracts = true", &files).unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("ghost items `code`"), "{d:#?}");
+    }
+
+    #[test]
+    fn contracts_test_code_follows_the_tests_key() {
+        let manifest = unverified_crate("u");
+        let fixture = format!("#[cfg(test)]\nmod tests {{\n{PLAIN_IMPLS}}}\n");
+        let files = [
+            TRAIT_CRATE,
+            CONTRACT_SRC,
+            ("u/Cargo.toml", manifest.as_str()),
+            ("u/src/lib.rs", fixture.as_str()),
+            ("u/tests/rig.rs", PLAIN_IMPLS),
+        ];
+        let d = check_snippet("ghost_trait_impl", "contracts = true", &files).unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        let got: Vec<_> =
+            check_snippet("ghost_trait_impl", "contracts = true\ntests = true", &files)
+                .unwrap()
+                .iter()
+                .map(|d| (d.file.clone().unwrap(), d.line))
+                .collect();
+        let expect: Vec<(String, u32)> = [4, 10, 11]
+            .into_iter()
+            .map(|l| ("u/src/lib.rs".to_string(), l))
+            .chain(
+                [2, 8, 9]
+                    .into_iter()
+                    .map(|l| ("u/tests/rig.rs".to_string(), l)),
+            )
+            .collect();
+        assert_eq!(got, expect);
     }
 
     #[test]
