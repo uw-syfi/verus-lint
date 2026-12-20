@@ -805,8 +805,7 @@ mod tests {
                 "struct A;\nimpl t::Dev for A { fn run(&mut self) -> u64 { 0 } }\n",
             ),
         ];
-        let cfg =
-            "contracts = true\nallow = [{ file = \"u/src/lib.rs\", impl = \"Dev for A\" }]";
+        let cfg = "contracts = true\nallow = [{ file = \"u/src/lib.rs\", impl = \"Dev for A\" }]";
         let d = check_snippet("ghost_trait_impl", cfg, &files).unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
         assert!(
@@ -828,8 +827,7 @@ mod tests {
                  mod b { pub struct A; impl t::Quiet for A { fn q(&self) {} fn h(&self) -> u64 { 0 } } }\n",
             ),
         ];
-        let cfg =
-            "contracts = true\nallow = [{ file = \"u/src/lib.rs\", impl = \"Quiet for A\" }]";
+        let cfg = "contracts = true\nallow = [{ file = \"u/src/lib.rs\", impl = \"Quiet for A\" }]";
         let d = check_snippet("ghost_trait_impl", cfg, &files).unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(
