@@ -233,9 +233,14 @@ impl Pattern {
             .iter()
             .map(|p| p.ident().and_then(|s| aliases.by_last.get(s)))
             .collect();
-        let r = names.iter().any(Option::is_some).then_some(Resolve {
+        let r = names.iter().any(Option::is_some).then(|| Resolve {
             aliases,
             names: &names,
+            leading: self
+                .leading_segments()
+                .into_iter()
+                .filter(|&(_, next)| names[next - 1].is_some())
+                .collect(),
         });
         (0..toks.len())
             .filter(|&i| self.matches_at(toks, i, r.as_ref()) && !binding_site(toks, i))
@@ -252,7 +257,7 @@ impl Pattern {
         let (Some(r), Some(tok)) = (r, toks.get(i)) else {
             return false;
         };
-        self.leading_segments().into_iter().any(|(k, next)| {
+        r.leading.iter().any(|&(k, next)| {
             r.stands_for(next - 1, tok)
                 && r.aliases.paths(tok).any(|path| {
                     path.len() > k
@@ -355,6 +360,9 @@ impl Pattern {
 struct Resolve<'a> {
     aliases: &'a Aliases,
     names: &'a [Option<&'a BTreeSet<String>>],
+    /// The pattern's leading runs (`k`, the part after the run) whose last segment some name
+    /// stands for.
+    leading: Vec<(usize, usize)>,
 }
 
 impl Resolve<'_> {

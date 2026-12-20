@@ -362,13 +362,14 @@ impl AstRule for Rule {
     }
 
     fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let aliases = ctx.ws.aliases(f);
         let reason = self
             .p
             .reason
             .as_deref()
             .unwrap_or("outside the trusted code");
         for pat in &self.forbid {
-            for i in pat.find_all(&f.tokens, ctx.ws.aliases(f)) {
+            for i in pat.find_all(&f.tokens, aliases) {
                 let t = &f.tokens[i];
                 out.push(
                     Diagnostic::at(&f.path, t.line, t.col, format!("`{}` {reason}", pat.text))
@@ -384,7 +385,7 @@ impl AstRule for Rule {
             .map(|l| l.row_names())
             .unwrap_or_default();
         for pat in &self.tagged {
-            for i in pat.find_all(&f.tokens, ctx.ws.aliases(f)) {
+            for i in pat.find_all(&f.tokens, aliases) {
                 let t = &f.tokens[i];
                 let from = t.line.saturating_sub(cfg.window).max(1);
                 let window: Vec<&str> = (from..=t.line).map(|l| f.line_text(l)).collect();

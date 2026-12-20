@@ -63,6 +63,7 @@ impl AstRule for Rule {
     }
 
     fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let aliases = ctx.ws.aliases(f);
         let help = self
             .p
             .help
@@ -84,7 +85,7 @@ impl AstRule for Rule {
             }
         }
         for (pat, b) in self.pats.iter().zip(&self.p.paths) {
-            for i in pat.find_all(&f.tokens, ctx.ws.aliases(f)) {
+            for i in pat.find_all(&f.tokens, aliases) {
                 let t = &f.tokens[i];
                 // `a::std::net` names a local module `a::std`, not the crate.
                 let qualified = i >= 3
