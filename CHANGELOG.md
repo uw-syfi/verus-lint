@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.49
+
+- Patterns (`tcb_boundary`'s `forbid` and tagged patterns, `quarantined_syntax`, `forbid_use_path`,
+  `declared_premises`, `no_trivial_spec_body`, `forbid_path_in_external_body_ensures`) match a path whatever its
+  generic arguments. A pattern was a run of consecutive tokens, so `Tracked::assume_new` did not match
+  `Tracked::<u8>::assume_new()` and a forbid was bypassed by adding a turbofish. Now, at each `::` between two
+  identifiers of a pattern, the source may give the earlier segment balanced generic arguments with or without a
+  turbofish (`A::<T>::b`, `A::<T, Vec<U>>::b`, `A<T>::b` in a type); the pattern's first segment may be the self type
+  of a qualified path (`<A<T>>::b`, `<x::A>::b`, but not `<A as Tr>::b`); and a call's turbofish before its
+  parenthesis is skipped (`f::<T>(` matches `f(`). A pattern that writes generic arguments itself (`Seq<u8>`) still
+  matches them as written. Imports and aliases are not resolved (`use x::Tracked as T;` then `T::assume_new()`).
+
 ## 0.8.48
 
 - New rule `no_module_broadcast_use` (file): a `broadcast use` item at module scope (directly in a `verus!` block or a
