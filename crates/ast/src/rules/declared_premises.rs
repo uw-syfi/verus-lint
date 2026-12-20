@@ -254,7 +254,11 @@ impl Rule {
                 .iter()
                 .map(|&i| &ctx.ws.files[i])
                 .filter(|f| f.path.starts_with(&src))
-                .any(|f| r.source.iter().any(|p| !p.find_all(&f.tokens).is_empty()))
+                .any(|f| {
+                    r.source
+                        .iter()
+                        .any(|p| !p.find_in(f, ctx.ws.aliases(f)).is_empty())
+                })
         {
             return true;
         }

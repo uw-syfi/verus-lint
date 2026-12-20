@@ -1,7 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.8.52
 
+- Patterns (`tcb_boundary`'s `forbid` and tagged patterns, `quarantined_syntax`, `forbid_use_path`,
+  `declared_premises`, `no_trivial_spec_body`, `forbid_path_in_external_body_ensures`) resolve renamed imports and
+  type aliases. `use vstd::prelude::Tracked as T;` or `type T<A> = Tracked<A>;` and then `T::assume_new()` hid the
+  call from a `Tracked::assume_new` forbid; now the name matches what it stands for. A rule sees the judged file's
+  own renames and aliases plus every exported one (`pub`, `pub(crate)`, ..) of the workspace, so a re-export in one
+  file and a use in another still match; chains resolve (`use Tracked as T; type U = T<u8>;`). A type alias stands
+  for the head of a plain path target only (`type G = Vec<Ghost<u8>>` is a `Vec`). A renamed module covers the
+  pattern's leading segments (`use a::b as X;` then `X::c` matches `a::b::c`). Resolution goes by name, not scope.
+  The file-scope findings cache key includes the workspace's exported aliases.
+- In a macro body a metavariable stands for any path segment of a pattern but the last: `$t::assume_new` and
+  `<$t>::assume_new` match `Tracked::assume_new`, so a macro that builds a forbidden call from its argument is itself
+  a finding. `$crate` is not a metavariable.
 - `forbid_binder_type`: `premise_fns` (needs `roots`). Spec functions that are a theorem's premises without any root's
   `requires` naming them (a claim's antecedent `P ==> Q`, or the open premises a lemma proves it from) are judged and
   followed like a spec function a `requires` calls. An entry is `name` or `a::b::name`, the qualifier's segments in

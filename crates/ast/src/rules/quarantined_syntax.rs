@@ -179,6 +179,7 @@ impl AstRule for Rule {
     }
 
     fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let aliases = ctx.ws.aliases(f);
         let reason = self
             .p
             .reason
@@ -205,7 +206,7 @@ impl AstRule for Rule {
             allows.iter().position(|a| a.item == item)
         };
         for pat in &self.pats {
-            for i in pat.find_all(&f.tokens) {
+            for i in pat.find_in(f, aliases) {
                 let t = &f.tokens[i];
                 if let Some(k) = allowed_at(i) {
                     used[k] = true;
