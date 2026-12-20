@@ -809,8 +809,14 @@ mod tests {
             "contracts = true\nallow = [{ file = \"u/src/lib.rs\", impl = \"Dev for A\" }]";
         let d = check_snippet("ghost_trait_impl", cfg, &files).unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
-        assert!(d.iter().any(|d| d.message.contains("ghost items `code`")), "{d:#?}");
-        assert!(d.iter().any(|d| d.message.contains("keeps out no finding")), "{d:#?}");
+        assert!(
+            d.iter().any(|d| d.message.contains("ghost items `code`")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter().any(|d| d.message.contains("keeps out no finding")),
+            "{d:#?}"
+        );
         // One entry that matches two impls (same trait, same self type name) is a finding.
         let files = [
             TRAIT_CRATE,
@@ -826,7 +832,10 @@ mod tests {
             "contracts = true\nallow = [{ file = \"u/src/lib.rs\", impl = \"Quiet for A\" }]";
         let d = check_snippet("ghost_trait_impl", cfg, &files).unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].message.contains("keeps out more than one impl"), "{d:#?}");
+        assert!(
+            d[0].message.contains("keeps out more than one impl"),
+            "{d:#?}"
+        );
     }
 
     #[test]
