@@ -127,7 +127,7 @@ fn is_verus_at(toks: &[Tok], i: usize) -> bool {
 }
 
 /// The token ranges `(open, close)` of every `verus! { .. }` body (any delimiter, any path spelling).
-fn verus_bodies(toks: &[Tok]) -> Vec<(usize, usize)> {
+pub(crate) fn verus_bodies(toks: &[Tok]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 2 < toks.len() {

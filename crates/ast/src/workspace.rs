@@ -47,7 +47,7 @@ pub struct Workspace {
 
 /// Whether feature `x` of the crate named `krate` is in `[ast] test_features`: listed as
 /// `<krate>/<x>`, or as `<x>` for every crate. A file in no crate matches only the bare form.
-fn listed(set: &BTreeSet<String>, krate: Option<&str>, x: &str) -> bool {
+pub(crate) fn listed(set: &BTreeSet<String>, krate: Option<&str>, x: &str) -> bool {
     set.contains(x) || krate.is_some_and(|k| set.contains(&format!("{k}/{x}")))
 }
 

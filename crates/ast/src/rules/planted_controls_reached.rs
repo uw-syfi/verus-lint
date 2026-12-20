@@ -15,44 +15,62 @@
 //!   an item it switches), unless it sits in a nested function, which carries it instead; or
 //! * with `sites`, being an expected refusal site: verus-mutants files (each path a `.toml` file or
 //!   a directory of them) whose `[planted_features.expect]` table maps a control id to
-//!   `"path.rs::f"` or `"path.rs::Type::f"`, or to `{ site = "..", by = ".." }`. A site with
-//!   `by = "compiler"` does not count: the compiler refuses it, and it is often a function that
-//!   exists only in the planted build.
+//!   `"path.rs::f"`, `"path.rs::Type::f"` or `"path.rs::Trait::f"` (the trait's own method and the
+//!   methods of its impls in that file), to `{ site = "..", by = ".." }`, or to an array of these.
+//!   A site with `by = "compiler"` does not count: the compiler refuses it, and it is often a
+//!   function only the planted build has. A site that names no function of its file is a finding.
 //!
-//! A function that exists only in a planted build (its own `cfg` is false with every control
-//! feature off, as on `#[cfg(feature = "mut-x")] fn check(..)`, or an enclosing item's is) is
-//! neither judged nor a caller.
+//! **Code that runs.** A `cfg` is read with every control feature, `test` and every `[ast]
+//! test_features` feature off. Code it removes then is test code when turning the test options on
+//! keeps it (`#[cfg(test)]`, `any(feature = "test-support", feature = "mut-x")`), and planted code
+//! otherwise (`#[cfg(feature = "mut-x")]`, on an item, a statement or a whole file). Planted code is
+//! neither judged nor a caller. Test code never calls: files matching `[ast] test_files` or
+//! `test_callers` (test-only crates whose files the test globs do not match), `#[cfg(test)]` items
+//! and statements, `[ast] test_features` code, and functions with a `test` attribute (`#[test]`,
+//! `#[tokio::test]`). Ghost code never calls exec code: spec and proof functions, and inside a
+//! `verus!` body the clauses (`requires`, `ensures`, `invariant`, `decreases` ...), `proof { }`
+//! blocks, `assert`/`assume` statements, `let ghost`/`let tracked` and `Ghost(..)`/`Tracked(..)`.
 //!
-//! **Run.** By name, not by path: a function is run when an identifier token equal to its name (a
-//! call `f(..)`, `a::f(..)`, a method call `.f(..)`, `f` passed as a value) appears in code outside
-//! tests that runs:
-//! * outside every function: a `const` or `static`, a `macro_rules!` body, an attribute (a string
-//!   literal in an attribute counts by its identifiers: `#[serde(default = "f")]`); a `use` item
-//!   calls nothing and does not count, nor does the name of a `mod`; or
-//! * in the signature, clauses or body of a function that is itself run or is an entry point: a
-//!   function named `main` or matching `roots` (globs), an `extern` function, one with an attribute
-//!   naming `no_mangle`, `export_name`, `proc_macro`, `proc_macro_derive` or `proc_macro_attribute`,
-//!   and a method of an impl of a trait the workspace does not define (the compiler or a dependency
-//!   calls `drop`, `fmt`, `next` or `from` without naming them). A method of a workspace trait's
-//!   impl is run like any function: by a mention of its name.
+//! **Run.** A shipped exec function runs when it is an entry point or a mention in run code
+//! resolves to it. Entry points: a function named `main` or matching `roots` (globs), an `extern`
+//! function, one with an attribute naming `no_mangle`, `export_name`, `proc_macro`,
+//! `proc_macro_derive` or `proc_macro_attribute`, and a method of an impl of a trait the workspace
+//! does not define (the compiler or a dependency calls `drop`, `fmt`, `next` or `from` unnamed).
+//! Run code is the body, signature and own outer attributes of a function that runs, and code
+//! outside every function (a `const`, `static`, `macro_rules!` body, an attribute of a non-function
+//! item: any identifier there, not only calls; a `use` item and a `mod` name do not count). A
+//! mention is an identifier token, resolved by how it is written:
+//! * `f` alone (a call, or `f` passed as a value): the file's own free functions `f` and the
+//!   functions its `use` items import as `f` (resolved as `Q::f` by the import's path); with neither,
+//!   every free function `f` when the file has a glob import or the mention is in a `macro_rules!`
+//!   body, and nothing otherwise (a local variable, a standard library function);
+//! * `.f`: every method `f`;
+//! * `Q::f`: the functions `f` whose impl type, impl trait, trait, module (the file's or an inline
+//!   `mod`'s, or a `#[path]` name) or crate (for its root module) is `Q` or a `type` alias target of
+//!   `Q`; `Self::f`: every method `f`; and every function `f` when no function `f` answers to `Q`, or
+//!   a module or crate `Q` re-exports `f` or a glob (a `pub` or `pub(..)` `use`);
+//! * every function `f` for a path through a macro variable (`$m::f`), `self::`, `super::`,
+//!   `crate::`, a qualified type (`<T as Tr>::f`), and for each word of a string attribute value that
+//!   names a function (`default`, `with`, `deserialize_with`, `serialize_with`,
+//!   `skip_serializing_if`: serde's).
 //!
-//! A `use path::f as g` rename makes a mention of `g` count for `f`. Test code never runs a
-//! function: files matching `[ast] test_files`, `#[cfg(test)]` items, `[ast] test_features` code,
-//! functions with a `test` attribute (`#[test]`, `#[tokio::test]`), and files matching
-//! `test_callers` (test-only crates whose files the test globs do not match).
+//! A `use path::f as g` rename makes a mention of `g` in that file (outside its test and planted
+//! code) count for `f`.
 //!
-//! **Limits.** Matching by name is lenient, so the rule misses some unrun checks and never refuses a
-//! check whose name a run function mentions: a run function, field or variable sharing the check's
-//! name hides it, and so do a call written only under a planted feature (a `#[cfg(feature = "mut-x")]`
-//! statement), a mention in a `const` that nothing reads, and a mention in a spec clause of a run
-//! function. A check that is a method of an impl of a trait outside the workspace is an entry point
-//! and never judged. A name assembled by a macro (`paste!`) is invisible: a check called only that
-//! way is refused; list it in `roots` or `allow`. A `cfg` on an out-of-line `mod name;` is not followed
-//! into the module's file: a control so gated is not seen, and the module's code counts as shipped.
+//! **Limits.** Resolution is by name and coarse paths, so the rule misses some unrun checks and does
+//! not refuse a check a run function calls through any of these forms: a run function's mention of
+//! another function with the same name and form hides a check (any method `.check`; a free `check`
+//! named under a glob import or in a macro body; `Q::check` where another module is also named `Q`),
+//! and so does any identifier outside every function (a struct field, a constant nothing reads). A call under `if cfg!(feature = "mut-x") { .. }` counts. A check that is a method
+//! of an impl of a trait outside the workspace is an entry point and never judged. A `main` in
+//! `examples/`, `benches/`, `build.rs` or a `.rs` file no module declares counts as an entry point.
+//! A call written only in code a macro assembles (`paste!`) or in a file `include!`d from `OUT_DIR`
+//! is invisible: such a check is refused; list it in `roots` or `allow`. A `cfg` on an out-of-line
+//! `mod name;` is not followed into the module's file.
 //!
-//! * `allow`: `[{ file, item, reason }]`, the per-function baseline (`item` is `f` or `Type::f`;
-//!   `reason` says why, non-empty). An entry that keeps out no finding is itself a finding, so the
-//!   list only shrinks.
+//! * `allow`: `[{ file, item, reason }]`, the per-function baseline (`item` is `f` for a free
+//!   function, `Type::f` or `Trait::f` for a method; `reason` says why, non-empty). An entry that
+//!   keeps out no finding is itself a finding, so an entry goes once its function runs or is gone.
 //! * `help`: replaces the help line.
 //!
 //! ```toml
@@ -68,18 +86,18 @@ use crate::diag::Diagnostic;
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::forbid_type_pattern::name_matches;
-use crate::rules::no_feature_cfg_in_verus::{match_delim, match_open, split_commas};
-use crate::workspace::{WorkspaceCtx, globset};
+use crate::rules::no_feature_cfg_in_verus::{match_delim, match_open, split_commas, verus_bodies};
+use crate::workspace::{WorkspaceCtx, globset, listed};
 use anyhow::{Result, bail};
 use globset::GlobSet;
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Rule id.
 pub const ID: &str = "planted_controls_reached";
 /// One-line summary.
-pub const SUMMARY: &str = "an exec function a planted control guards is run by code outside tests (reached from an entry point by name)";
+pub const SUMMARY: &str = "an exec function a planted control guards is run by code outside tests (reached from an entry point)";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,8 +153,7 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     Ok(Box::new(Rule { p, test_callers }))
 }
 
-/// A `cfg` predicate's value in a shipped build: every control feature off and `test` off; any
-/// other option unknown.
+/// A predicate's value when some options are known off (or on) and the rest unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tri {
     False,
@@ -152,22 +169,84 @@ impl Tri {
             Self::Unknown => Self::Unknown,
         }
     }
+
+    fn all(vals: &[Self]) -> Self {
+        if vals.contains(&Self::False) {
+            Self::False
+        } else if vals.iter().all(|v| *v == Self::True) {
+            Self::True
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn any(vals: &[Self]) -> Self {
+        if vals.contains(&Self::True) {
+            Self::True
+        } else if vals.iter().all(|v| *v == Self::False) {
+            Self::False
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
-/// `item` names `func` (its bare name, or `Type::name`).
-fn names(item: &str, func: &FnInfo) -> bool {
-    item == func.name
-        || func
-            .impl_self
-            .as_ref()
-            .is_some_and(|s| item == format!("{s}::{}", func.name))
+/// What a `cfg` keeps: code a shipped build compiles, test code, or planted code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Shipped,
+    Test,
+    Planted,
 }
 
-/// The name `func` is reported by: `Type::name` in an impl, else `name`.
-fn qualified(func: &FnInfo) -> String {
-    func.impl_self
-        .as_ref()
-        .map_or_else(|| func.name.clone(), |s| format!("{s}::{}", func.name))
+/// A predicate's value in a shipped build (control and test options off) and in a test build (test
+/// options on, controls off).
+#[derive(Debug, Clone, Copy)]
+struct Value {
+    shipped: Tri,
+    test: Tri,
+}
+
+impl Value {
+    const UNKNOWN: Self = Self {
+        shipped: Tri::Unknown,
+        test: Tri::Unknown,
+    };
+
+    const fn gate(self) -> Gate {
+        match (self.shipped, self.test) {
+            (Tri::False, Tri::False) => Gate::Planted,
+            (Tri::False, _) => Gate::Test,
+            _ => Gate::Shipped,
+        }
+    }
+}
+
+/// How an identifier mentions a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Mention<'a> {
+    /// `f` alone: a free function.
+    Bare(&'a str),
+    /// `.f`: a method.
+    Method(&'a str),
+    /// `Q::f`.
+    Path(&'a str, &'a str),
+    /// Any function `f`.
+    Any(&'a str),
+    /// `f` alone, defined in the file at the path: that file's free functions `f`.
+    InFile(&'a str, &'a str),
+}
+
+impl<'a> Mention<'a> {
+    const fn name(self) -> &'a str {
+        match self {
+            Self::Bare(n)
+            | Self::Method(n)
+            | Self::Path(_, n)
+            | Self::Any(n)
+            | Self::InFile(_, n) => n,
+        }
+    }
 }
 
 /// An identifier's name, `r#` dropped.
@@ -185,100 +264,55 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
         })
 }
 
+/// Attribute keys whose string value names a function (serde's).
+const FN_KEYS: &[&str] = &[
+    "default",
+    "with",
+    "deserialize_with",
+    "serialize_with",
+    "skip_serializing_if",
+];
+
+/// Clause keywords inside `verus!` whose text up to the next `{` or `;` is ghost code.
+const CLAUSES: &[&str] = &[
+    "requires",
+    "recommends",
+    "ensures",
+    "invariant",
+    "invariant_except_break",
+    "decreases",
+    "opens_invariants",
+];
+
+/// Modifiers that may stand between a function's attributes and its `fn` keyword (a visibility's
+/// or `spec(checked)`'s parenthesized part and an ABI string are skipped as groups and literals).
+const MODIFIERS: &[&str] = &[
+    "pub",
+    "const",
+    "async",
+    "unsafe",
+    "extern",
+    "default",
+    "open",
+    "closed",
+    "spec",
+    "proof",
+    "exec",
+    "broadcast",
+    "axiom",
+    "uninterp",
+];
+
 /// One attribute ([`Rule::attr`]).
 struct Attr {
     /// Index of its closing `]`.
     end: usize,
     /// An inner attribute (`#![..]`).
     inner: bool,
-    /// Its value as a `cfg` in a shipped build; `None` for any other attribute.
-    cfg: Option<Tri>,
+    /// Its value as a `cfg`; `None` for any other attribute.
+    cfg: Option<Value>,
     /// The control features it names (a `cfg_attr`'s whole arguments).
     controls: BTreeSet<String>,
-}
-
-impl Rule {
-    fn is_control(&self, feature: &str) -> bool {
-        self.p.features.iter().any(|g| name_matches(feature, g))
-    }
-
-    /// The value of the predicate `toks` in a shipped build, and the control features it names.
-    fn eval(&self, toks: &[Tok], named: &mut BTreeSet<String>) -> Tri {
-        let Some(first) = toks.first() else {
-            return Tri::Unknown;
-        };
-        if first.kind != TokKind::Ident {
-            return Tri::Unknown;
-        }
-        if (first.is_ident("not") || first.is_ident("any") || first.is_ident("all"))
-            && toks.get(1).is_some_and(|t| t.is_punct("("))
-            && let Some(close) = match_delim(toks, 1)
-        {
-            let vals: Vec<Tri> = split_commas(&toks[2..close])
-                .into_iter()
-                .map(|p| self.eval(p, named))
-                .collect();
-            return match first.text.as_str() {
-                "not" => vals.first().map_or(Tri::Unknown, |v| v.not()),
-                "all" if vals.contains(&Tri::False) => Tri::False,
-                "all" if vals.iter().all(|v| *v == Tri::True) => Tri::True,
-                "any" if vals.contains(&Tri::True) => Tri::True,
-                "any" if vals.iter().all(|v| *v == Tri::False) => Tri::False,
-                _ => Tri::Unknown,
-            };
-        }
-        if first.is_ident("test") && toks.len() == 1 {
-            return Tri::False;
-        }
-        if first.is_ident("feature")
-            && toks.get(1).is_some_and(|t| t.is_punct("="))
-            && let Some(v) = toks.get(2).and_then(Tok::str_value)
-            && self.is_control(v)
-        {
-            named.insert(v.to_string());
-            return Tri::False;
-        }
-        Tri::Unknown
-    }
-
-    /// The attribute whose `#` is at `hash` (outer `#[..]` or inner `#![..]`), if one starts there.
-    fn attr(&self, toks: &[Tok], hash: usize) -> Option<Attr> {
-        let inner = toks.get(hash + 1).is_some_and(|t| t.is_punct("!"));
-        let open = if inner { hash + 2 } else { hash + 1 };
-        if !toks.get(open).is_some_and(|t| t.is_punct("[")) {
-            return None;
-        }
-        let end = match_delim(toks, open)?;
-        let mut attr = Attr {
-            end,
-            inner,
-            cfg: None,
-            controls: BTreeSet::new(),
-        };
-        let path = toks.get(open + 1);
-        let args = toks
-            .get(open + 2)
-            .filter(|t| t.is_punct("("))
-            .and_then(|_| match_delim(toks, open + 2))
-            .filter(|&close| close < end)
-            .map(|close| &toks[open + 3..close]);
-        match (path, args) {
-            (Some(p), Some(args)) if p.is_ident("cfg") => {
-                attr.cfg = Some(self.eval(args, &mut attr.controls));
-            }
-            (Some(p), Some(args)) if p.is_ident("cfg_attr") => {
-                for piece in split_commas(args) {
-                    for (at, tok) in piece.iter().enumerate() {
-                        if tok.is_ident("feature") {
-                            self.eval(&piece[at..], &mut attr.controls);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        Some(attr)
-    }
 }
 
 /// Is the attribute whose `#` is at `hash` and closing `]` at `end` an entry-point marker, a test
@@ -312,24 +346,116 @@ fn marker(toks: &[Tok], hash: usize, end: usize) -> (bool, bool) {
     (entry, last == Some("test"))
 }
 
-/// Modifiers that may stand between a function's attributes and its `fn` keyword (a visibility's
-/// or `spec(checked)`'s parenthesized part and an ABI string are skipped as groups and literals).
-const MODIFIERS: &[&str] = &[
-    "pub",
-    "const",
-    "async",
-    "unsafe",
-    "extern",
-    "default",
-    "open",
-    "closed",
-    "spec",
-    "proof",
-    "exec",
-    "broadcast",
-    "axiom",
-    "uninterp",
-];
+/// The token range `(open, close)` of the innermost group holding the token at `at`, or `None` at
+/// the top of the file.
+fn enclosing_group(toks: &[Tok], at: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let open = (0..at).rev().find(|&k| match toks[k].kind {
+        TokKind::Close => {
+            depth += 1;
+            false
+        }
+        TokKind::Open if depth > 0 => {
+            depth -= 1;
+            false
+        }
+        TokKind::Open => true,
+        _ => false,
+    })?;
+    match_delim(toks, open).map(|close| (open, close))
+}
+
+/// The last token of the item or statement starting at `from` (past its outer attributes): the
+/// brace group closing its first `{` at depth 0, or its `;` or `,`. `None` when it is a function (a
+/// function's attributes are its own) or nothing closes it.
+fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
+    let mut at = from;
+    while toks.get(at).is_some_and(|t| t.is_punct("#"))
+        && toks.get(at + 1).is_some_and(|t| t.is_punct("["))
+    {
+        at = match_delim(toks, at + 1)? + 1;
+    }
+    while at < toks.len() {
+        let tok = &toks[at];
+        if tok.is_ident("fn") && toks.get(at + 1).is_some_and(|t| t.kind == TokKind::Ident) {
+            return None;
+        }
+        match tok.kind {
+            TokKind::Open if tok.is_punct("{") => return match_delim(toks, at),
+            TokKind::Open => at = match_delim(toks, at)?,
+            TokKind::Close => return Some(at.saturating_sub(1)),
+            _ if tok.is_punct(";") || tok.is_punct(",") => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// From `from`, the last token of a ghost statement (`clause = false`: up to its `;`, or through
+/// the brace group after a `by`, as in `assert(p) by { .. }`) or clause (up to, not including, the
+/// next `{` or through the next `;`); never past the enclosing group.
+fn ghost_end(toks: &[Tok], from: usize, clause: bool) -> usize {
+    let mut at = from;
+    let mut by = false;
+    while at < toks.len() {
+        let tok = &toks[at];
+        match tok.kind {
+            TokKind::Open if tok.is_punct("{") && (clause || !by) => return at - 1,
+            TokKind::Open => match match_delim(toks, at) {
+                Some(close) if tok.is_punct("{") => return close,
+                Some(close) => at = close,
+                None => return toks.len() - 1,
+            },
+            TokKind::Close => return at - 1,
+            _ if tok.is_punct(";") => return at,
+            _ if tok.is_ident("by") => by = true,
+            _ => {}
+        }
+        at += 1;
+    }
+    toks.len().saturating_sub(1)
+}
+
+/// Per token of a file: inside ghost code of a `verus!` body (see the module docs).
+fn ghost_tokens(toks: &[Tok]) -> Vec<bool> {
+    let mut ghost = vec![false; toks.len()];
+    for (open, close) in verus_bodies(toks) {
+        let mut at = open + 1;
+        while at < close {
+            let tok = &toks[at];
+            let next = toks.get(at + 1);
+            let span = if tok.is_ident("proof") && next.is_some_and(|n| n.is_punct("{")) {
+                match_delim(toks, at + 1).map(|c| (at, c))
+            } else if (tok.is_ident("Ghost") || tok.is_ident("Tracked"))
+                && next.is_some_and(|n| n.is_punct("("))
+            {
+                match_delim(toks, at + 1).map(|c| (at, c))
+            } else if (tok.is_ident("assert") || tok.is_ident("assume"))
+                && next.is_some_and(|n| !n.is_punct("!"))
+            {
+                Some((at, ghost_end(toks, at + 1, false)))
+            } else if tok.is_ident("let")
+                && next.is_some_and(|n| n.is_ident("ghost") || n.is_ident("tracked"))
+                && toks.get(at + 2).is_some_and(|n| n.kind == TokKind::Ident)
+            {
+                Some((at, ghost_end(toks, at + 2, false)))
+            } else if tok.kind == TokKind::Ident && CLAUSES.contains(&ident(tok)) {
+                Some((at, ghost_end(toks, at + 1, true)))
+            } else {
+                None
+            };
+            match span {
+                Some((first, last)) if last >= first => {
+                    ghost[first..=last.min(close)].fill(true);
+                    at = last + 1;
+                }
+                _ => at += 1,
+            }
+        }
+    }
+    ghost
+}
 
 /// One function, its token range and what the rule knows of it.
 struct Node<'a> {
@@ -349,8 +475,13 @@ struct Node<'a> {
     entry: bool,
     /// Its planted controls (features, or the ids of the expected sites naming it).
     controls: BTreeSet<String>,
-    /// Names its own tokens mention (a nested function's are its own).
-    mentions: HashSet<&'a str>,
+    /// Mentions its own tokens make (a nested function's are its own).
+    mentions: HashSet<Mention<'a>>,
+    /// The trait whose body holds it.
+    trait_name: Option<&'a str>,
+    /// The module names it lives under (its inline `mod`'s, else its file's), and its crate's name
+    /// at a crate root.
+    modules: Vec<String>,
 }
 
 impl Node<'_> {
@@ -358,20 +489,81 @@ impl Node<'_> {
     const fn shipped(&self) -> bool {
         !self.test && !self.planted
     }
+
+    /// Exec code outside tests that a shipped build compiles: it can run and call.
+    fn runs(&self) -> bool {
+        self.shipped() && self.info.mode == FnMode::Exec
+    }
+
+    const fn is_method(&self) -> bool {
+        self.info.impl_self.is_some() || self.info.impl_trait.is_some() || self.info.in_trait
+    }
+
+    /// The name it is reported by: `Type::name` or `Trait::name` for a method, else `name`.
+    fn qualified(&self) -> String {
+        self.info
+            .impl_self
+            .as_deref()
+            .or(self.trait_name)
+            .map_or_else(
+                || self.info.name.clone(),
+                |owner| format!("{owner}::{}", self.info.name),
+            )
+    }
+
+    /// Does path qualifier `q` name its impl type, impl trait, trait, module or crate?
+    fn answers_to(&self, q: &str) -> bool {
+        self.info.impl_self.as_deref() == Some(q)
+            || self.info.impl_trait.as_deref() == Some(q)
+            || self.trait_name == Some(q)
+            || self.modules.iter().any(|m| m == q)
+    }
+
+    /// Does expected site item `item` (`f`, `Type::f`, `Trait::f`) name it?
+    fn named_by_site(&self, item: &str) -> bool {
+        match item.rsplit_once("::") {
+            Some((owner, name)) => {
+                name == self.info.name
+                    && (self.info.impl_self.as_deref() == Some(owner)
+                        || self.info.impl_trait.as_deref() == Some(owner)
+                        || self.trait_name == Some(owner))
+            }
+            None => item == self.info.name,
+        }
+    }
+
+    /// Does allow entry item `item` name it exactly (`Type::f` or `Trait::f` for a method)?
+    fn named_by_allow(&self, item: &str) -> bool {
+        if self.is_method() {
+            item == self.qualified()
+        } else {
+            item == self.info.name
+        }
+    }
 }
 
-/// What the token pass gathers, from one file or merged from all.
+/// Facts of the whole workspace the per-file pass reads.
+struct Pre<'a> {
+    /// Names of exec functions: the only names worth recording.
+    known: HashSet<&'a str>,
+    /// Per file path: its module names (its file's, `#[path]` names, its crate's at a crate root).
+    modules: HashMap<&'a str, Vec<String>>,
+}
+
+/// What the per-file pass gathers, from one file or merged from all.
 #[derive(Default)]
 struct Graph<'a> {
     nodes: Vec<Node<'a>>,
-    /// Names mentioned outside every function in shipped code.
-    top: HashSet<&'a str>,
+    /// Mentions outside every function in shipped code.
+    top: HashSet<Mention<'a>>,
     /// Names mentioned in test code.
     in_tests: HashSet<&'a str>,
-    /// `use .. as rename`: rename -> original names.
-    renames: HashMap<&'a str, BTreeSet<&'a str>>,
     /// Trait names the workspace defines.
     traits: HashSet<&'a str>,
+    /// Module or crate name -> names its visible `use` items re-export, and whether one is a glob.
+    imports: HashMap<String, (HashSet<&'a str>, bool)>,
+    /// `type` alias -> the identifiers of its target.
+    aliases: HashMap<&'a str, Vec<&'a str>>,
 }
 
 impl Graph<'_> {
@@ -379,56 +571,254 @@ impl Graph<'_> {
         self.nodes.extend(other.nodes);
         self.top.extend(other.top);
         self.in_tests.extend(other.in_tests);
-        for (rename, names) in other.renames {
-            self.renames.entry(rename).or_default().extend(names);
-        }
         self.traits.extend(other.traits);
+        for (module, (names, glob)) in other.imports {
+            let e = self.imports.entry(module).or_default();
+            e.0.extend(names);
+            e.1 |= glob;
+        }
+        for (alias, targets) in other.aliases {
+            self.aliases.entry(alias).or_default().extend(targets);
+        }
         self
     }
 }
 
-/// Per line of one file: test code, and code of items gated on control features only.
-struct LineFlags {
-    test: Vec<bool>,
-    planted: Vec<bool>,
-    file_test: bool,
+/// Per line of one file, what its items' `cfg`s keep (the parser's spans of gated items).
+struct LineGates {
+    gates: Vec<Gate>,
+    default: Gate,
 }
 
-impl LineFlags {
-    fn test(&self, line: u32) -> bool {
-        self.test
+impl LineGates {
+    fn at(&self, line: u32) -> Gate {
+        self.gates
             .get(line as usize)
             .copied()
-            .unwrap_or(self.file_test)
+            .unwrap_or(self.default)
     }
+}
 
-    fn planted(&self, line: u32) -> bool {
-        self.planted.get(line as usize).copied().unwrap_or(false)
+/// The module name of a file from its path in its crate (`src/a/b.rs` and `src/a/b/mod.rs`: `b`);
+/// `None` for a crate root (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, `build.rs`, `tests/x.rs`).
+fn file_module(rel: &str) -> Option<String> {
+    let stem = rel.strip_suffix(".rs")?;
+    let in_src = stem.strip_prefix("src/");
+    if matches!(stem, "src/lib" | "src/main" | "build")
+        || in_src.is_some_and(|s| s.strip_prefix("bin/").is_some_and(|b| !b.contains('/')))
+        || ["tests/", "examples/", "benches/"]
+            .iter()
+            .any(|d| stem.strip_prefix(d).is_some_and(|s| !s.contains('/')))
+    {
+        return None;
     }
+    let stem = stem.strip_suffix("/mod").unwrap_or(stem);
+    Some(stem.rsplit('/').next().unwrap_or(stem).to_string())
+}
+
+/// `a/b/../c` -> `a/c`.
+fn normalize(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
+/// The mention the identifier at `at` makes, by how it is written ([`Mention`]).
+fn mention(toks: &[Tok], at: usize) -> Mention<'_> {
+    let name = ident(&toks[at]);
+    let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| t.is_punct(s));
+    if at >= 1 && is(at - 1, ".") && !(at >= 2 && is(at - 2, ".")) {
+        return Mention::Method(name);
+    }
+    if at >= 2 && is(at - 1, ":") && is(at - 2, ":") {
+        let Some(q) = at.checked_sub(3).map(|k| &toks[k]) else {
+            return Mention::Any(name);
+        };
+        if q.kind != TokKind::Ident
+            || (at >= 4 && is(at - 4, "$"))
+            || matches!(ident(q), "crate" | "self" | "super")
+        {
+            return Mention::Any(name);
+        }
+        return Mention::Path(ident(q), name);
+    }
+    Mention::Bare(name)
+}
+
+/// The token ranges `(open, close)` of every `macro_rules!` body.
+fn macro_bodies(toks: &[Tok]) -> Vec<(usize, usize)> {
+    (0..toks.len().saturating_sub(3))
+        .filter(|&k| {
+            toks[k].is_ident("macro_rules")
+                && toks[k + 1].is_punct("!")
+                && toks[k + 2].kind == TokKind::Ident
+        })
+        .filter_map(|k| match_delim(toks, k + 3).map(|close| (k + 3, close)))
+        .collect()
+}
+
+/// A file's facts the per-file pass needs besides the file.
+struct FileCtx<'p, 'a> {
+    krate: Option<&'p str>,
+    pre: &'p Pre<'a>,
+    test_features: &'p BTreeSet<String>,
 }
 
 impl Rule {
-    fn line_flags(&self, file: &ParsedFile, file_test: bool) -> LineFlags {
-        let len = file.lines as usize + 2;
-        let mut test = vec![file_test; len];
-        for &(first, last) in &file.test_spans {
-            test[first as usize..=(last as usize).min(len - 1)].fill(true);
-        }
-        let mut planted = vec![false; len];
-        for (first, last, features) in &file.feature_spans {
-            if !features.is_empty() && features.iter().all(|x| self.is_control(x)) {
-                planted[*first as usize..=(*last as usize).min(len - 1)].fill(true);
-            }
-        }
-        LineFlags {
-            test,
-            planted,
-            file_test,
-        }
+    fn is_control(&self, feature: &str) -> bool {
+        self.p.features.iter().any(|g| name_matches(feature, g))
     }
 
-    /// The nodes of one file, sorted by start: their token ranges, outer attributes and modifiers.
-    fn file_nodes<'a>(&self, file: &'a ParsedFile, file_test: bool) -> Vec<Node<'a>> {
+    /// The value of the predicate `toks`, and the control features it names. `test_feature`: is a
+    /// feature in `[ast] test_features` for this file's crate?
+    fn eval(
+        &self,
+        toks: &[Tok],
+        test_feature: &dyn Fn(&str) -> bool,
+        named: &mut BTreeSet<String>,
+    ) -> Value {
+        let Some(first) = toks.first() else {
+            return Value::UNKNOWN;
+        };
+        if first.kind != TokKind::Ident {
+            return Value::UNKNOWN;
+        }
+        if (first.is_ident("not") || first.is_ident("any") || first.is_ident("all"))
+            && toks.get(1).is_some_and(|t| t.is_punct("("))
+            && let Some(close) = match_delim(toks, 1)
+        {
+            let vals: Vec<Value> = split_commas(&toks[2..close])
+                .into_iter()
+                .map(|p| self.eval(p, test_feature, named))
+                .collect();
+            let shipped: Vec<Tri> = vals.iter().map(|v| v.shipped).collect();
+            let test: Vec<Tri> = vals.iter().map(|v| v.test).collect();
+            return match first.text.as_str() {
+                "not" => vals.first().map_or(Value::UNKNOWN, |v| Value {
+                    shipped: v.shipped.not(),
+                    test: v.test.not(),
+                }),
+                "all" => Value {
+                    shipped: Tri::all(&shipped),
+                    test: Tri::all(&test),
+                },
+                _ => Value {
+                    shipped: Tri::any(&shipped),
+                    test: Tri::any(&test),
+                },
+            };
+        }
+        if first.is_ident("test") && toks.len() == 1 {
+            return Value {
+                shipped: Tri::False,
+                test: Tri::True,
+            };
+        }
+        if first.is_ident("feature")
+            && toks.get(1).is_some_and(|t| t.is_punct("="))
+            && let Some(v) = toks.get(2).and_then(Tok::str_value)
+        {
+            if self.is_control(v) {
+                named.insert(v.to_string());
+                return Value {
+                    shipped: Tri::False,
+                    test: Tri::False,
+                };
+            }
+            if test_feature(v) {
+                return Value {
+                    shipped: Tri::False,
+                    test: Tri::True,
+                };
+            }
+        }
+        Value::UNKNOWN
+    }
+
+    /// The attribute whose `#` is at `hash` (outer `#[..]` or inner `#![..]`), if one starts there.
+    fn attr(&self, toks: &[Tok], hash: usize, test_feature: &dyn Fn(&str) -> bool) -> Option<Attr> {
+        let inner = toks.get(hash + 1).is_some_and(|t| t.is_punct("!"));
+        let open = if inner { hash + 2 } else { hash + 1 };
+        if !toks.get(open).is_some_and(|t| t.is_punct("[")) {
+            return None;
+        }
+        let end = match_delim(toks, open)?;
+        let mut attr = Attr {
+            end,
+            inner,
+            cfg: None,
+            controls: BTreeSet::new(),
+        };
+        let path = toks.get(open + 1);
+        let args = toks
+            .get(open + 2)
+            .filter(|t| t.is_punct("("))
+            .and_then(|_| match_delim(toks, open + 2))
+            .filter(|&close| close < end)
+            .map(|close| &toks[open + 3..close]);
+        match (path, args) {
+            (Some(p), Some(args)) if p.is_ident("cfg") => {
+                attr.cfg = Some(self.eval(args, test_feature, &mut attr.controls));
+            }
+            (Some(p), Some(args)) if p.is_ident("cfg_attr") => {
+                for piece in split_commas(args) {
+                    for (at, tok) in piece.iter().enumerate() {
+                        if tok.is_ident("feature") {
+                            self.eval(&piece[at..], test_feature, &mut attr.controls);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some(attr)
+    }
+
+    fn line_gates(
+        &self,
+        file: &ParsedFile,
+        file_test: bool,
+        test_feature: &dyn Fn(&str) -> bool,
+    ) -> LineGates {
+        let default = if file_test { Gate::Test } else { Gate::Shipped };
+        let len = file.lines as usize + 2;
+        let mut gates = vec![default; len];
+        for (first, last, features) in &file.feature_spans {
+            let ours = |x: &String| self.is_control(x) || test_feature(x);
+            if !features.is_empty() && features.iter().all(ours) {
+                let gate = if features.iter().any(|x| test_feature(x)) {
+                    Gate::Test
+                } else {
+                    Gate::Planted
+                };
+                for g in &mut gates[*first as usize..=(*last as usize).min(len - 1)] {
+                    if *g == Gate::Shipped {
+                        *g = gate;
+                    }
+                }
+            }
+        }
+        for &(first, last) in &file.test_spans {
+            gates[first as usize..=(last as usize).min(len - 1)].fill(Gate::Test);
+        }
+        LineGates { gates, default }
+    }
+
+    /// The nodes of one file, sorted by head: their token ranges, outer attributes and modifiers.
+    fn file_nodes<'a>(
+        &self,
+        file: &'a ParsedFile,
+        file_test: bool,
+        test_feature: &dyn Fn(&str) -> bool,
+    ) -> Vec<Node<'a>> {
         let toks = &file.tokens;
         let mut out = Vec::new();
         for info in &file.fns {
@@ -460,6 +850,8 @@ impl Rule {
                     || self.p.roots.iter().any(|r| name_matches(&info.name, r)),
                 controls: BTreeSet::new(),
                 mentions: HashSet::new(),
+                trait_name: None,
+                modules: Vec::new(),
             };
             // Back over modifiers (`pub(crate)`, `extern "C"`) and outer attributes.
             let mut head = start;
@@ -481,11 +873,15 @@ impl Rule {
                     && toks[open - 1].is_punct("#")
                 {
                     head = open - 1;
-                    if let Some(attr) = self.attr(toks, head) {
+                    if let Some(attr) = self.attr(toks, head, test_feature) {
                         let (entry, test) = marker(toks, head, attr.end);
                         node.entry |= entry;
                         node.test |= test;
-                        node.planted |= attr.cfg == Some(Tri::False);
+                        match attr.cfg.map(Value::gate) {
+                            Some(Gate::Test) => node.test = true,
+                            Some(Gate::Planted) => node.planted = true,
+                            _ => {}
+                        }
                         node.controls.extend(attr.controls);
                     }
                 } else {
@@ -495,29 +891,65 @@ impl Rule {
             node.head = head;
             out.push(node);
         }
-        out.sort_by_key(|n| (n.start, std::cmp::Reverse(n.end)));
+        out.sort_by_key(|n| (n.head, std::cmp::Reverse(n.end)));
         out
     }
 
-    /// One file's nodes, mentions, renames and traits.
+    /// One file's nodes, mentions and facts.
     #[allow(clippy::too_many_lines, reason = "one pass over the tokens")]
-    /// `known`: the names a mention can run (functions and `use .. as` renames); others are not recorded.
-    fn gather<'a>(&self, file: &'a ParsedFile, known: &HashSet<&str>) -> Graph<'a> {
+    fn gather<'a>(&self, file: &'a ParsedFile, fc: &FileCtx<'_, '_>) -> Graph<'a> {
         let mut graph = Graph::default();
         let toks = &file.tokens;
+        let test_feature = |x: &str| listed(fc.test_features, fc.krate, x);
         let file_test = file.is_test_file || self.test_callers.is_match(&file.path);
-        let lines = self.line_flags(file, file_test);
-        let mut nodes = self.file_nodes(file, file_test);
-        // Outer attributes of functions belong to the function, not to the code around it.
+        let lines = self.line_gates(file, file_test, &test_feature);
+        let mut nodes = self.file_nodes(file, file_test, &test_feature);
+        let ghost = ghost_tokens(toks);
+        // Outer attributes of functions are read by `file_nodes`.
         let mut fn_attr = vec![false; toks.len()];
         for node in &nodes {
             fn_attr[node.head..node.start].fill(true);
         }
-        // Items (not functions) a control `cfg` switches: (first token, last token, controls, value).
-        let mut gated: Vec<(usize, usize, BTreeSet<String>, Option<Tri>)> = Vec::new();
-        let mut file_planted = false;
-        // The last token of the outermost item (not a function) only a planted build compiles, so far.
-        let mut planted_until = None;
+        // `use .. as`: rename -> original, outside test and planted code.
+        let renames: HashMap<&'a str, &'a str> = file
+            .use_renames
+            .iter()
+            .filter(|r| lines.at(r.line) == Gate::Shipped)
+            .map(|r| (r.rename.as_str(), r.name.as_str()))
+            .collect();
+        // What a bare `f` can name here: the file's free functions, its `use` imports, a glob.
+        let local_free: HashSet<&'a str> = file
+            .fns
+            .iter()
+            .filter(|x| x.impl_self.is_none() && x.impl_trait.is_none() && !x.in_trait)
+            .map(|x| x.name.as_str())
+            .collect();
+        let mut imported: HashMap<&'a str, Vec<Option<&'a str>>> = HashMap::new();
+        let mut glob = false;
+        for u in file
+            .use_paths
+            .iter()
+            .filter(|u| lines.at(u.line) == Gate::Shipped)
+        {
+            let segs: Vec<&'a str> = u.path.split("::").collect();
+            match segs.as_slice() {
+                [.., "*"] => glob = true,
+                [.., q, last] => imported.entry(last).or_default().push(Some(q)),
+                [last] => imported.entry(last).or_default().push(None),
+                [] => {}
+            }
+        }
+        let macro_bodies = macro_bodies(toks);
+        // Names this file's visible `use` items re-export, and whether one is a glob.
+        let mut reexports: (HashSet<&'a str>, bool) = (HashSet::new(), false);
+        // Items (not functions) a control `cfg` switches: (first token, last token, controls, gate).
+        let mut gated: Vec<(usize, usize, BTreeSet<String>, Gate)> = Vec::new();
+        let mut file_gate = Gate::Shipped;
+        // The last token of the outermost test or planted region (not a function) open so far.
+        let mut region: Option<(usize, Gate)> = None;
+        // Inline `mod name { }` and `trait Name { }` bodies: (open, close, name).
+        let mut mods: Vec<(usize, usize, &'a str)> = Vec::new();
+        let mut traits: Vec<(usize, usize, &'a str)> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
         let mut next = 0usize;
         let mut attr_end = 0usize;
@@ -526,7 +958,7 @@ impl Rule {
             while stack.last().is_some_and(|&s| nodes[s].end < at) {
                 stack.pop();
             }
-            while next < nodes.len() && nodes[next].start <= at {
+            while next < nodes.len() && nodes[next].head <= at {
                 if nodes[next].end >= at {
                     stack.push(next);
                 }
@@ -547,6 +979,12 @@ impl Rule {
                         || p.is_ident("broadcast")
                 })
             {
+                // A visible `use` (`pub`, `pub(crate)`) is a re-export: record the names it exports.
+                let visible = prev.is_some_and(|p| p.is_ident("pub"))
+                    || (prev.is_some_and(|p| p.is_punct(")"))
+                        && match_open(toks, at - 1)
+                            .is_some_and(|o| o > 0 && toks[o - 1].is_ident("pub")));
+                let from = at;
                 let mut depth = 0usize;
                 while at < toks.len() {
                     match toks[at].kind {
@@ -558,29 +996,62 @@ impl Rule {
                     }
                     at += 1;
                 }
+                if visible && lines.at(tok.line) == Gate::Shipped {
+                    let item = &toks[from + 1..at.min(toks.len())];
+                    for (k, t) in item.iter().enumerate() {
+                        let next = item.get(k + 1);
+                        if t.is_punct("*") {
+                            reexports.1 = true;
+                        } else if t.kind == TokKind::Ident
+                            && next.is_none_or(|n| {
+                                n.is_punct(",") || n.is_punct("}") || n.is_ident("as")
+                            })
+                        {
+                            reexports.0.insert(ident(t));
+                        }
+                    }
+                }
                 at += 1;
                 continue;
             }
-            // Attributes and `cfg!`: planted controls.
+            // Inline modules and trait bodies, for qualifiers and site names.
+            if (tok.is_ident("mod") || tok.is_ident("trait"))
+                && let Some(name) = toks.get(at + 1).filter(|t| t.kind == TokKind::Ident)
+                && let Some(open) = (at + 2..toks.len())
+                    .find(|&k| toks[k].is_punct("{") || toks[k].is_punct(";"))
+                    .filter(|&k| toks[k].is_punct("{"))
+                && let Some(close) = match_delim(toks, open)
+            {
+                let list = if tok.is_ident("mod") {
+                    &mut mods
+                } else {
+                    &mut traits
+                };
+                list.push((open, close, ident(name)));
+            }
+            // Attributes and `cfg!`: planted controls, test and planted regions.
             if tok.is_punct("#")
                 && at >= attr_end
-                && let Some(attr) = self.attr(toks, at)
+                && let Some(attr) = self.attr(toks, at, &test_feature)
             {
                 attr_end = attr.end;
-                if !fn_attr[at] && (!attr.controls.is_empty() || attr.cfg == Some(Tri::False)) {
+                let gate = attr.cfg.map_or(Gate::Shipped, Value::gate);
+                if !fn_attr[at] && (!attr.controls.is_empty() || gate != Gate::Shipped) {
                     let range = if attr.inner {
                         // A file's or a module body's own `#![cfg]`: the whole enclosing group.
                         let range = enclosing_group(toks, at);
-                        file_planted |= range.is_none() && attr.cfg == Some(Tri::False);
+                        if range.is_none() && gate != Gate::Shipped {
+                            file_gate = gate;
+                        }
                         Some(range.unwrap_or((0, toks.len())))
                     } else {
                         item_end(toks, attr.end + 1).map(|last| (at, last))
                     };
                     if let Some((first, last)) = range {
-                        if attr.cfg == Some(Tri::False) && planted_until.is_none_or(|u| u < at) {
-                            planted_until = Some(last);
+                        if gate != Gate::Shipped && region.is_none_or(|(u, _)| u < at) {
+                            region = Some((last, gate));
                         }
-                        gated.push((first, last, attr.controls.clone(), attr.cfg));
+                        gated.push((first, last, attr.controls.clone(), gate));
                     }
                     if let Some(o) = owner {
                         nodes[o].controls.extend(attr.controls);
@@ -593,91 +1064,167 @@ impl Rule {
                 && let Some(o) = owner
             {
                 let mut named = BTreeSet::new();
-                self.eval(&toks[at + 3..close], &mut named);
+                self.eval(&toks[at + 3..close], &test_feature, &mut named);
                 nodes[o].controls.extend(named);
             }
             // Mentions.
-            let mut names: Vec<&'a str> = Vec::new();
+            let mut found: Vec<Mention<'a>> = Vec::new();
             if tok.kind == TokKind::Ident
+                && !ghost[at]
                 && !prev.is_some_and(|p| p.is_ident("fn") || p.is_ident("mod"))
             {
-                names.push(ident(tok));
+                found.push(mention(toks, at));
             } else if tok.kind == TokKind::Literal
                 && at < attr_end
+                && at >= 2
+                && toks[at - 1].is_punct("=")
+                && FN_KEYS.contains(&ident(&toks[at - 2]))
                 && let Some(text) = tok.str_value()
             {
-                names.extend(words(text));
+                found.extend(words(text).map(Mention::Any));
             }
-            names.retain(|n| known.contains(n));
-            if !names.is_empty() {
-                let test = lines.test(tok.line) || owner.is_some_and(|o| nodes[o].test);
-                let planted = file_planted
-                    || planted_until.is_some_and(|u| at <= u)
-                    || lines.planted(tok.line)
-                    || owner.is_some_and(|o| nodes[o].planted);
-                for name in names {
+            // A rename in this file stands for its original.
+            let translated: Vec<Mention<'a>> = found
+                .iter()
+                .filter_map(|&m| match m {
+                    Mention::Bare(n) => renames.get(n).map(|&o| Mention::Bare(o)),
+                    Mention::Method(_) | Mention::InFile(..) => None,
+                    Mention::Path(q, n) => renames
+                        .get(q)
+                        .map(|&o| Mention::Path(o, n))
+                        .or_else(|| renames.get(n).map(|&o| Mention::Path(q, o))),
+                    Mention::Any(n) => renames.get(n).map(|&o| Mention::Any(o)),
+                })
+                .collect();
+            found.extend(translated);
+            found.retain(|m| fc.pre.known.contains(m.name()));
+            if !found.is_empty() {
+                let in_region = region.filter(|(u, _)| at <= *u).map(|(_, g)| g);
+                let gate = [
+                    file_gate,
+                    in_region.unwrap_or(Gate::Shipped),
+                    lines.at(tok.line),
+                ]
+                .into_iter()
+                .find(|g| *g != Gate::Shipped)
+                .unwrap_or(Gate::Shipped);
+                let test = gate == Gate::Test || owner.is_some_and(|o| nodes[o].test);
+                let planted = gate == Gate::Planted || owner.is_some_and(|o| nodes[o].planted);
+                let in_macro = macro_bodies
+                    .iter()
+                    .any(|&(open, close)| open < at && at < close);
+                for m in found {
                     if test {
-                        graph.in_tests.insert(name);
-                    } else if !planted {
+                        graph.in_tests.insert(m.name());
+                        continue;
+                    }
+                    if planted {
+                        continue;
+                    }
+                    let scoped = match m {
+                        Mention::Bare(n) if !in_macro => {
+                            let mut out: Vec<Mention<'a>> = Vec::new();
+                            if local_free.contains(n) {
+                                out.push(Mention::InFile(file.path.as_str(), n));
+                            }
+                            for q in imported.get(n).into_iter().flatten() {
+                                out.push(match q {
+                                    Some(q) if !matches!(*q, "crate" | "self" | "super") => {
+                                        Mention::Path(q, n)
+                                    }
+                                    _ => Mention::Any(n),
+                                });
+                            }
+                            if out.is_empty() && glob {
+                                out.push(m);
+                            }
+                            out
+                        }
+                        m => vec![m],
+                    };
+                    for m in scoped {
                         match owner {
-                            Some(o) => nodes[o].mentions.insert(name),
-                            None => graph.top.insert(name),
+                            Some(o) => nodes[o].mentions.insert(m),
+                            None => graph.top.insert(m),
                         };
                     }
                 }
             }
             at += 1;
         }
-        // Controls and planted-only gates of enclosing items; a test or planted function's nested ones.
+        // Gates and controls of enclosing items; a test or planted function's nested ones; modules.
+        let file_modules = fc.pre.modules.get(file.path.as_str());
         for k in 0..nodes.len() {
-            let (start, end, head) = (nodes[k].start, nodes[k].end, nodes[k].head);
-            for (first, last, controls, cfg) in &gated {
+            let (head, end) = (nodes[k].head, nodes[k].end);
+            for (first, last, controls, gate) in &gated {
                 if *first <= head && end <= *last {
                     nodes[k].controls.extend(controls.iter().cloned());
-                    nodes[k].planted |= *cfg == Some(Tri::False);
+                    nodes[k].test |= *gate == Gate::Test;
+                    nodes[k].planted |= *gate == Gate::Planted;
                 }
             }
-            nodes[k].planted |= file_planted || lines.planted(nodes[k].info.line);
+            match (file_gate, lines.at(nodes[k].info.line)) {
+                (Gate::Test, _) | (_, Gate::Test) => nodes[k].test = true,
+                (Gate::Planted, _) | (_, Gate::Planted) => nodes[k].planted = true,
+                _ => {}
+            }
             let (planted, test) = (nodes[k].planted, nodes[k].test);
             if planted || test {
-                for inner in nodes.iter_mut().skip(k + 1).take_while(|m| m.start <= end) {
-                    if inner.start >= start {
-                        inner.planted |= planted;
-                        inner.test |= test;
-                    }
+                for inner in nodes.iter_mut().skip(k + 1).take_while(|m| m.head <= end) {
+                    inner.planted |= planted;
+                    inner.test |= test;
                 }
             }
+            let inside = |body: &&(usize, usize, &str)| body.0 < head && end <= body.1;
+            nodes[k].trait_name = traits
+                .iter()
+                .filter(inside)
+                .max_by_key(|body| body.0)
+                .map(|body| body.2)
+                .filter(|_| nodes[k].info.in_trait);
+            nodes[k].modules = mods
+                .iter()
+                .filter(inside)
+                .max_by_key(|body| body.0)
+                .map_or_else(
+                    || file_modules.cloned().unwrap_or_default(),
+                    |body| vec![body.2.to_string()],
+                );
         }
         for node in &mut nodes {
-            if !node.shipped() {
-                if node.test {
-                    graph.in_tests.extend(node.mentions.iter().copied());
-                }
+            if node.test {
+                graph
+                    .in_tests
+                    .extend(node.mentions.iter().map(|m| m.name()));
+            }
+            if !node.runs() {
                 node.mentions.clear();
             }
         }
         if !file_test {
-            for r in &file.use_renames {
+            graph
+                .traits
+                .extend(file.traits.iter().map(|t| t.name.as_str()));
+            for module in file_modules.into_iter().flatten() {
+                let e = graph.imports.entry(module.clone()).or_default();
+                e.0.extend(reexports.0.iter().copied());
+                e.1 |= reexports.1;
+            }
+            for a in &file.type_aliases {
                 graph
-                    .renames
-                    .entry(r.rename.as_str())
+                    .aliases
+                    .entry(a.name.as_str())
                     .or_default()
-                    .insert(r.name.as_str());
+                    .extend(a.target_idents.iter().map(String::as_str));
             }
         }
-        graph
-            .traits
-            .extend(file.traits.iter().map(|t| t.name.as_str()));
         graph.nodes = nodes;
         graph
     }
 
-    /// Expected refusal sites: file -> (item, control id).
-    fn sites(
-        &self,
-        ctx: &WorkspaceCtx<'_>,
-    ) -> Result<BTreeMap<String, Vec<(String, String)>>, String> {
-        let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    /// Expected refusal sites: (file, item, control id), or what is wrong with a sites file.
+    fn sites(&self, ctx: &WorkspaceCtx<'_>) -> Result<Vec<(String, String, String)>, String> {
+        let mut out = Vec::new();
         for entry in &self.p.sites {
             let files = if std::path::Path::new(entry)
                 .extension()
@@ -705,19 +1252,28 @@ impl Rule {
                     continue;
                 };
                 for (id, value) in expect {
-                    let site = match value {
-                        toml::Value::String(s) => Some(s.as_str()),
-                        toml::Value::Table(t)
-                            if t.get("by").and_then(toml::Value::as_str) != Some("compiler") =>
-                        {
-                            t.get("site").and_then(toml::Value::as_str)
-                        }
-                        _ => None,
+                    let values: Vec<&toml::Value> = match value {
+                        toml::Value::Array(a) => a.iter().collect(),
+                        v => vec![v],
                     };
-                    if let Some((path, item)) = site.and_then(|s| s.split_once(".rs::")) {
-                        out.entry(format!("{path}.rs"))
-                            .or_default()
-                            .push((item.to_string(), id.clone()));
+                    for v in values {
+                        let site = match v {
+                            toml::Value::Table(t)
+                                if t.get("by").and_then(toml::Value::as_str)
+                                    == Some("compiler") =>
+                            {
+                                continue;
+                            }
+                            toml::Value::String(s) => Some(s.as_str()),
+                            toml::Value::Table(t) => t.get("site").and_then(toml::Value::as_str),
+                            _ => None,
+                        };
+                        let Some((path, item)) = site.and_then(|s| s.split_once(".rs::")) else {
+                            return Err(format!(
+                                "`sites` file `{file}`: `{id}` has no `path.rs::item` site"
+                            ));
+                        };
+                        out.push((format!("{path}.rs"), item.to_string(), id.clone()));
                     }
                 }
             }
@@ -726,110 +1282,132 @@ impl Rule {
     }
 }
 
-/// The token range `(open, close)` of the innermost group holding the token at `at`, or `None` at
-/// the top of the file.
-fn enclosing_group(toks: &[Tok], at: usize) -> Option<(usize, usize)> {
-    let mut depth = 0usize;
-    let open = (0..at).rev().find(|&k| match toks[k].kind {
-        TokKind::Close => {
-            depth += 1;
-            false
-        }
-        TokKind::Open if depth > 0 => {
-            depth -= 1;
-            false
-        }
-        TokKind::Open => true,
-        _ => false,
-    })?;
-    match_delim(toks, open).map(|close| (open, close))
+/// Which nodes run, and the resolution of mentions to nodes.
+struct Reach<'g, 'a> {
+    graph: &'g Graph<'a>,
+    /// Name -> nodes that can run.
+    by_name: HashMap<&'a str, Vec<usize>>,
+    memo: HashMap<Mention<'a>, Vec<usize>>,
 }
 
-/// The last token of the item starting at `from` (past its outer attributes): the brace group closing
-/// its first `{` at depth 0, or its `;` or `,`. `None` when it is a function (a function's attributes
-/// are its own) or nothing closes it.
-fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
-    let mut at = from;
-    while toks.get(at).is_some_and(|t| t.is_punct("#"))
-        && toks.get(at + 1).is_some_and(|t| t.is_punct("["))
-    {
-        at = match_delim(toks, at + 1)? + 1;
-    }
-    while at < toks.len() {
-        let tok = &toks[at];
-        if tok.is_ident("fn") && toks.get(at + 1).is_some_and(|t| t.kind == TokKind::Ident) {
-            return None;
-        }
-        match tok.kind {
-            TokKind::Open if tok.is_punct("{") => return match_delim(toks, at),
-            TokKind::Open => at = match_delim(toks, at)?,
-            TokKind::Close => return Some(at.saturating_sub(1)),
-            _ if tok.is_punct(";") || tok.is_punct(",") => return Some(at),
-            _ => {}
-        }
-        at += 1;
-    }
-    None
-}
-
-impl<'a> Graph<'a> {
-    /// A method of an impl of a trait the workspace does not define is an entry point.
-    fn trait_entries(&mut self) {
-        for node in &mut self.nodes {
-            if let Some(tr) = &node.info.impl_trait
-                && !self.traits.contains(tr.as_str())
-            {
-                node.entry = true;
-            }
-        }
-    }
-
-    /// Names reached from the entry points and from mentions outside every function.
-    fn reached(&self) -> HashSet<&'a str> {
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (k, node) in self.nodes.iter().enumerate() {
-            if node.shipped() {
+impl<'g, 'a> Reach<'g, 'a> {
+    fn new(graph: &'g Graph<'a>) -> Self {
+        let mut by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        for (k, node) in graph.nodes.iter().enumerate() {
+            if node.runs() {
                 by_name.entry(node.info.name.as_str()).or_default().push(k);
             }
         }
-        let mut reached: HashSet<&'a str> = HashSet::new();
-        let mut queue: Vec<&'a str> = Vec::new();
-        let mut done = vec![false; self.nodes.len()];
-        let mut push = |name: &'a str, queue: &mut Vec<&'a str>| {
-            let mut todo = vec![name];
-            while let Some(x) = todo.pop() {
-                if reached.insert(x) {
-                    queue.push(x);
-                    if let Some(originals) = self.renames.get(x) {
-                        todo.extend(originals.iter().copied());
-                    }
-                }
-            }
-        };
-        for &name in &self.top {
-            push(name, &mut queue);
+        Self {
+            graph,
+            by_name,
+            memo: HashMap::new(),
         }
-        for (k, node) in self.nodes.iter().enumerate() {
-            if node.shipped() && node.entry {
-                done[k] = true;
-                for &m in &node.mentions {
-                    push(m, &mut queue);
-                }
-            }
-        }
-        while let Some(name) = queue.pop() {
-            for &k in by_name.get(name).into_iter().flatten() {
-                if !done[k] {
-                    done[k] = true;
-                    for &m in &self.nodes[k].mentions {
-                        push(m, &mut queue);
-                    }
-                }
-            }
-        }
-        drop(push);
-        reached
     }
+
+    /// The nodes a mention can call (see the module docs).
+    fn resolve(&mut self, m: Mention<'a>) -> &[usize] {
+        let graph = self.graph;
+        let by_name = &self.by_name;
+        self.memo.entry(m).or_insert_with(|| {
+            let nodes = &graph.nodes;
+            let all = by_name.get(m.name()).map_or(&[][..], Vec::as_slice);
+            let pick = |keep: &dyn Fn(&Node<'_>) -> bool| -> Vec<usize> {
+                all.iter().copied().filter(|&k| keep(&nodes[k])).collect()
+            };
+            match m {
+                Mention::Bare(_) => pick(&|n| !n.is_method()),
+                Mention::Method(_) | Mention::Path("Self", _) => pick(&|n| n.is_method()),
+                Mention::Any(_) => all.to_vec(),
+                Mention::InFile(path, _) => pick(&|n| !n.is_method() && n.file.path == path),
+                Mention::Path(q, name) => {
+                    let mut quals = vec![q];
+                    quals.extend(graph.aliases.get(q).into_iter().flatten().copied());
+                    let reexported = graph
+                        .imports
+                        .get(q)
+                        .is_some_and(|(names, glob)| *glob || names.contains(name));
+                    let direct = pick(&|n| quals.iter().any(|x| n.answers_to(x)));
+                    if reexported || direct.is_empty() {
+                        all.to_vec()
+                    } else {
+                        direct
+                    }
+                }
+            }
+        })
+    }
+
+    /// Which nodes run: entry points, and every node a mention in run code resolves to.
+    fn run(&mut self) -> Vec<bool> {
+        let graph = self.graph;
+        let mut ran = vec![false; graph.nodes.len()];
+        let mut queue: Vec<usize> = Vec::new();
+        for (k, node) in graph.nodes.iter().enumerate() {
+            if node.runs() && node.entry {
+                ran[k] = true;
+                queue.push(k);
+            }
+        }
+        for &m in &graph.top {
+            for &k in self.resolve(m) {
+                if !ran[k] {
+                    ran[k] = true;
+                    queue.push(k);
+                }
+            }
+        }
+        while let Some(caller) = queue.pop() {
+            for &m in &graph.nodes[caller].mentions {
+                for &k in self.resolve(m) {
+                    if !ran[k] {
+                        ran[k] = true;
+                        queue.push(k);
+                    }
+                }
+            }
+        }
+        ran
+    }
+}
+
+/// The workspace facts each file's pass reads.
+fn prepass<'a>(ctx: &WorkspaceCtx<'a>) -> Pre<'a> {
+    let files = &ctx.ws.files;
+    let known = files
+        .iter()
+        .flat_map(|f| f.fns.iter())
+        .filter(|x| x.mode == FnMode::Exec)
+        .map(|x| x.name.as_str())
+        .collect();
+    let mut modules: HashMap<&'a str, Vec<String>> = HashMap::new();
+    for f in files {
+        let krate = ctx.crate_of(f);
+        let rel = krate.map_or(f.path.as_str(), |c| {
+            f.path
+                .strip_prefix(c.dir.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+                .unwrap_or(&f.path)
+        });
+        let names = modules.entry(f.path.as_str()).or_default();
+        match file_module(rel) {
+            Some(m) => names.push(m),
+            None => names.extend(krate.map(|c| c.name.replace('-', "_"))),
+        }
+    }
+    // `#[path = ".."] mod name;`: the file is also module `name`.
+    for f in files {
+        let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
+        for m in &f.mods {
+            if let Some(p) = &m.path_attr {
+                let target = normalize(&format!("{dir}/{p}"));
+                if let Some(names) = modules.get_mut(target.as_str()) {
+                    names.push(m.name.clone());
+                }
+            }
+        }
+    }
+    Pre { known, modules }
 }
 
 impl AstRule for Rule {
@@ -849,55 +1427,76 @@ impl AstRule for Rule {
                 return;
             }
         };
-        let known: HashSet<&str> = ctx
-            .ws
-            .files
-            .iter()
-            .flat_map(|f| {
-                let fns = f.fns.iter().map(|x| x.name.as_str());
-                fns.chain(f.use_renames.iter().map(|r| r.rename.as_str()))
-            })
-            .collect();
+        let pre = prepass(ctx);
         let mut graph = ctx
             .ws
             .files
             .par_iter()
-            .map(|f| self.gather(f, &known))
+            .map(|f| {
+                let fc = FileCtx {
+                    krate: ctx.crate_of(f).map(|c| c.name.as_str()),
+                    pre: &pre,
+                    test_features: &ctx.ws.test_features,
+                };
+                self.gather(f, &fc)
+            })
             .reduce(Graph::default, Graph::merge);
-        graph.trait_entries();
         for node in &mut graph.nodes {
-            for (item, id) in sites.get(&node.file.path).into_iter().flatten() {
-                if names(item, node.info) {
-                    node.controls.insert(id.clone());
-                }
+            if let Some(tr) = &node.info.impl_trait
+                && !graph.traits.contains(tr.as_str())
+            {
+                node.entry = true;
             }
         }
-        let reached = graph.reached();
+        // Sites: each names at least one function of its file.
+        let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (k, node) in graph.nodes.iter().enumerate() {
+            by_file.entry(node.file.path.as_str()).or_default().push(k);
+        }
+        for (file, item, id) in &sites {
+            let named: Vec<usize> = by_file
+                .get(file.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&k| graph.nodes[k].named_by_site(item))
+                .collect();
+            if named.is_empty() {
+                out.push(
+                    Diagnostic::at(
+                        file,
+                        0,
+                        0,
+                        format!("expected site `{file}::{item}` of `{id}` names no function of the file"),
+                    )
+                    .help("fix the site (`path.rs::f`, `path.rs::Type::f` or `path.rs::Trait::f`) or the function's name"),
+                );
+            }
+            for k in named {
+                graph.nodes[k].controls.insert(id.clone());
+            }
+        }
+        let mut reach = Reach::new(&graph);
+        let ran = reach.run();
         let mut used = vec![false; self.p.allow.len()];
-        let mut found: Vec<&Node<'_>> = Vec::new();
-        for node in &graph.nodes {
-            if node.info.mode != FnMode::Exec
-                || !node.shipped()
-                || node.controls.is_empty()
-                || node.entry
-                || reached.contains(node.info.name.as_str())
-                || !ctx.in_scope(node.file)
-            {
+        let mut found: Vec<usize> = Vec::new();
+        for (k, node) in graph.nodes.iter().enumerate() {
+            if !node.runs() || node.controls.is_empty() || ran[k] || !ctx.in_scope(node.file) {
                 continue;
             }
-            if let Some(k) = self
+            if let Some(a) = self
                 .p
                 .allow
                 .iter()
-                .position(|a| a.file == node.file.path && names(&a.item, node.info))
+                .position(|a| a.file == node.file.path && node.named_by_allow(&a.item))
             {
-                used[k] = true;
+                used[a] = true;
                 continue;
             }
-            found.push(node);
+            found.push(k);
         }
-        found.sort_by_key(|n| (&n.file.path, n.info.line));
-        self.report(&graph, &found, out);
+        found.sort_by_key(|&k| (&graph.nodes[k].file.path, graph.nodes[k].info.line));
+        self.report(&mut reach, &ran, &found, out);
         for (a, _) in self.p.allow.iter().zip(&used).filter(|(_, u)| !**u) {
             out.push(
                 Diagnostic::at(
@@ -914,17 +1513,24 @@ impl AstRule for Rule {
 
 impl Rule {
     /// One finding per unrun judged function.
-    fn report(&self, graph: &Graph<'_>, found: &[&Node<'_>], out: &mut Vec<Diagnostic>) {
+    fn report(
+        &self,
+        reach: &mut Reach<'_, '_>,
+        ran: &[bool],
+        found: &[usize],
+        out: &mut Vec<Diagnostic>,
+    ) {
         if found.is_empty() {
             return;
         }
-        // Shipped callers of each name (a function's mention of its own name aside), for the message.
-        let mut callers: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (k, node) in graph.nodes.iter().enumerate() {
-            if node.shipped() {
-                for m in &node.mentions {
-                    if *m != node.info.name {
-                        callers.entry(m).or_default().push(k);
+        let graph = reach.graph;
+        // Callers (other nodes that can run, all unrun) of each unrun node, for the message.
+        let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (caller, node) in graph.nodes.iter().enumerate() {
+            for &m in &node.mentions {
+                for &k in reach.resolve(m) {
+                    if k != caller && !ran[k] {
+                        callers.entry(k).or_default().push(caller);
                     }
                 }
             }
@@ -934,7 +1540,8 @@ impl Rule {
              `allow` with a reason"
                 .to_string()
         });
-        for node in found {
+        for &k in found {
+            let node = &graph.nodes[k];
             // A site id `PF-<package>.<feature>` whose feature is listed too says nothing more.
             let controls: Vec<String> = node
                 .controls
@@ -953,9 +1560,9 @@ impl Rule {
                     format!(
                         "{}::{}: exec function guarded by planted control {} never runs outside tests: {}",
                         node.file.path,
-                        qualified(node.info),
+                        node.qualified(),
                         controls.join(", "),
-                        unrun_why(graph, &callers, node)
+                        unrun_why(graph, &callers, k)
                     ),
                 )
                 .help(help.clone()),
@@ -966,7 +1573,7 @@ impl Rule {
 
 /// `(file, line, Type::name)` of a node, for a message.
 fn place(node: &Node<'_>) -> (String, u32, String) {
-    (node.file.path.clone(), node.info.line, qualified(node.info))
+    (node.file.path.clone(), node.info.line, node.qualified())
 }
 
 /// Up to three places, then how many more.
@@ -982,36 +1589,35 @@ fn list(places: &BTreeSet<(String, u32, String)>) -> String {
     }
 }
 
-/// Why `node` never runs: no caller at all, test callers only, or the unrun functions its callers'
-/// chains stop at (functions with no shipped caller).
-fn unrun_why(graph: &Graph<'_>, callers: &HashMap<&str, Vec<usize>>, node: &Node<'_>) -> String {
-    let name = node.info.name.as_str();
-    let direct = callers.get(name).map_or(&[][..], Vec::as_slice);
+/// Why node `k` never runs: no caller at all, test callers only, or the unrun functions its
+/// callers' chains stop at (functions no function that can run calls).
+fn unrun_why(graph: &Graph<'_>, callers: &HashMap<usize, Vec<usize>>, k: usize) -> String {
+    let node = &graph.nodes[k];
+    let direct = callers.get(&k).map_or(&[][..], Vec::as_slice);
     if direct.is_empty() {
-        return if graph.in_tests.contains(name) {
+        return if graph.in_tests.contains(node.info.name.as_str()) {
             "only test code calls it".to_string()
         } else {
             "nothing calls it".to_string()
         };
     }
-    // Walk up the unrun callers to the ones nothing shipped calls.
-    let mut seen: HashSet<usize> = HashSet::new();
+    // Walk up the unrun callers to the ones nothing that can run calls.
+    let mut seen: HashSet<usize> = HashSet::from([k]);
     let mut heads = BTreeSet::new();
     let mut todo: Vec<usize> = direct.to_vec();
-    while let Some(k) = todo.pop() {
-        if !seen.insert(k) {
+    while let Some(c) = todo.pop() {
+        if !seen.insert(c) {
             continue;
         }
-        let caller = &graph.nodes[k];
-        match callers.get(caller.info.name.as_str()) {
-            Some(up) if !up.is_empty() => todo.extend_from_slice(up),
+        match callers.get(&c) {
+            Some(up) if up.iter().any(|u| *u != k) => todo.extend_from_slice(up),
             _ => {
-                heads.insert(place(caller));
+                heads.insert(place(&graph.nodes[c]));
             }
         }
     }
     if heads.is_empty() {
-        let direct: BTreeSet<_> = direct.iter().map(|&k| place(&graph.nodes[k])).collect();
+        let direct: BTreeSet<_> = direct.iter().map(|&c| place(&graph.nodes[c])).collect();
         return format!("its callers only call each other: {}", list(&direct));
     }
     format!(
@@ -1019,7 +1625,6 @@ fn unrun_why(graph: &Graph<'_>, callers: &HashMap<&str, Vec<usize>>, node: &Node
         list(&heads)
     )
 }
-
 #[cfg(test)]
 mod tests {
     use crate::check_snippet;
@@ -1058,7 +1663,7 @@ mod tests {
         let main = "fn main() {\n    let _ = coral::limits::window_ok(5);\n}\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
         // A method call and a function passed as a value count too.
-        let main = "fn main() {\n    let v: Vec<bool> = [1u64].iter().copied().map(window_ok).collect();\n}\n";
+        let main = "use coral::limits::window_ok;\nfn main() {\n    let v: Vec<bool> = [1u64].iter().copied().map(window_ok).collect();\n}\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
         let lib = CHECK.replace(
             "pub fn window_ok(units",
@@ -1107,7 +1712,7 @@ mod tests {
             d[0].contains("its callers run only from `check_record` (boot/src/limits.rs:8), which nothing outside tests calls"),
             "{d:#?}"
         );
-        let main = "fn main() {\n    check_record(3);\n}\n";
+        let main = "use crate::limits::check_record;\nfn main() {\n    check_record(3);\n}\n";
         assert_eq!(run(&[(LIB, &lib), (MAIN, main)], ""), Vec::<String>::new());
         // A cycle with no entry point.
         let lib = format!(
@@ -1209,7 +1814,7 @@ mod tests {
         let main = "fn main() {\n    let ok = P.certify();\n}\n";
         assert_eq!(run(&[(LIB, lib), (MAIN, main)], ""), Vec::<String>::new());
         // A `static`, an attribute string and `roots`.
-        let main = "static CHECKS: &[fn(u64) -> bool] = &[window_ok];\nfn main() {}\n";
+        let main = "use crate::limits::window_ok;\nstatic CHECKS: &[fn(u64) -> bool] = &[window_ok];\nfn main() {}\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
         let main = "#[derive(Deserialize)]\nstruct C {\n    #[serde(deserialize_with = \"limits::window_ok\")]\n    u: u64,\n}\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
@@ -1235,7 +1840,7 @@ mod tests {
                     \"PF-boot.mut-rows\" = \"boot/src/limits.rs::check_rows\"\n\
                     \"PF-boot.mut-forge\" = { site = \"boot/src/limits.rs::planted_site\", by = \"compiler\" }\n\
                     \"PF-boot.mut-ship\" = { site = \"boot/src/limits.rs::shipped\" }\n";
-        let main = "fn main() { shipped(2); }\n";
+        let main = "use crate::limits::shipped;\nfn main() { shipped(2); }\n";
         let d = run(
             &[
                 (LIB, lib),
@@ -1293,6 +1898,256 @@ mod tests {
                 &[(LIB, CHECK)]
             )
             .is_err()
+        );
+    }
+
+    /// Findings with `[ast] test_features` set (snippets have none).
+    fn run_with_test_features(files: &[(&str, &str)], features: &[&str]) -> Vec<String> {
+        let mut ws =
+            crate::Workspace::from_memory(files, &crate::AstConfig::default().test_files).unwrap();
+        ws.apply_test_features(
+            &features
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        );
+        let mut icfg: crate::RuleInstanceCfg = toml::from_str("").unwrap();
+        icfg.kind = Some("planted_controls_reached".to_string());
+        let mut cfg = crate::AstConfig::default();
+        cfg.rules
+            .insert("planted_controls_reached".to_string(), icfg);
+        crate::run(
+            &ws,
+            &cfg,
+            &crate::RuleRegistry::with_builtins(),
+            &crate::RunOptions::default(),
+        )
+        .unwrap()
+        .diagnostics
+        .into_iter()
+        .map(|d| format!("{}:{}: {}", d.file.unwrap_or_default(), d.line, d.message))
+        .collect()
+    }
+
+    #[test]
+    fn attribute_text_names_nothing_but_serde_function_keys() {
+        // A reason, a note, a doc string, and the check's own attributes run nothing.
+        let lib = format!(
+            "#[allow(clippy::nursery, reason = \"window_ok stays\")]\n{CHECK}\
+             #[allow(dead_code, reason = \"window_ok's arguments\")]\npub fn other() {{}}\n\
+             #[deprecated(note = \"use window_ok\")]\npub struct Old;\n#[doc = \"window_ok\"]\npub struct Doc;\n"
+        );
+        let d = run(&[(LIB, &lib), (MAIN, "fn main() {}\n")], "");
+        assert!(
+            d.len() == 1 && d[0].contains("::window_ok: ") && d[0].contains("nothing calls it"),
+            "{d:#?}"
+        );
+        let main = "#[derive(Deserialize)]\nstruct C {\n    #[serde(default = \"window_ok\")]\n    u: u64,\n}\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ghost_code_calls_nothing() {
+        // A spec function of the same name, a clause, a proof block, an assert, a ghost let and a
+        // `Ghost(..)` argument mention `window_ok`; none of them runs it.
+        let spec = "verus! {\npub open spec fn window_ok(u: u64) -> bool { u > 4 }\n\
+                    pub open spec fn calls_it(u: u64) -> bool { window_ok(u) }\n\
+                    pub fn run(u: u64) -> (r: bool)\n    requires window_ok(u),\n    ensures r == window_ok(u),\n{\n    \
+                    proof { assert(window_ok(u)); }\n    assert(window_ok(u)) by { };\n    \
+                    let ghost g = window_ok(u);\n    helper(Ghost(window_ok(u)));\n    u > 4\n}\n\
+                    fn helper(g: Ghost<bool>) {}\n}\n";
+        let d = run(
+            &[
+                (LIB, CHECK),
+                ("boot/src/spec.rs", spec),
+                (MAIN, "use crate::spec::run;\nfn main() { run(1); }\n"),
+            ],
+            "",
+        );
+        assert!(
+            d.len() == 1 && d[0].contains("::window_ok: ") && d[0].contains("nothing calls it"),
+            "{d:#?}"
+        );
+        // An exec call after a ghost statement still counts.
+        let spec = format!(
+            "use crate::limits::window_ok as exec_window_ok;\n{}",
+            spec.replace("    u > 4\n}", "    exec_window_ok(u)\n}")
+        );
+        assert_eq!(
+            run(
+                &[
+                    (LIB, CHECK),
+                    ("boot/src/spec.rs", &spec),
+                    (MAIN, "use crate::spec::run;\nfn main() { run(1); }\n")
+                ],
+                ""
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn trait_sites_and_unresolved_sites() {
+        let lib = "pub trait Backend {\n    fn poll(&self) -> bool;\n}\nimpl Backend for S {\n    fn poll(&self) -> bool { true }\n}\n\
+                   pub fn check_a() -> bool { true }\npub fn check_b() -> bool { true }\n";
+        let site = "[planted_features.expect]\n\"PF-b.mut-poll\" = \"boot/src/limits.rs::Backend::poll\"\n\
+                    \"PF-b.mut-two\" = [\"boot/src/limits.rs::check_a\", { site = \"boot/src/limits.rs::check_b\" }]\n\
+                    \"PF-b.mut-gone\" = \"boot/src/limits.rs::Backend::gone\"\n";
+        let d = run(
+            &[
+                (LIB, lib),
+                (MAIN, "fn main() {}\n"),
+                (".verus-mutants.d/PF-b.toml", site),
+            ],
+            "sites = [\".verus-mutants.d\"]\n",
+        );
+        assert_eq!(d.len(), 5, "{d:#?}");
+        for needle in [
+            "::Backend::poll: ",
+            "::S::poll: ",
+            "::check_a: ",
+            "::check_b: ",
+        ] {
+            assert!(d.iter().any(|m| m.contains(needle)), "{needle}: {d:#?}");
+        }
+        assert!(
+            d.iter().any(|m| m.contains("expected site `boot/src/limits.rs::Backend::gone` of `PF-b.mut-gone` names no function")),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn paths_methods_and_bare_names_narrow_the_callee() {
+        // `$crate::bind::check_bindings` names the `bind` module's function, not another crate's.
+        let kernels = "pub const fn check_bindings() -> bool { true }\n\
+                       macro_rules! bind { () => { $crate::bind::check_bindings() } }\n";
+        let layout = CHECK.replace("window_ok", "check_bindings");
+        let d = run(
+            &[
+                ("kernels/src/bind.rs", kernels),
+                ("layout/src/bind_check.rs", &layout),
+            ],
+            "",
+        );
+        assert!(
+            d.len() == 1 && d[0].starts_with("layout/src/bind_check.rs:1: "),
+            "{d:#?}"
+        );
+        // A re-exporting module, or an unknown qualifier, reaches every function of the name.
+        let facade = "pub use layout::bind_check::check_bindings;\n";
+        let main = "fn main() { facade::check_bindings(); }\n";
+        let files = [
+            ("kernels/src/bind.rs", kernels),
+            ("layout/src/bind_check.rs", &layout),
+            ("facade/src/lib.rs", facade),
+            (MAIN, main),
+        ];
+        assert_eq!(run(&files, ""), Vec::<String>::new());
+        let main = "fn main() { T::check_bindings(); }\n";
+        assert_eq!(
+            run(&[("layout/src/bind_check.rs", &layout), (MAIN, main)], ""),
+            Vec::<String>::new()
+        );
+        // `.f()` runs methods only; `f()` runs free functions only.
+        let main = "fn main() { x.window_ok(1); }\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], "").len(), 1);
+        let method = CHECK.replace(
+            "pub fn window_ok(units",
+            "impl W {\n pub fn window_ok(&self, units",
+        ) + "}\n";
+        let main = "fn main() { window_ok(1); }\n";
+        let d = run(&[(LIB, &method), (MAIN, main)], "");
+        assert!(d.len() == 1 && d[0].contains("::W::window_ok: "), "{d:#?}");
+    }
+
+    #[test]
+    fn a_bare_name_resolves_in_its_file() {
+        // `f()` names the file's own function or an import; a glob or a macro body names any.
+        let other = "pub fn window_ok(u: u64) -> bool { u > 1 }\npub fn caller() -> bool { window_ok(2) }\n";
+        let main = "fn main() { other::caller(); }\n";
+        let files = [(LIB, CHECK), ("boot/src/other.rs", other), (MAIN, main)];
+        assert_eq!(run(&files, "").len(), 1);
+        let glob = format!(
+            "use crate::limits::*;\n{}",
+            other.replace("pub fn window_ok(u: u64) -> bool { u > 1 }\n", "")
+        );
+        let files = [
+            (LIB, CHECK),
+            ("boot/src/other.rs", glob.as_str()),
+            (MAIN, main),
+        ];
+        assert_eq!(run(&files, ""), Vec::<String>::new());
+        let mac = "macro_rules! m { () => { window_ok(1) } }\nfn main() {}\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, mac)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_rename_counts_in_its_own_file_only() {
+        let lib =
+            format!("{CHECK}#[cfg(test)]\nmod tests {{\n    use super::window_ok as w;\n}}\n");
+        let main = "fn w() {}\nfn main() { w(); }\n";
+        let d = run(&[(LIB, &lib), (MAIN, main)], "");
+        assert!(d.len() == 1 && d[0].contains("::window_ok: "), "{d:#?}");
+    }
+
+    #[test]
+    fn an_allow_entry_names_a_method_by_its_type() {
+        let lib = CHECK.replace(
+            "pub fn window_ok(units",
+            "impl W {\n pub fn window_ok(&self, units",
+        ) + "}\n";
+        let bare =
+            format!("allow = [{{ file = \"{LIB}\", item = \"window_ok\", reason = \"r\" }}]\n");
+        let d = run(&[(LIB, &lib)], &bare);
+        assert!(
+            d.len() == 2
+                && d.iter()
+                    .any(|m| m.contains("allow entry `window_ok` keeps out no finding")),
+            "{d:#?}"
+        );
+        let typed =
+            format!("allow = [{{ file = \"{LIB}\", item = \"W::window_ok\", reason = \"r\" }}]\n");
+        assert_eq!(run(&[(LIB, &lib)], &typed), Vec::<String>::new());
+    }
+
+    #[test]
+    fn same_name_callers_and_test_gated_callers_are_named() {
+        // A forwarding method of another type is a caller, named as the chain's head.
+        let lib = "impl Hip {\n    fn poll_copy(&self) -> bool { self.inner.poll_copy() }\n}\n\
+                   impl Stream {\n    fn poll_copy(&self) -> bool {\n        #[cfg(feature = \"mut-poll\")]\n        \
+                   return true;\n        false\n    }\n}\n";
+        let d = run(&[(LIB, lib), (MAIN, "fn main() {}\n")], "");
+        assert!(
+            d.len() == 1
+                && d[0].contains("::Stream::poll_copy: ")
+                && d[0].contains("its callers run only from `Hip::poll_copy`"),
+            "{d:#?}"
+        );
+        // A `#[cfg(test)]` or `any(test, mut-x)` statement is test code.
+        let main = "fn main() {\n    #[cfg(test)]\n    window_ok(1);\n    #[cfg(any(test, feature = \"mut-y\"))]\n    window_ok(2);\n}\n";
+        let d = run(&[(LIB, CHECK), (MAIN, main)], "");
+        assert!(
+            d.len() == 1 && d[0].contains("only test code calls it"),
+            "{d:#?}"
+        );
+        // Code gated on a test feature and a control is not shipped.
+        let main = "use crate::limits::window_ok;\n#[cfg(any(feature = \"test-support\", feature = \"mut-y\"))]\npub fn fake() { window_ok(1); }\n\
+                    fn main() { fake(); }\n";
+        let d = run_with_test_features(
+            &[
+                ("boot/Cargo.toml", "[package]\nname = \"boot\"\n"),
+                (LIB, CHECK),
+                (MAIN, main),
+            ],
+            &["test-support"],
+        );
+        assert!(
+            d.len() == 1 && d[0].contains("only test code calls it"),
+            "{d:#?}"
+        );
+        assert_eq!(
+            run_with_test_features(&[(LIB, CHECK), (MAIN, main)], &[]),
+            Vec::<String>::new()
         );
     }
 }

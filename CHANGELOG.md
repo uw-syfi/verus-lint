@@ -2,23 +2,35 @@
 
 ## 0.8.47
 
-- New rule `planted_controls_reached` (workspace): an exec function that a planted negative control guards must be run
-  by code outside tests. A planted control (a cargo feature such as `mut-x`, run by verus-mutants) shows a check refuses
-  its defect, not that the program ever runs the check: a verified check whose control passes can have no caller but
-  its tests. Judged: an exec function outside test code with a `cfg`, `cfg_attr` or `cfg!` naming a control feature
-  (`features`, globs, default `mut-*`) on it, on an enclosing item or in its signature or body (a nested function
-  carries its own), or, with `sites` (verus-mutants files or directories), named by an `[planted_features.expect]`
-  entry (`"path.rs::f"`, `"path.rs::Type::f"`, `{ site = .. }`; a `by = "compiler"` site does not count). A function
-  only a planted build compiles (its `cfg`, or an enclosing item's, is false with every control feature off) is neither
-  judged nor a caller. Run: by name, from mentions outside every function (`const`, `static`, `macro_rules!`, attribute
-  arguments including string literals; a `use` item and a `mod` name do not count) and from the functions reached
-  from entry points (`main`, `roots` globs, `extern`, `no_mangle`/`export_name`, `proc_macro*`, methods of impls of
-  traits the workspace does not define); `use .. as` renames are followed. Test code never runs a function (`[ast]
-  test_files`, `#[cfg(test)]`, `test_features`, `#[test]`-attributed functions, `test_callers` globs). The finding says
-  whether nothing or only tests call the function, or names the unrun functions its callers' chains stop at. Name
-  matching is lenient (a shared name hides a check; documented in the module). `allow = [{ file, item, reason }]`
-  (reason required) is a per-function baseline; an entry that keeps out no finding is itself a finding.
-- `match_delim`, `match_open` and `split_commas` (token helpers of `no_feature_cfg_in_verus`) are shared inside the crate.
+- New rule `planted_controls_reached` (workspace): an exec function that a planted negative control guards must run from
+  an entry point through code outside tests. A planted control (a cargo feature such as `mut-x`, run by verus-mutants)
+  shows a check refuses its defect, not that the program ever runs the check: a verified check whose control passes can
+  have no caller but its tests.
+  - Judged: an exec function outside test code with a `cfg`, `cfg_attr` or `cfg!` naming a control feature (`features`,
+    globs, default `mut-*`) on it, on an enclosing item or in its signature or body (a nested function carries its
+    own), or, with `sites` (verus-mutants files or directories), named by an `[planted_features.expect]` entry
+    (`"path.rs::f"`, `"path.rs::Type::f"`, `"path.rs::Trait::f"` for the trait's method and its impls' methods in that
+    file, `{ site = .. }`, or an array of these; a `by = "compiler"` site does not count). A site that names no function
+    of its file is a finding.
+  - A `cfg` is read with controls, `test` and `[ast] test_features` off: code it removes is test code when the test
+    options keep it, planted code otherwise; planted code is neither judged nor a caller.
+  - Run: entry points (`main`, `roots` globs, `extern`, `no_mangle`/`export_name`, `proc_macro*`, methods of impls of
+    traits the workspace does not define), then every function a mention in run code resolves to: `f` alone reaches
+    the file's own free functions `f` and what its `use` items import as `f` (with neither, every free `f` under a glob
+    import or in a `macro_rules!` body, else nothing), `.f` methods, `Q::f` the functions whose impl type, trait,
+    module, `#[path]` name or crate is `Q` (or a `type` alias target of `Q`), and every function `f` when none answers to
+    `Q` or a module or crate `Q` re-exports `f` or a glob by a `pub`/`pub(..)` `use`. Run code is a running function's body, signature and own outer attributes, and code outside every function
+    (any identifier; not a `use` item or a `mod` name; of attribute strings, only serde's function keys). Spec and proof
+    functions and ghost code inside `verus!` (clauses, `proof { }`, `assert`/`assume`, `let ghost`/`let tracked`,
+    `Ghost(..)`/`Tracked(..)`) call nothing. `use .. as` renames count in their own file, outside test and planted code.
+  - Test code never calls: `[ast] test_files`, `test_callers` globs, `#[cfg(test)]` items and statements,
+    `test_features` code, `#[test]`-attributed functions.
+  - The finding says whether nothing or only tests call the function, or names the unrun functions its callers' chains
+    stop at. `allow = [{ file, item, reason }]` (reason required; `Type::f` or `Trait::f` for a method) is a per-function
+    baseline; an entry that keeps out no finding is itself a finding. The limits of name and path resolution are in the
+    module docs.
+- `match_delim`, `match_open`, `split_commas`, `verus_bodies` (of `no_feature_cfg_in_verus`) and `workspace::listed` are
+  shared inside the crate.
 
 ## 0.8.46
 
