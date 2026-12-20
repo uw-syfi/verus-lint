@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.50
+
+- New rule `proof_reachable` (workspace): every proof function in the instance's files is reached from a root (the top
+  theorem) through calls, so a dead lemma is a finding. It shares `planted_controls_reached`'s call graph and name
+  resolution, with every shipped function of any mode as a caller and ghost code counted (clauses, `proof { }`,
+  `assert .. by`, `Ghost`/`Tracked`, function attributes, `broadcast use` items). A `broadcast group` or `macro_rules!`
+  body outside functions is followed when a reached function names it; a module-level `broadcast use` is credited to
+  any reached function of its file; no other code outside functions reaches anything. Roots (`roots`, required) are
+  name globs or `path.rs::f` / `path.rs::Type::f`; a root naming no function is a finding. A trait impl's method is not
+  judged (its trait's method is). Per-function `allow` baseline; an entry that keeps out no finding is a finding.
+
 ## 0.8.49
 
 - Patterns (`tcb_boundary`'s `forbid` and tagged patterns, `quarantined_syntax`, `forbid_use_path`,

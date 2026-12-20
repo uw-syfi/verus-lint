@@ -112,6 +112,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Rule id.
 pub const ID: &str = "planted_controls_reached";
+/// Rule id of `proof_reachable` (see that module), which shares this rule's call graph.
+pub(crate) const PROOF_ID: &str = "proof_reachable";
 /// One-line summary.
 pub const SUMMARY: &str = "an exec function a planted control guards is run by code outside tests (reached from an entry point)";
 
@@ -145,9 +147,18 @@ fn default_features() -> Vec<String> {
     vec!["mut-*".to_string()]
 }
 
+/// The question the rule answers: rule `planted_controls_reached` (does a guarded exec check run?)
+/// or rule `proof_reachable` (does a root reach the proof function?).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Planted,
+    Proof,
+}
+
 struct Rule {
     p: Params,
     test_callers: GlobSet,
+    mode: Mode,
 }
 
 /// Build the rule.
@@ -156,19 +167,36 @@ struct Rule {
 /// Unknown or malformed parameters, an empty `features`, a bad `test_callers` glob, or an `allow`
 /// entry without a reason.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    let p: Params = params(ID, t)?;
+    build(ID, t, Mode::Planted)
+}
+
+/// Build either rule (`id` names it in errors).
+pub(crate) fn build(id: &str, t: &toml::Table, mode: Mode) -> Result<Box<dyn AstRule>> {
+    let p: Params = params(id, t)?;
     if p.features.is_empty() {
-        bail!("rule `{ID}`: `features` must be non-empty");
+        bail!("rule `{id}`: `features` must be non-empty");
     }
     if let Some(a) = p.allow.iter().find(|a| a.reason.trim().is_empty()) {
         bail!(
-            "rule `{ID}`: allow entry `{}` in {} has an empty `reason`",
+            "rule `{id}`: allow entry `{}` in {} has an empty `reason`",
             a.item,
             a.file
         );
     }
+    if mode == Mode::Proof {
+        if p.roots.is_empty() {
+            bail!("rule `{id}`: `roots` must be non-empty");
+        }
+        if !p.sites.is_empty() {
+            bail!("rule `{id}`: `sites` is a parameter of `{ID}` only");
+        }
+    }
     let test_callers = globset(&p.test_callers)?;
-    Ok(Box::new(Rule { p, test_callers }))
+    Ok(Box::new(Rule {
+        p,
+        test_callers,
+        mode,
+    }))
 }
 
 /// A predicate's value when some options are known off (or on) and the rest unknown.
@@ -776,6 +804,8 @@ struct Node<'a> {
     end: usize,
     /// Test code: it runs nothing.
     test: bool,
+    /// Read by rule `proof_reachable`: every shipped function's mentions count, ghost code's too.
+    proof: bool,
     /// Exists only in a planted build: it runs nothing and is not judged.
     planted: bool,
     /// An entry point.
@@ -803,9 +833,21 @@ impl Node<'_> {
         !self.test && !self.planted
     }
 
-    /// Exec code outside tests that a shipped build compiles: it can run and call.
+    /// Exec code outside tests that a shipped build compiles: it can run and call. For rule
+    /// `proof_reachable`, any function outside tests that a shipped build compiles: it can call.
     fn runs(&self) -> bool {
-        self.shipped() && self.info.mode == FnMode::Exec
+        self.shipped() && (self.proof || self.info.mode == FnMode::Exec)
+    }
+
+    /// Does a `proof_reachable` root (`f` glob, or `path.rs::f` / `path.rs::Type::f`) name it?
+    fn named_by_root(&self, root: &str) -> bool {
+        match root.split_once(".rs::") {
+            Some((file, item)) => {
+                self.file.path.strip_suffix(".rs") == Some(file)
+                    && (item == self.info.name || item == self.qualified())
+            }
+            None => name_matches(&self.info.name, root),
+        }
     }
 
     /// Its impl's self type (`None` for a free function, a nested one included).
@@ -891,12 +933,25 @@ struct Graph<'a> {
     imports: HashMap<String, (HashSet<&'a str>, bool)>,
     /// `type` alias -> the identifiers of its target.
     aliases: HashMap<&'a str, Vec<&'a str>>,
+    /// Rule `proof_reachable`: the mentions of each `broadcast group NAME { .. }` and
+    /// `macro_rules! NAME { .. }` outside every function, by `NAME`; a mention of `NAME` from a
+    /// reached function reaches them.
+    groups: HashMap<&'a str, HashSet<Mention<'a>>>,
+    /// Rule `proof_reachable`: the mentions of each file's `broadcast use` items outside every
+    /// function, by file path; any reached function of the file reaches them.
+    file_uses: HashMap<&'a str, HashSet<Mention<'a>>>,
 }
 
 impl Graph<'_> {
     fn merge(mut self, other: Self) -> Self {
         self.nodes.extend(other.nodes);
         self.top.extend(other.top);
+        for (name, ms) in other.groups {
+            self.groups.entry(name).or_default().extend(ms);
+        }
+        for (file, ms) in other.file_uses {
+            self.file_uses.entry(file).or_default().extend(ms);
+        }
         self.in_tests.extend(other.in_tests);
         self.traits.extend(other.traits);
         for (module, (names, glob)) in other.imports {
@@ -1221,9 +1276,12 @@ impl Rule {
                 head: start,
                 end,
                 test: file_test || file.is_test_line(info.line),
+                proof: self.mode == Mode::Proof,
                 planted: false,
-                entry: info.name == "main"
-                    || self.p.roots.iter().any(|r| name_matches(&info.name, r)),
+                // Rule `proof_reachable` marks its roots once the whole graph is known.
+                entry: self.mode == Mode::Planted
+                    && (info.name == "main"
+                        || self.p.roots.iter().any(|r| name_matches(&info.name, r))),
                 controls: BTreeSet::new(),
                 mentions: HashSet::new(),
                 trait_name: None,
@@ -1241,7 +1299,7 @@ impl Rule {
             while head > 0 {
                 let tok = &toks[head - 1];
                 if tok.kind == TokKind::Ident && MODIFIERS.contains(&ident(tok)) {
-                    node.entry |= tok.is_ident("extern");
+                    node.entry |= self.mode == Mode::Planted && tok.is_ident("extern");
                     head -= 1;
                 } else if tok.kind == TokKind::Literal {
                     head -= 1;
@@ -1258,7 +1316,7 @@ impl Rule {
                     head = open - 1;
                     if let Some(attr) = self.attr(toks, head, test_feature) {
                         let (entry, test) = marker(toks, head, attr.end);
-                        node.entry |= entry;
+                        node.entry |= self.mode == Mode::Planted && entry;
                         node.test |= test;
                         match attr.cfg.map(Value::gate) {
                             Some(Gate::Test) => node.test = true,
@@ -1356,6 +1414,10 @@ impl Rule {
         let mut stack: Vec<usize> = Vec::new();
         let mut next = 0usize;
         let mut attr_end = 0usize;
+        // Rule `proof_reachable`: the last token of the `broadcast use` item being read, and of
+        // the named group or macro body being read with its name.
+        let mut bcast: Option<usize> = None;
+        let mut group: Option<(usize, &'a str)> = None;
         let mut at = 0usize;
         while at < toks.len() {
             while stack.last().is_some_and(|&s| nodes[s].end < at) {
@@ -1377,8 +1439,39 @@ impl Rule {
                 }
                 _ => {}
             }
+            // Rule `proof_reachable`: a `broadcast use` item mentions the lemmas and groups it names.
+            if self.mode == Mode::Proof
+                && tok.is_ident("use")
+                && prev.is_some_and(|p| p.is_ident("broadcast"))
+            {
+                bcast = Some(semi_end(toks, at).unwrap_or(at));
+            }
+            // Rule `proof_reachable`: a `broadcast group NAME { .. }` or `macro_rules! NAME { .. }`
+            // outside every function holds the mentions a use of `NAME` makes.
+            if self.mode == Mode::Proof && owner.is_none() && group.is_none_or(|(e, _)| e < at) {
+                let named =
+                    if tok.is_ident("group") && prev.is_some_and(|p| p.is_ident("broadcast")) {
+                        toks.get(at + 1)
+                            .filter(|t| t.kind == TokKind::Ident)
+                            .map(|t| (ident(t), at + 2))
+                    } else if tok.is_ident("macro_rules")
+                        && toks.get(at + 1).is_some_and(|t| t.is_punct("!"))
+                    {
+                        toks.get(at + 2)
+                            .filter(|t| t.kind == TokKind::Ident)
+                            .map(|t| (ident(t), at + 3))
+                    } else {
+                        None
+                    };
+                if let Some((name, open)) = named
+                    && let Some(close) = match_delim(toks, open)
+                {
+                    group = Some((close, name));
+                }
+            }
             // A `use` item calls nothing.
-            if tok.is_ident("use")
+            if bcast.is_none_or(|e| at > e)
+                && tok.is_ident("use")
                 && prev.is_none_or(|p| {
                     p.is_punct(";")
                         || p.is_punct("{")
@@ -1554,7 +1647,7 @@ impl Rule {
             let mut found: Vec<Mention<'a>> = Vec::new();
             let in_pattern = pattern.0 <= at && at < pattern.1;
             if tok.kind == TokKind::Ident
-                && !ghost[at]
+                && (self.mode == Mode::Proof || !ghost[at])
                 && !in_pattern
                 && !prev.is_some_and(|p| p.is_ident("fn") || p.is_ident("mod"))
             {
@@ -1660,10 +1753,27 @@ impl Rule {
                         m => vec![m],
                     };
                     for m in scoped {
-                        match owner {
-                            Some(o) => nodes[o].mentions.insert(m),
-                            None => graph.top.insert(m),
-                        };
+                        match (owner, self.mode) {
+                            (Some(o), _) => {
+                                nodes[o].mentions.insert(m);
+                            }
+                            (None, Mode::Planted) => {
+                                graph.top.insert(m);
+                            }
+                            // Outside every function, only a group or macro body and a `broadcast
+                            // use` reach a proof function; a root never comes from there.
+                            (None, Mode::Proof) => {
+                                if let Some((_, name)) = group.filter(|(e, _)| at <= *e) {
+                                    graph.groups.entry(name).or_default().insert(m);
+                                } else if bcast.is_some_and(|e| at <= e) {
+                                    graph
+                                        .file_uses
+                                        .entry(file.path.as_str())
+                                        .or_default()
+                                        .insert(m);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1887,8 +1997,24 @@ impl<'g, 'a> Reach<'g, 'a> {
                 }
             }
         }
+        // Rule `proof_reachable`: groups and macros used, and files whose `broadcast use` items
+        // a reached function has brought in.
+        let mut groups_done: HashSet<&'a str> = HashSet::new();
+        let mut files_done: HashSet<&'a str> = HashSet::new();
         while let Some(caller) = queue.pop() {
-            for &m in &graph.nodes[caller].mentions {
+            let node = &graph.nodes[caller];
+            let mut todo: Vec<Mention<'a>> = node.mentions.iter().copied().collect();
+            if let Some(uses) = graph.file_uses.get(node.file.path.as_str())
+                && files_done.insert(node.file.path.as_str())
+            {
+                todo.extend(uses.iter().copied());
+            }
+            while let Some(m) = todo.pop() {
+                if let Some(body) = graph.groups.get(m.name())
+                    && groups_done.insert(m.name())
+                {
+                    todo.extend(body.iter().copied());
+                }
                 for &k in self.resolve(m) {
                     if !ran[k] {
                         ran[k] = true;
@@ -1909,10 +2035,25 @@ impl Rule {
         let mut known: HashSet<&'a str> = files
             .iter()
             .flat_map(|f| f.fns.iter())
-            .filter(|x| x.mode == FnMode::Exec)
+            .filter(|x| self.mode == Mode::Proof || x.mode == FnMode::Exec)
             .map(|x| x.name.as_str())
             .collect();
         known.extend(reexport_renames.keys().copied());
+        if self.mode == Mode::Proof {
+            // Names of broadcast groups and macros: a mention of one reaches its body's mentions.
+            for f in files {
+                let toks = &f.tokens;
+                for k in 1..toks.len().saturating_sub(1) {
+                    let group = toks[k].is_ident("group") && toks[k - 1].is_ident("broadcast");
+                    let mac = toks[k].is_punct("!")
+                        && toks[k - 1].is_ident("macro_rules")
+                        && toks[k + 1].kind == TokKind::Ident;
+                    if group || mac {
+                        known.insert(ident(&toks[k + 1]));
+                    }
+                }
+            }
+        }
         // Out-of-line modules a `cfg` on their `mod name;` keeps out of the shipped build.
         let test_features = &ctx.ws.test_features;
         let gate_of = |f: &ParsedFile, m: &crate::parse::ModDecl| {
@@ -1982,7 +2123,10 @@ impl Rule {
 
 impl AstRule for Rule {
     fn id(&self) -> &'static str {
-        ID
+        match self.mode {
+            Mode::Planted => ID,
+            Mode::Proof => PROOF_ID,
+        }
     }
 
     fn scope(&self) -> Scope {
@@ -2011,6 +2155,10 @@ impl AstRule for Rule {
                 self.gather(f, &fc)
             })
             .reduce(Graph::default, Graph::merge);
+        if self.mode == Mode::Proof {
+            self.check_proof(ctx, graph, out);
+            return;
+        }
         for node in &mut graph.nodes {
             if node
                 .impl_trait()
@@ -2083,6 +2231,90 @@ impl AstRule for Rule {
 }
 
 impl Rule {
+    /// Rule `proof_reachable` on the gathered graph: roots, reach, judged proof functions, `allow`.
+    fn check_proof(&self, ctx: &WorkspaceCtx<'_>, mut graph: Graph<'_>, out: &mut Vec<Diagnostic>) {
+        let mut matched = vec![false; self.p.roots.len()];
+        for node in graph.nodes.iter_mut().filter(|n| n.runs()) {
+            for (r, root) in self.p.roots.iter().enumerate() {
+                if node.named_by_root(root) {
+                    node.entry = true;
+                    matched[r] = true;
+                }
+            }
+        }
+        for (root, _) in self.p.roots.iter().zip(&matched).filter(|(_, m)| !**m) {
+            out.push(
+                Diagnostic::workspace(format!(
+                    "rule `{PROOF_ID}`: root `{root}` names no function outside tests"
+                ))
+                .help("fix the root (`f`, a glob, or `path.rs::f` / `path.rs::Type::f`) or the function's name"),
+            );
+        }
+        let mut reach = Reach::new(&graph);
+        let ran = reach.run();
+        let mut used = vec![false; self.p.allow.len()];
+        let mut found: Vec<usize> = Vec::new();
+        for (k, node) in graph.nodes.iter().enumerate() {
+            // A method of a trait impl is the trait's obligation: its trait's own method is judged.
+            if !node.runs()
+                || node.info.mode != FnMode::Proof
+                || node.impl_trait().is_some()
+                || ran[k]
+                || !ctx.in_scope(node.file)
+            {
+                continue;
+            }
+            if let Some(a) = self
+                .p
+                .allow
+                .iter()
+                .position(|a| a.file == node.file.path && node.named_by_allow(&a.item))
+            {
+                used[a] = true;
+                continue;
+            }
+            found.push(k);
+        }
+        found.sort_by_key(|&k| (&graph.nodes[k].file.path, graph.nodes[k].info.line));
+        if !found.is_empty() {
+            let callers = unrun_callers(&mut reach, &ran);
+            let help = self.p.help.clone().unwrap_or_else(|| {
+                "call the lemma from a proof the roots reach, or delete it; until then list it in `allow` \
+                 with a reason"
+                    .to_string()
+            });
+            let roots = self.p.roots.join("`, `");
+            for &k in &found {
+                let node = &graph.nodes[k];
+                out.push(
+                    Diagnostic::at(
+                        &node.file.path,
+                        node.info.line,
+                        node.info.col,
+                        format!(
+                            "{}::{}: proof function is reached from no root (`{roots}`): {}",
+                            node.file.path,
+                            node.qualified(),
+                            unrun_why(&graph, &callers, k, "no root reaches")
+                        ),
+                    )
+                    .help(help.clone()),
+                );
+            }
+        }
+        for (a, _) in self.p.allow.iter().zip(&used).filter(|(_, u)| !**u) {
+            out.push(
+                Diagnostic::at(
+                    &a.file,
+                    0,
+                    0,
+                    format!("allow entry `{}` keeps out no finding", a.item),
+                )
+                .help("remove the entry: a root reaches the function now, or it is gone"),
+            );
+        }
+    }
+
     /// One finding per unrun judged function.
     fn report(
         &self,
@@ -2095,17 +2327,7 @@ impl Rule {
             return;
         }
         let graph = reach.graph;
-        // Callers (other nodes that can run, all unrun) of each unrun node, for the message.
-        let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (caller, node) in graph.nodes.iter().enumerate() {
-            for &m in &node.mentions {
-                for &k in reach.resolve(m) {
-                    if k != caller && !ran[k] {
-                        callers.entry(k).or_default().push(caller);
-                    }
-                }
-            }
-        }
+        let callers = unrun_callers(reach, ran);
         let help = self.p.help.clone().unwrap_or_else(|| {
             "call the check where the program needs it, or delete it with its control; until then list it in \
              `allow` with a reason"
@@ -2133,13 +2355,29 @@ impl Rule {
                         node.file.path,
                         node.qualified(),
                         controls.join(", "),
-                        unrun_why(graph, &callers, k)
+                        unrun_why(graph, &callers, k, "nothing outside tests calls")
                     ),
                 )
                 .help(help.clone()),
             );
         }
     }
+}
+
+/// Callers (other nodes that can run, all unrun) of each unrun node, for the message.
+fn unrun_callers(reach: &mut Reach<'_, '_>, ran: &[bool]) -> HashMap<usize, Vec<usize>> {
+    let graph = reach.graph;
+    let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (caller, node) in graph.nodes.iter().enumerate() {
+        for &m in &node.mentions {
+            for &k in reach.resolve(m) {
+                if k != caller && !ran[k] {
+                    callers.entry(k).or_default().push(caller);
+                }
+            }
+        }
+    }
+    callers
 }
 
 /// `(file, line, Type::name)` of a node, for a message.
@@ -2162,7 +2400,12 @@ fn list(places: &BTreeSet<(String, u32, String)>) -> String {
 
 /// Why node `k` never runs: no caller at all, test callers only, or the unrun functions its
 /// callers' chains stop at (functions no function that can run calls).
-fn unrun_why(graph: &Graph<'_>, callers: &HashMap<usize, Vec<usize>>, k: usize) -> String {
+fn unrun_why(
+    graph: &Graph<'_>,
+    callers: &HashMap<usize, Vec<usize>>,
+    k: usize,
+    heads_are: &str,
+) -> String {
     let node = &graph.nodes[k];
     let direct = callers.get(&k).map_or(&[][..], Vec::as_slice);
     if direct.is_empty() {
@@ -2192,7 +2435,7 @@ fn unrun_why(graph: &Graph<'_>, callers: &HashMap<usize, Vec<usize>>, k: usize) 
         return format!("its callers only call each other: {}", list(&direct));
     }
     format!(
-        "its callers run only from {}, which nothing outside tests calls",
+        "its callers run only from {}, which {heads_are}",
         list(&heads)
     )
 }
