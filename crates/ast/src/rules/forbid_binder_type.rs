@@ -25,6 +25,13 @@
 //!   reach are judged: those written in a root's `requires`, and those in the bodies of the spec functions the
 //!   `requires` calls, followed through spec function bodies by name. A theorem's premises then may not range over a
 //!   deployment type at all, while the same binder elsewhere stays free.
+//! * `premise_fns` (default none; needs `roots`): spec functions that are a theorem's premises without being named by
+//!   any root's `requires` (a claim's antecedent `P ==> Q`, or the open premises a lemma proves it from). Each entry is
+//!   `name` or `a::b::name`: the qualifier's segments must appear, in order, among the defining file's path components
+//!   (its directories and its file stem: `theorem::booted_premises` matches `src/theorem/premises.rs`). A trailing `*`
+//!   in the name matches every name with that prefix (`deploy_closure::open_*`). Their bodies are judged and followed
+//!   like a spec function a root's `requires` calls. An entry that matches no spec function with a body is a finding,
+//!   so a rename cannot drop a premise from the rule silently.
 //! * `reason`, `help`: appended to each message, and the help line.
 //!
 //! Each message starts with a stable key, ``<file>::<item>: binder `<name>: <type>` ``, so a
@@ -86,6 +93,8 @@ struct Params {
     allow: Vec<Allow>,
     #[serde(default)]
     roots: Vec<String>,
+    #[serde(default)]
+    premise_fns: Vec<String>,
     reason: Option<String>,
     help: Option<String>,
 }
@@ -108,6 +117,11 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
                 g.ty
             );
         }
+    }
+    if !p.premise_fns.is_empty() && p.roots.is_empty() {
+        bail!(
+            "rule `{ID}`: `premise_fns` needs `roots` (without roots every quantifier is judged already)"
+        );
     }
     Ok(Box::new(Rule(p)))
 }
@@ -184,7 +198,15 @@ impl AstRule for Rule {
         if self.0.roots.is_empty() {
             return;
         }
-        let (reached, spans) = self.reach(ctx);
+        let (reached, spans, unmatched) = self.reach(ctx);
+        for e in unmatched {
+            out.push(
+                Diagnostic::workspace(format!(
+                    "premise fn `{e}` matches no spec function with a body in the included files"
+                ))
+                .help("name the premise's spec function as it is now, or remove the entry if the premise is gone"),
+            );
+        }
         for f in ctx.files() {
             let mine = spans.get(f.path.as_str());
             self.judge(
@@ -245,13 +267,32 @@ fn calls_in(toks: &[Tok]) -> Vec<String> {
     out
 }
 
+/// `entry` (`name`, `a::b::name`, a trailing `*` in the name a prefix) names spec fn `func` of file `path`.
+fn premise_names(entry: &str, path: &str, func: &FnInfo) -> bool {
+    let mut segs: Vec<&str> = entry.split("::").collect();
+    let name = segs.pop().unwrap_or_default();
+    let named = name
+        .strip_suffix('*')
+        .map_or(func.name == name, |pre| func.name.starts_with(pre));
+    if !named {
+        return false;
+    }
+    let comps: Vec<&str> = path
+        .split('/')
+        .map(|c| c.strip_suffix(".rs").unwrap_or(c))
+        .collect();
+    let mut at = comps.iter();
+    segs.iter().all(|s| at.any(|c| c == s))
+}
+
 /// Each root's `requires` line spans, by file.
 type Spans<'c> = BTreeMap<&'c str, Vec<(u32, u32)>>;
 
 impl Rule {
-    /// The spec functions the roots' `requires` reach (by name, through spec fn bodies, transitively), and each root's
-    /// `requires` line span by file.
-    fn reach<'c>(&self, ctx: &WorkspaceCtx<'c>) -> (BTreeSet<String>, Spans<'c>) {
+    /// The spec functions the roots' `requires` and the `premise_fns` reach (by name, through spec fn bodies,
+    /// transitively), each root's `requires` line span by file, and the `premise_fns` entries that match nothing.
+    fn reach<'c>(&self, ctx: &WorkspaceCtx<'c>) -> (BTreeSet<String>, Spans<'c>, Vec<String>) {
+        let mut matched = vec![false; self.0.premise_fns.len()];
         let mut spec: BTreeMap<&str, Vec<(&ParsedFile, &FnInfo)>> = BTreeMap::new();
         let mut spans: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
         let mut work: Vec<String> = Vec::new();
@@ -259,6 +300,12 @@ impl Rule {
             for func in &f.fns {
                 if func.mode == FnMode::Spec && func.has_body {
                     spec.entry(func.name.as_str()).or_default().push((f, func));
+                    for (k, e) in self.0.premise_fns.iter().enumerate() {
+                        if premise_names(e, &f.path, func) {
+                            matched[k] = true;
+                            work.push(func.name.clone());
+                        }
+                    }
                 }
                 if self.0.roots.iter().any(|r| names(r, func)) && !func.requires.is_empty() {
                     let lo = func
@@ -289,7 +336,15 @@ impl Rule {
                 }
             }
         }
-        (reached, spans)
+        let unmatched = self
+            .0
+            .premise_fns
+            .iter()
+            .zip(&matched)
+            .filter(|(_, m)| !**m)
+            .map(|(e, _)| e.clone())
+            .collect();
+        (reached, spans, unmatched)
     }
 
     fn judge(&self, f: &ParsedFile, keep: &dyn Fn(&QuantInfo) -> bool, out: &mut Vec<Diagnostic>) {
@@ -404,6 +459,64 @@ mod tests {
             d.iter()
                 .any(|m| m.starts_with("9: ") && m.contains("binder `pr: ModelProgram`")),
             "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn premise_fns_are_judged_and_followed() {
+        let cfg = "types = [\"MeshV\", \"ModelProgram\"]\nuntyped = true\nroots = [\"compose\"]\n\
+                   premise_fns = [\"theorem::booted\", \"deploy_closure::open_*\", \"gone::p\"]\n";
+        let prem = "verus! {\n\
+            pub open spec fn booted(m: MeshV) -> bool { helper() && forall|i: nat| i < 2 ==> q(i) }\n\
+            pub closed spec fn helper() -> bool { forall|p: ModelProgram| certified(p) }\n\
+            }\n";
+        let clos = "verus! {\n\
+            pub closed spec fn open_c1(m: MeshV) -> bool { forall|p: ModelProgram| served(p) }\n\
+            pub closed spec fn shut() -> bool { forall|p: ModelProgram| served(p) }\n\
+            }\n";
+        // Same names outside the qualifier's files are not premises.
+        let other = "verus! {\n\
+            pub closed spec fn booted2() -> bool { forall|p: ModelProgram| served(p) }\n\
+            pub closed spec fn open_x() -> bool { forall|p: ModelProgram| served(p) }\n\
+            pub fn compose()\n    requires\n        true,\n{\n}\n\
+            }\n";
+        let d = check_snippet(
+            "forbid_binder_type",
+            cfg,
+            &[
+                ("serve/src/theorem/premises.rs", prem),
+                ("serve/src/theorem/deploy_closure.rs", clos),
+                ("serve/src/other.rs", other),
+            ],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message)
+        .collect::<Vec<_>>();
+        assert_eq!(d.len(), 3, "{d:#?}");
+        assert!(
+            d.iter()
+                .any(|m| m.contains("::helper: binder `p: ModelProgram`")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.contains("::open_c1: binder `p: ModelProgram`")),
+            "{d:#?}"
+        );
+        assert!(
+            d.iter()
+                .any(|m| m.contains("premise fn `gone::p` matches no spec function")),
+            "{d:#?}"
+        );
+        assert!(
+            check_snippet(
+                "forbid_binder_type",
+                "types = [\"A\"]\npremise_fns = [\"p\"]",
+                &[(FILE, "")]
+            )
+            .is_err(),
+            "premise_fns without roots"
         );
     }
 

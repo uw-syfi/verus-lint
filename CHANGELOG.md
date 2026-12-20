@@ -14,6 +14,11 @@
 - In a macro body a metavariable stands for any path segment of a pattern but the last: `$t::assume_new` and
   `<$t>::assume_new` match `Tracked::assume_new`, so a macro that builds a forbidden call from its argument is itself
   a finding. `$crate` is not a metavariable.
+- `forbid_binder_type`: `premise_fns` (needs `roots`). Spec functions that are a theorem's premises without any root's
+  `requires` naming them (a claim's antecedent `P ==> Q`, or the open premises a lemma proves it from) are judged and
+  followed like a spec function a `requires` calls. An entry is `name` or `a::b::name`, the qualifier's segments in
+  order among the defining file's path components (directories and file stem); a trailing `*` in the name is a
+  prefix. An entry matching no spec function with a body is a finding.
 
 ## 0.8.51
 
