@@ -8,7 +8,7 @@
   have no caller but its tests.
   - Judged: an exec function outside test code with a `cfg`, `cfg_attr` or `cfg!` naming a control feature (`features`,
     globs, default `mut-*`) on it, on an enclosing item or in its signature or body (a nested function carries its
-    own), or, with `sites` (verus-mutants files or directories), named by an `[planted_features.expect]` entry
+    own; a `cfg_attr` applying only lint levels or docs does not count), or, with `sites` (verus-mutants files or directories), named by an `[planted_features.expect]` entry
     (`"path.rs::f"`, `"path.rs::Type::f"`, `"path.rs::Trait::f"` for the trait's method and its impls' methods in that
     file, `{ site = .. }`, or an array of these; a `by = "compiler"` site does not count). A site that names no function
     of its file is a finding.
@@ -16,7 +16,8 @@
     development builds turn on) off: code it removes is test code when the test and development options keep it,
     planted code otherwise; planted code is neither judged nor a caller. It applies to what Rust's grammar delimits:
     a `let` to its `;`, a brace item to its body's `}` and another item to its `;`, a block-like expression to its
-    last `}` (`if` through `else`), a match arm to its block body's `}` or to the `,` ending its body (commas in
+    last `}` (`if` through `else`; a brace pattern in an `if let`, `while let` or `for` head is read to its `=` or
+    `in` first), a match arm to its block body's `}` or to the `,` ending its body (commas in
     closure parameters and generic arguments are inside), an element to its `,`; a `cfg` on an out-of-line
     `mod name;` applies to the files it compiles.
   - Run: entry points (`main`, `roots` globs, `extern`, `no_mangle`/`export_name`, `proc_macro*`, methods of impls of

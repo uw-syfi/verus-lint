@@ -9,7 +9,8 @@
 //! **Judged functions.** An exec function (`fn` or `exec fn`; never `spec` or `proof`, which do not
 //! run) outside test code that carries a planted control:
 //! * a `#[cfg(..)]` or `#[cfg_attr(..)]` on it, or on an item holding it (an `impl`, a `mod`),
-//!   naming a control feature (`features`, globs with `*` at either end; default `mut-*`), as on the
+//!   naming a control feature (a `cfg_attr` that applies only lint levels or docs changes no code and
+//!   does not count) (`features`, globs with `*` at either end; default `mut-*`), as on the
 //!   shipped twin `#[cfg(not(feature = "mut-x"))] fn check(..)`;
 //! * such a `cfg`, `cfg_attr` or `cfg!(..)` in its signature or body (a statement, an expression or
 //!   an item it switches), unless it sits in a nested function, which carries it instead; or
@@ -419,15 +420,33 @@ fn semi_end(toks: &[Tok], from: usize) -> Option<usize> {
 
 /// The last token of the block-like expression starting at `from` (a label, `if`/`match`/`loop`/
 /// `while`/`for` and its head, `unsafe`/`async [move]`, or a bare `{`): its block's `}`, and an
-/// `if`'s `else if`/`else` blocks after it. Nothing else carries on past a `}`.
+/// `if`'s `else if`/`else` blocks after it. Nothing else carries on past a `}`. A pattern in the head
+/// (`if let P = e`, `while let P = e`, a let-chain's `&& let P = e`, `for P in e`) may hold braces
+/// (`E::A { .. }`): it runs to its `=` or `in` at depth 0, and only then can a `{` open the body
+/// (Rust allows no struct literal in the expression after it).
 fn block_like_end(toks: &[Tok], from: usize) -> Option<usize> {
     let mut at = from;
     if toks.get(at).is_some_and(|t| t.is_punct("'")) {
         at += 3; // `'label :`
     }
+    let head = at;
     let is_if = toks.get(at).is_some_and(|t| t.is_ident("if"));
+    // Inside a pattern: until its `=` (after `let`) or `in` (after `for`).
+    let mut pattern_ends_at: Option<&str> = None;
     while at < toks.len() {
+        let t = &toks[at];
+        if t.is_ident("let") {
+            pattern_ends_at = Some("=");
+        } else if t.is_ident("for") && at == head {
+            pattern_ends_at = Some("in");
+        } else if pattern_ends_at.is_some_and(|end| {
+            (end == "=" && t.is_punct("=") && !is_fat_arrow(toks, at))
+                || (end == "in" && t.is_ident("in"))
+        }) {
+            pattern_ends_at = None;
+        }
         match toks[at].kind {
+            TokKind::Open if pattern_ends_at.is_some() => at = match_delim(toks, at)?,
             TokKind::Open if toks[at].is_punct("{") => {
                 let close = match_delim(toks, at)?;
                 if is_if && toks.get(close + 1).is_some_and(|t| t.is_ident("else")) {
@@ -1115,7 +1134,18 @@ impl Rule {
                 attr.cfg = Some(self.eval(args, test_feature, &mut attr.controls));
             }
             (Some(p), Some(args)) if p.is_ident("cfg_attr") => {
-                for piece in split_commas(args) {
+                // A `cfg_attr` that applies only lint levels or docs (`allow(dead_code)` on a planted
+                // control's helper) changes no code: it names no control.
+                let pieces = split_commas(args);
+                let lint_only = pieces.iter().skip(1).all(|a| {
+                    a.first().is_some_and(|t| {
+                        matches!(
+                            ident(t),
+                            "allow" | "warn" | "deny" | "forbid" | "expect" | "doc"
+                        )
+                    })
+                });
+                for piece in pieces.into_iter().filter(|_| !lint_only) {
                     for (at, tok) in piece.iter().enumerate() {
                         if tok.is_ident("feature") {
                             self.eval(&piece[at..], test_feature, &mut attr.controls);
@@ -2320,6 +2350,19 @@ mod tests {
     }
 
     #[test]
+    fn a_lint_only_cfg_attr_names_no_control() {
+        // `allow(dead_code)` under a control silences a warning on a planted control's helper; it plants nothing.
+        let lib = "#[cfg_attr(not(feature = \"mut-a\"), allow(dead_code, reason = \"the control's helper\"))]\n\
+                   pub fn helper() -> bool { true }\n\
+                   #[cfg_attr(feature = \"mut-b\", verifier::external_body)]\npub fn trusted() -> bool { true }\n";
+        let d = run(&[(LIB, lib), (MAIN, "fn main() {}\n")], "");
+        assert!(
+            d.len() == 1 && d[0].contains("::trusted: ") && d[0].contains("`mut-b`"),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
     fn only_exec_functions_are_judged() {
         let lib = "verus! {\n#[cfg(not(feature = \"mut-a\"))]\npub open spec fn ok_spec(u: u64) -> bool { u > 4 }\n\
                    proof fn lemma_ok() {\n    #[cfg(feature = \"mut-b\")]\n    let x = 1;\n}\n}\n";
@@ -2639,6 +2682,39 @@ mod tests {
         );
         gated(
             "    match 1u8 {\n        #[cfg(feature = \"mut-skip\")]\n        | 0 => {}\n        1 | 2 => { window_ok(1); }\n        _ => {}\n    }\n",
+            true,
+        );
+    }
+
+    #[test]
+    fn a_brace_pattern_in_a_head_is_not_the_body() {
+        // `if let`, `while let`, a let-chain and `for` patterns may hold braces; the body is the block after `=`
+        // or `in`, and it is planted code too.
+        let items = "    enum E { A { n: u64 }, B }\n    struct P { n: u64 }\n    let e = E::B;\n    let ps: Vec<P> = Vec::new();\n";
+        for stmt in [
+            "if let E::A { .. } = e { window_ok(1); }",
+            "while let E::A { n } = e { window_ok(n); }",
+            "if true && let E::A { n } = e { window_ok(n); }",
+            "for P { n } in ps { window_ok(n); }",
+            "'outer: for P { n } in ps { window_ok(n); }",
+        ] {
+            gated(
+                &format!("{items}    #[cfg(feature = \"mut-skip\")]\n    {stmt}\n"),
+                false,
+            );
+        }
+        gated(
+            &format!(
+                "{items}    match 1u8 {{\n        #[cfg(feature = \"mut-skip\")]\n        0 => if let E::A {{ .. }} = e {{ window_ok(1); }},\n        \
+                 _ => {{}}\n    }}\n"
+            ),
+            false,
+        );
+        // The statement after it is shipped.
+        gated(
+            &format!(
+                "{items}    #[cfg(feature = \"mut-skip\")]\n    if let E::A {{ .. }} = e {{ }}\n    window_ok(1);\n"
+            ),
             true,
         );
     }
