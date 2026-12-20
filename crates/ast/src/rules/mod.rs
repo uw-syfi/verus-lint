@@ -27,6 +27,7 @@ pub mod no_duplicate_pub_type_name;
 pub mod no_exec_layers;
 pub mod no_feature_cfg_in_verus;
 pub mod no_magic_literal;
+pub mod no_module_broadcast_use;
 pub mod no_trivial_spec_body;
 pub mod no_unused_spec_param;
 pub mod no_wildcard_match_arm;
@@ -159,6 +160,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             no_cfg_on_ghost_stmt::ID,
             no_cfg_on_ghost_stmt::SUMMARY,
             no_cfg_on_ghost_stmt::factory,
+        ),
+        (
+            no_module_broadcast_use::ID,
+            no_module_broadcast_use::SUMMARY,
+            no_module_broadcast_use::factory,
         ),
         (
             no_feature_cfg_in_verus::ID,
