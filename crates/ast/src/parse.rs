@@ -866,6 +866,10 @@ pub struct TraitInfo {
     /// gated on `cfg(verus_keep_ghost)` (not under `not`). Plain Rust compiles none of them,
     /// so an impl must supply them only when Verus compiles the trait.
     pub ghost_required: Vec<String>,
+    /// Exec methods (`exec fn` or no mode, not under `cfg(verus_keep_ghost)`) with a contract
+    /// clause verified code relies on: `requires`, `ensures`, `returns` or `no_unwind`, in
+    /// declaration order, with or without a default body. Plain Rust erases every clause.
+    pub contract_fns: Vec<String>,
     /// Line of the trait's name.
     pub line: u32,
     /// Column of the trait's name.
@@ -1944,6 +1948,29 @@ fn ghost_required(items: &[verus_syn::TraitItem]) -> Vec<String> {
         .collect()
 }
 
+/// The exec methods of a trait that state a contract ([`TraitInfo::contract_fns`]).
+fn contract_fns(items: &[verus_syn::TraitItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            verus_syn::TraitItem::Fn(f)
+                if matches!(
+                    f.sig.mode,
+                    verus_syn::FnMode::Exec(_) | verus_syn::FnMode::Default
+                ) && !is_cfg_ghost(&f.attrs) =>
+            {
+                let s = &f.sig.spec;
+                (s.requires.is_some()
+                    || s.ensures.is_some()
+                    || s.returns.is_some()
+                    || s.unwind.is_some())
+                .then(|| f.sig.ident.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Traits named in `#[derive(..)]` attributes.
 fn derives(attrs: &[verus_syn::Attribute]) -> Vec<DeriveInfo> {
     let mut out = Vec::new();
@@ -2750,6 +2777,7 @@ impl<'ast> Visit<'ast> for Collector {
             name: i.ident.to_string(),
             in_verus: self.in_verus,
             ghost_required: ghost_required(&i.items),
+            contract_fns: contract_fns(&i.items),
             line,
             col,
         });
