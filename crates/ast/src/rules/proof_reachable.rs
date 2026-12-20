@@ -21,6 +21,13 @@
 //! * **Judged**: a `proof fn`, `axiom fn` or `broadcast proof fn` in the instance's files (its
 //!   `include`/`exclude`) outside test and planted code that no root reaches. A method of a trait
 //!   impl is not judged: it is its trait's obligation, and the trait's own method is judged.
+//! * `witnesses`: `[{ root, files }]`, required non-vacuity witnesses (with `witness_config`, the
+//!   TOML files or directories holding the `require_witness` rule instances). A proof function in a
+//!   witness's own `files` (globs) that the witness `root` reaches builds the witness's toy and is
+//!   not a finding. One outside those files that only a witness reaches stays a finding, "reached
+//!   only from witness `root`": the witness shows the premises can hold, not that the theorem uses
+//!   the lemma. Each witness root must name a function that is the `witness` of a
+//!   `require_witness` instance in `witness_config`; otherwise that is a finding.
 //! * `allow`: `[{ file, item, reason }]`, the per-function baseline, as in
 //!   `planted_controls_reached`: an entry that keeps out no finding is itself a finding, so an
 //!   entry goes once its lemma is reached or deleted. `sites` is not a parameter here.
@@ -238,6 +245,65 @@ mod tests {
         );
     }
 
+    const WCFG: &str = "[ast.rules.w]\nkind = \"require_witness\"\ntheorem = \"top_theorem\"\nwitness = \"toy_witness\"\n";
+    const WIT: &str = "serve/src/witness.rs";
+
+    fn wcfg(root: &str) -> String {
+        format!(
+            "{CFG}witness_config = [\"lint.d\"]\nwitnesses = [{{ root = \"{root}\", files = [\"serve/src/witness.rs\"] }}]\n"
+        )
+    }
+
+    #[test]
+    fn a_witness_reaches_its_own_files_lemmas_but_no_other() {
+        let thm = t("pub proof fn top_theorem() {}");
+        let wit = t(
+            "pub proof fn toy_witness() { lemma_toy(); lemma_used_by_toy(); }\nproof fn lemma_toy() {}",
+        );
+        let lib = v("pub proof fn lemma_used_by_toy() {}");
+        let files = [
+            (THM, thm.as_str()),
+            (WIT, wit.as_str()),
+            (LIB, lib.as_str()),
+            ("lint.d/w.toml", WCFG),
+        ];
+        let d = run(&files, &wcfg("toy_witness"));
+        // lemma_toy (the witness's own file) is exempt; lemma_used_by_toy is not.
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].contains("::lemma_used_by_toy: ")
+                && d[0].contains("reached only from witness `toy_witness`"),
+            "{d:#?}"
+        );
+        // Without the key, both are findings.
+        let d = run(&files, CFG);
+        assert!(d.iter().any(|x| x.contains("::lemma_toy: ")), "{d:#?}");
+    }
+
+    #[test]
+    fn a_witness_root_must_be_a_required_witness() {
+        let thm = t("pub proof fn top_theorem() {}");
+        let wit = t("pub proof fn other_toy() { lemma_toy(); }\nproof fn lemma_toy() {}");
+        let files = [
+            (THM, thm.as_str()),
+            (WIT, wit.as_str()),
+            ("lint.d/w.toml", WCFG),
+        ];
+        let d = run(&files, &wcfg("other_toy"));
+        assert!(
+            d.iter().any(|x| x.contains(
+                "witness root `other_toy` is the `witness` of no `require_witness` rule"
+            )),
+            "{d:#?}"
+        );
+        let d = run(&files, &wcfg("gone_toy"));
+        assert!(
+            d.iter()
+                .any(|x| x.contains("witness root `gone_toy` names no function")),
+            "{d:#?}"
+        );
+    }
+
     #[test]
     fn bad_configs_are_refused() {
         for (cfg, why) in [
@@ -249,6 +315,14 @@ mod tests {
             (
                 "roots = [\"t\"]\nallow = [{ file = \"a.rs\", item = \"f\", reason = \" \" }]\n",
                 "empty `reason`",
+            ),
+            (
+                "roots = [\"t\"]\nwitnesses = [{ root = \"w\", files = [\"a.rs\"] }]\n",
+                "needs `witness_config`",
+            ),
+            (
+                "roots = [\"t\"]\nwitness_config = [\"d\"]\nwitnesses = [{ root = \"w\", files = [] }]\n",
+                "has no `files`",
             ),
         ] {
             let e = check_snippet("proof_reachable", cfg, &[(THM, "")]).unwrap_err();

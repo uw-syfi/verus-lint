@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.51
+
+- `proof_reachable`: `witnesses = [{ root, files }]` with `witness_config`. A required non-vacuity witness may reach
+  the lemmas of its own `files` (they build its toy): those are not findings. A lemma outside them that only a
+  witness reaches stays a finding, "reached only from witness `root`". Each witness root must be the `witness` of a
+  `require_witness` instance in the `witness_config` TOML files, or that is a finding.
+
 ## 0.8.50
 
 - New rule `proof_reachable` (workspace): every proof function in the instance's files is reached from a root (the top
