@@ -42,12 +42,16 @@ const CHAIN_ROUNDS: usize = 8;
 const MAX_PATHS: usize = 64;
 
 impl Aliases {
-    /// Record that `name` may name `path` (a path that is just `name` records nothing).
+    /// Record that `name` may name `path` (a path that is just `name` records nothing; raw
+    /// identifiers are recorded without their `r#`).
     pub fn add(&mut self, name: &str, path: Vec<String>) {
+        let raw = |s: &str| s.strip_prefix("r#").unwrap_or(s).to_string();
+        let name = raw(name);
+        let path: Vec<String> = path.iter().map(|s| raw(s)).collect();
         if path.is_empty() || (path.len() == 1 && path[0] == name) {
             return;
         }
-        self.map.entry(name.to_string()).or_default().insert(path);
+        self.map.entry(name).or_default().insert(path);
     }
 
     /// The renames (`use a::B as C;`) and plain-path type aliases (`type C<T> = a::B<T>;`) of
@@ -125,9 +129,9 @@ impl Aliases {
 
     /// The paths the identifier token `t` may name.
     fn paths<'a>(&'a self, t: &Tok) -> impl Iterator<Item = &'a Vec<String>> + 'a {
-        let name = (t.kind == TokKind::Ident)
-            .then(|| t.text.strip_prefix("r#").unwrap_or(&t.text).to_string());
-        name.and_then(|n| self.map.get(&n)).into_iter().flatten()
+        let name = (t.kind == TokKind::Ident && !self.map.is_empty())
+            .then(|| t.text.strip_prefix("r#").unwrap_or(&t.text));
+        name.and_then(|n| self.map.get(n)).into_iter().flatten()
     }
 }
 
