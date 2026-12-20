@@ -125,6 +125,14 @@ struct Allow {
     reason: String,
 }
 
+/// Rule `proof_reachable`: a non-vacuity witness whose own files' lemmas it may reach.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    root: String,
+    files: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
@@ -140,6 +148,10 @@ struct Params {
     dev_features: Vec<String>,
     #[serde(default)]
     allow: Vec<Allow>,
+    #[serde(default)]
+    witnesses: Vec<Witness>,
+    #[serde(default)]
+    witness_config: Vec<String>,
     help: Option<String>,
 }
 
@@ -159,6 +171,8 @@ struct Rule {
     p: Params,
     test_callers: GlobSet,
     mode: Mode,
+    /// Each witness's `files`, compiled.
+    witness_files: Vec<GlobSet>,
 }
 
 /// Build the rule.
@@ -190,12 +204,28 @@ pub(crate) fn build(id: &str, t: &toml::Table, mode: Mode) -> Result<Box<dyn Ast
         if !p.sites.is_empty() {
             bail!("rule `{id}`: `sites` is a parameter of `{ID}` only");
         }
+        if !p.witnesses.is_empty() && p.witness_config.is_empty() {
+            bail!(
+                "rule `{id}`: `witnesses` needs `witness_config` (the require_witness rule files)"
+            );
+        }
+        if let Some(w) = p.witnesses.iter().find(|w| w.files.is_empty()) {
+            bail!("rule `{id}`: witness `{}` has no `files`", w.root);
+        }
+    } else if !p.witnesses.is_empty() || !p.witness_config.is_empty() {
+        bail!("rule `{id}`: `witnesses` and `witness_config` are parameters of `{PROOF_ID}` only");
     }
     let test_callers = globset(&p.test_callers)?;
+    let witness_files = p
+        .witnesses
+        .iter()
+        .map(|w| globset(&w.files))
+        .collect::<Result<Vec<_>>>()?;
     Ok(Box::new(Rule {
         p,
         test_callers,
         mode,
+        witness_files,
     }))
 }
 
@@ -1980,11 +2010,20 @@ impl<'g, 'a> Reach<'g, 'a> {
 
     /// Which nodes run: entry points, and every node a mention in run code resolves to.
     fn run(&mut self) -> Vec<bool> {
+        let starts: Vec<usize> = (0..self.graph.nodes.len())
+            .filter(|&k| self.graph.nodes[k].runs() && self.graph.nodes[k].entry)
+            .collect();
+        self.run_from(&starts)
+    }
+
+    /// Which nodes run from `starts` (and the mentions outside every function, rule
+    /// `planted_controls_reached` only).
+    fn run_from(&mut self, starts: &[usize]) -> Vec<bool> {
         let graph = self.graph;
         let mut ran = vec![false; graph.nodes.len()];
         let mut queue: Vec<usize> = Vec::new();
-        for (k, node) in graph.nodes.iter().enumerate() {
-            if node.runs() && node.entry {
+        for &k in starts {
+            if !ran[k] {
                 ran[k] = true;
                 queue.push(k);
             }
@@ -2231,6 +2270,51 @@ impl AstRule for Rule {
 }
 
 impl Rule {
+    /// Rule `proof_reachable`: the `witness` of every `require_witness` rule instance in the
+    /// `witness_config` TOML files (each a file or a directory of them).
+    fn witness_names(&self, ctx: &WorkspaceCtx<'_>) -> Result<HashSet<String>, String> {
+        let mut out = HashSet::new();
+        for entry in &self.p.witness_config {
+            let files = if std::path::Path::new(entry)
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("toml"))
+            {
+                vec![entry.clone()]
+            } else {
+                ctx.ws.list(entry, "toml")
+            };
+            if files.is_empty() {
+                return Err(format!(
+                    "`witness_config` entry `{entry}` names no TOML file"
+                ));
+            }
+            for file in files {
+                let text = ctx
+                    .read(&file)
+                    .ok_or_else(|| format!("cannot read `witness_config` file `{file}`"))?;
+                let doc: toml::Table = text
+                    .parse()
+                    .map_err(|e| format!("`witness_config` file `{file}`: {e}"))?;
+                let rules = doc
+                    .get("ast")
+                    .and_then(|a| a.get("rules"))
+                    .and_then(toml::Value::as_table);
+                for (rid, rule) in rules.into_iter().flatten() {
+                    let kind = rule
+                        .get("kind")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(rid);
+                    if kind == "require_witness"
+                        && let Some(w) = rule.get("witness").and_then(toml::Value::as_str)
+                    {
+                        out.insert(w.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Rule `proof_reachable` on the gathered graph: roots, reach, judged proof functions, `allow`.
     fn check_proof(&self, ctx: &WorkspaceCtx<'_>, mut graph: Graph<'_>, out: &mut Vec<Diagnostic>) {
         let mut matched = vec![false; self.p.roots.len()];
@@ -2250,10 +2334,50 @@ impl Rule {
                 .help("fix the root (`f`, a glob, or `path.rs::f` / `path.rs::Type::f`) or the function's name"),
             );
         }
+        let witness_names = match self.witness_names(ctx) {
+            Ok(n) => n,
+            Err(e) => {
+                out.push(Diagnostic::workspace(format!("rule `{PROOF_ID}`: {e}")));
+                return;
+            }
+        };
         let mut reach = Reach::new(&graph);
         let ran = reach.run();
+        // Each witness's reach: a lemma of the witness's own files that it reaches builds the toy.
+        let mut by_witness: Vec<Vec<bool>> = Vec::new();
+        for w in &self.p.witnesses {
+            let starts: Vec<usize> = (0..graph.nodes.len())
+                .filter(|&k| graph.nodes[k].runs() && graph.nodes[k].named_by_root(&w.root))
+                .collect();
+            if starts.is_empty() {
+                out.push(Diagnostic::workspace(format!(
+                    "rule `{PROOF_ID}`: witness root `{}` names no function outside tests",
+                    w.root
+                )));
+            }
+            for &k in &starts {
+                let name = graph.nodes[k].info.name.as_str();
+                if !witness_names.contains(name) {
+                    out.push(
+                        Diagnostic::at(
+                            &graph.nodes[k].file.path,
+                            graph.nodes[k].info.line,
+                            graph.nodes[k].info.col,
+                            format!(
+                                "rule `{PROOF_ID}`: witness root `{}` is the `witness` of no \
+                                 `require_witness` rule in `witness_config`",
+                                w.root
+                            ),
+                        )
+                        .help("only a required non-vacuity witness may reach lemmas the theorem does not"),
+                    );
+                }
+            }
+            by_witness.push(reach.run_from(&starts));
+        }
         let mut used = vec![false; self.p.allow.len()];
         let mut found: Vec<usize> = Vec::new();
+        let mut via_witness: HashMap<usize, &str> = HashMap::new();
         for (k, node) in graph.nodes.iter().enumerate() {
             // A method of a trait impl is the trait's obligation: its trait's own method is judged.
             if !node.runs()
@@ -2263,6 +2387,18 @@ impl Rule {
                 || !ctx.in_scope(node.file)
             {
                 continue;
+            }
+            let reached_by: Vec<usize> = (0..by_witness.len())
+                .filter(|&w| by_witness[w][k])
+                .collect();
+            if reached_by
+                .iter()
+                .any(|&w| self.witness_files[w].is_match(&node.file.path))
+            {
+                continue;
+            }
+            if let Some(&w) = reached_by.first() {
+                via_witness.insert(k, self.p.witnesses[w].root.as_str());
             }
             if let Some(a) = self
                 .p
@@ -2295,7 +2431,10 @@ impl Rule {
                             "{}::{}: proof function is reached from no root (`{roots}`): {}",
                             node.file.path,
                             node.qualified(),
-                            unrun_why(&graph, &callers, k, "no root reaches")
+                            via_witness.get(&k).map_or_else(
+                                || unrun_why(&graph, &callers, k, "no root reaches"),
+                                |w| format!("reached only from witness `{w}`")
+                            )
                         ),
                     )
                     .help(help.clone()),
