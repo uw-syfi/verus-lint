@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.47
+
+- New rule `planted_controls_reached` (workspace): an exec function that a planted negative control guards must be run
+  by code outside tests. A planted control (a cargo feature such as `mut-x`, run by verus-mutants) shows a check refuses
+  its defect, not that the program ever runs the check: a verified check whose control passes can have no caller but
+  its tests. Judged: an exec function outside test code with a `cfg`, `cfg_attr` or `cfg!` naming a control feature
+  (`features`, globs, default `mut-*`) on it, on an enclosing item or in its signature or body (a nested function
+  carries its own), or, with `sites` (verus-mutants files or directories), named by an `[planted_features.expect]`
+  entry (`"path.rs::f"`, `"path.rs::Type::f"`, `{ site = .. }`; a `by = "compiler"` site does not count). A function
+  only a planted build compiles (its `cfg`, or an enclosing item's, is false with every control feature off) is neither
+  judged nor a caller. Run: by name, from mentions outside every function (`const`, `static`, `macro_rules!`, attribute
+  arguments including string literals; a `use` item and a `mod` name do not count) and from the functions reached
+  from entry points (`main`, `roots` globs, `extern`, `no_mangle`/`export_name`, `proc_macro*`, methods of impls of
+  traits the workspace does not define); `use .. as` renames are followed. Test code never runs a function (`[ast]
+  test_files`, `#[cfg(test)]`, `test_features`, `#[test]`-attributed functions, `test_callers` globs). The finding says
+  whether nothing or only tests call the function, or names the unrun functions its callers' chains stop at. Name
+  matching is lenient (a shared name hides a check; documented in the module). `allow = [{ file, item, reason }]`
+  (reason required) is a per-function baseline; an entry that keeps out no finding is itself a finding.
+- `match_delim`, `match_open` and `split_commas` (token helpers of `no_feature_cfg_in_verus`) are shared inside the crate.
+
 ## 0.8.46
 
 - `ghost_trait_impl` takes `contracts = true` (default false): a verified crate's trait also counts when it declares an
