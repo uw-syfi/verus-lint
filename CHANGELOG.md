@@ -12,10 +12,13 @@
     (`"path.rs::f"`, `"path.rs::Type::f"`, `"path.rs::Trait::f"` for the trait's method and its impls' methods in that
     file, `{ site = .. }`, or an array of these; a `by = "compiler"` site does not count). A site that names no function
     of its file is a finding.
-  - A `cfg` is read with controls, `test` and `[ast] test_features` off: code it removes is test code when the test
-    options keep it, planted code otherwise; planted code is neither judged nor a caller. A gated statement or match
-    arm runs through its last `else` or `=>` branch; a `cfg` on an out-of-line `mod name;` applies to the files it
-    compiles.
+  - A `cfg` is read with controls, `test`, `[ast] test_features` and `dev_features` (globs of features only
+    development builds turn on) off: code it removes is test code when the test and development options keep it,
+    planted code otherwise; planted code is neither judged nor a caller. It applies to what Rust's grammar delimits:
+    a `let` to its `;`, a brace item to its body's `}` and another item to its `;`, a block-like expression to its
+    last `}` (`if` through `else`), a match arm to its block body's `}` or to the `,` ending its body (commas in
+    closure parameters and generic arguments are inside), an element to its `,`; a `cfg` on an out-of-line
+    `mod name;` applies to the files it compiles.
   - Run: entry points (`main`, `roots` globs, `extern`, `no_mangle`/`export_name`, `proc_macro*`, methods of impls of
     traits the workspace does not define), then every function a mention in run code resolves to: `f` alone reaches
     the file's own free functions `f` and what its `use` items import as `f` (with neither, every free `f` under a glob
@@ -26,7 +29,8 @@
     functions and ghost code inside `verus!` (clauses, `proof { }`, `assert`/`assume`, `let ghost`/`let tracked` with
     any pattern, `Ghost(..)`/`Tracked(..)`) call nothing. A function nested in another's body is free, never a method.
     `use .. as` renames count in their own file, outside test and planted code; `pub use .. as` renames count in every
-    file. A bare name a parameter or `let` pattern binds, in that block and not called, names the binding.
+    file. A bare name a parameter or `let` pattern binds (not a struct pattern's field name), from the end of the `let`
+    to the end of its block (an `if let`/`while let`: its body), names the binding when it is not called.
   - Test code never calls: `[ast] test_files`, `test_callers` globs, `#[cfg(test)]` items and statements,
     `test_features` code, `#[test]`-attributed functions.
   - The finding says whether nothing or only tests call the function, or names the unrun functions its callers' chains

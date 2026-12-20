@@ -20,12 +20,14 @@
 //!   A site with `by = "compiler"` does not count: the compiler refuses it, and it is often a
 //!   function only the planted build has. A site that names no function of its file is a finding.
 //!
-//! **Code that runs.** A `cfg` is read with every control feature, `test` and every `[ast]
-//! test_features` feature off. Code it removes then is test code when turning the test options on
+//! **Code that runs.** A `cfg` is read with every control feature, `test`, every `[ast]
+//! test_features` feature and every `dev_features` feature (globs: features only development builds
+//! turn on) off. Code it removes then is test code when turning the test and development options on
 //! keeps it (`#[cfg(test)]`, `any(feature = "test-support", feature = "mut-x")`), and planted code
-//! otherwise (`#[cfg(feature = "mut-x")]`, on an item, a statement through its last `else` or `=>`
-//! branch, a whole file, or an out-of-line `mod name;` and the files it compiles). Planted code is
-//! neither judged nor a caller. Test code never calls: files matching `[ast] test_files` or
+//! otherwise (`#[cfg(feature = "mut-x")]`). It applies to the item, statement, match arm or element
+//! it is on, as Rust's grammar delimits it (a `let` to its `;`, an `if`/`else` chain or other
+//! block-like expression to its last `}`, an arm to its body's `}` or `,`), to a whole file, or to
+//! the files an out-of-line `mod name;` compiles. Planted code is neither judged nor a caller. Test code never calls: files matching `[ast] test_files` or
 //! `test_callers` (test-only crates whose files the test globs do not match), `#[cfg(test)]` items
 //! and statements, `[ast] test_features` code, and functions with a `test` attribute (`#[test]`,
 //! `#[tokio::test]`). Ghost code never calls exec code: spec and proof functions, and inside a
@@ -58,8 +60,11 @@
 //!
 //! A `use path::f as g` rename makes a mention of `g` in that file (outside its test and planted
 //! code) count for `f`, and a `pub use path::f as g` (or `pub(..)`) makes a mention of `g` anywhere
-//! count for every function `f`. A bare name a parameter or a `let` pattern binds, in that binding's
-//! block and not called (`name(..)`), names the binding, not a function.
+//! count for every function `f` (and a path `g::f` for `path::f`). A bare name a parameter or a
+//! `let` pattern binds (not a struct pattern's field name), from the end of the `let` to the end of
+//! its block (an `if let`/`while let`: in its body), names the binding when it is not called; a call
+//! `name(..)` still counts as a mention of the function, since a local closure and the function are
+//! not told apart.
 //!
 //! **Limits.** Resolution is by name and coarse path and errs toward running, so it misses some unrun
 //! checks: a run function's `.check` runs every method `check`; a free `check` named under a glob
@@ -70,15 +75,17 @@
 //! an entry point and never judged; a `main` in `examples/`, `benches/`, `build.rs` or a `.rs` file
 //! no module declares is an entry point.
 //!
-//! It refuses a check that a run function does call in two cases only: the call is in code a macro
-//! assembles (`paste!`) or in a file `include!`d from `OUT_DIR`, which the rule cannot see; or the
-//! function is used as a value, not called, after a `let` binding of the same name earlier in the
-//! same block (an `if let` or `while let` binding counts to the end of the block holding the `if`).
-//! List such a check in `roots` or `allow`.
+//! It can refuse a check that a run function does call in these cases: the call is in code the rule
+//! cannot see (names a macro assembles, `paste!`; a file brought in by `include!`, from `OUT_DIR` or
+//! not); or a shipped call shares a line with a test- or planted-gated item (the parser's item
+//! spans are whole lines; rustfmt puts no two items on a line). List such a check in `roots` or
+//! `allow`.
 //!
 //! * `allow`: `[{ file, item, reason }]`, the per-function baseline (`item` is `f` for a free
 //!   function, `Type::f` or `Trait::f` for a method; `reason` says why, non-empty). An entry that
 //!   keeps out no finding is itself a finding, so an entry goes once its function runs or is gone.
+//! * `dev_features`: globs of features only development builds turn on (`dev-*`, `hw-smoke`): code
+//!   gated on them alone is read like test code.
 //! * `help`: replaces the help line.
 //!
 //! ```toml
@@ -126,6 +133,8 @@ struct Params {
     roots: Vec<String>,
     #[serde(default)]
     test_callers: Vec<String>,
+    #[serde(default)]
+    dev_features: Vec<String>,
     #[serde(default)]
     allow: Vec<Allow>,
     help: Option<String>,
@@ -373,36 +382,214 @@ fn enclosing_group(toks: &[Tok], at: usize) -> Option<(usize, usize)> {
     match_delim(toks, open).map(|close| (open, close))
 }
 
-/// Does the token after a group carry the expression on (`else`, `as`, `.`, `?`, `=`, `=>`, an
-/// operator)?
-fn carries_on(next: Option<&Tok>) -> bool {
-    next.is_some_and(|n| {
-        n.is_ident("else")
-            || n.is_ident("as")
-            || (matches!(n.kind, TokKind::Punct { .. })
-                && matches!(
-                    n.text.as_str(),
-                    "." | "?"
-                        | "="
-                        | "+"
-                        | "-"
-                        | "*"
-                        | "/"
-                        | "%"
-                        | "&"
-                        | "|"
-                        | "^"
-                        | "<"
-                        | ">"
-                        | "!"
-                ))
-    })
+/// Keywords that start an item ending at the `}` of its body (or at its `;` when it has none).
+const BRACE_ITEMS: &[&str] = &[
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "impl",
+    "mod",
+    "extern",
+    "macro_rules",
+];
+
+/// Keywords that start an item ending at its `;`.
+const SEMI_ITEMS: &[&str] = &["use", "const", "static", "type"];
+
+/// Keywords that start a block-like expression: as a statement or a match arm's body it ends at its
+/// block's `}` (`if` continues through `else`).
+const BLOCK_LIKE: &[&str] = &["if", "match", "loop", "while", "for", "unsafe", "async"];
+
+/// The `;` at depth 0 from `from` (groups skipped), or the last token before the enclosing group
+/// closes.
+fn semi_end(toks: &[Tok], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at < toks.len() {
+        match toks[at].kind {
+            TokKind::Open => at = match_delim(toks, at)?,
+            TokKind::Close => return Some(at.saturating_sub(1)),
+            _ if toks[at].is_punct(";") => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
-/// The last token of the item, statement or match arm starting at `from` (past its outer
-/// attributes): its `;` or `,` at depth 0, or a brace group no `else` or operator carries on from
-/// (`if c { .. } else { .. }` and `Op::A { n } => { .. }` run through their last group). `None` when
-/// it is a function (a function's attributes are its own) or nothing closes it.
+/// The last token of the block-like expression starting at `from` (a label, `if`/`match`/`loop`/
+/// `while`/`for` and its head, `unsafe`/`async [move]`, or a bare `{`): its block's `}`, and an
+/// `if`'s `else if`/`else` blocks after it. Nothing else carries on past a `}`.
+fn block_like_end(toks: &[Tok], from: usize) -> Option<usize> {
+    let mut at = from;
+    if toks.get(at).is_some_and(|t| t.is_punct("'")) {
+        at += 3; // `'label :`
+    }
+    let is_if = toks.get(at).is_some_and(|t| t.is_ident("if"));
+    while at < toks.len() {
+        match toks[at].kind {
+            TokKind::Open if toks[at].is_punct("{") => {
+                let close = match_delim(toks, at)?;
+                if is_if && toks.get(close + 1).is_some_and(|t| t.is_ident("else")) {
+                    return match toks.get(close + 2) {
+                        Some(t) if t.is_ident("if") => block_like_end(toks, close + 2),
+                        Some(t) if t.is_punct("{") => match_delim(toks, close + 2),
+                        _ => Some(close),
+                    };
+                }
+                return Some(close);
+            }
+            TokKind::Open => at = match_delim(toks, at)?,
+            TokKind::Close => return Some(at.saturating_sub(1)),
+            _ if toks[at].is_punct(";") => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Is the `=` at `at` the start of `=>`?
+fn is_fat_arrow(toks: &[Tok], at: usize) -> bool {
+    toks[at].kind == (TokKind::Punct { joint: true })
+        && toks[at].text == "="
+        && toks.get(at + 1).is_some_and(|t| t.is_punct(">"))
+}
+
+/// The `>` closing the generic arguments whose `<` is at `open`, nested `<..>` and groups skipped
+/// (`->` is no closer); `None` when a `;`, `=>` or the enclosing group's end comes first.
+fn angle_end(toks: &[Tok], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut at = open;
+    while at < toks.len() {
+        let t = &toks[at];
+        match t.kind {
+            TokKind::Open => at = match_delim(toks, at)?,
+            TokKind::Close => return None,
+            _ if t.is_punct(";") || is_fat_arrow(toks, at) => return None,
+            _ if t.is_punct("<") => depth += 1,
+            _ if t.is_punct(">") && !(at > 0 && toks[at - 1].is_punct("-")) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The last token of the comma-separated element starting at `from` (a match arm's non-block body, a
+/// field, a list element): its `,` at depth 0, or the last token before the enclosing group closes.
+/// Depth counts groups, a closure's `|..|` parameters (a `|` where an expression starts) and
+/// generic arguments (`<..>` after `::`, `as` or `->`); `stop_at_arrow` also ends it before `=>`.
+fn element_end(toks: &[Tok], from: usize, stop_at_arrow: bool) -> Option<(usize, bool)> {
+    let mut at = from;
+    while at < toks.len() {
+        let t = &toks[at];
+        let prev = at.checked_sub(1).map(|p| &toks[p]);
+        match t.kind {
+            TokKind::Open => at = match_delim(toks, at)?,
+            TokKind::Close => return Some((at.saturating_sub(1), false)),
+            _ if t.is_punct(",") || t.is_punct(";") => return Some((at, false)),
+            _ if stop_at_arrow && is_fat_arrow(toks, at) => return Some((at, true)),
+            _ if t.is_punct("|")
+                && !toks.get(at + 1).is_some_and(|n| n.is_punct("|"))
+                && ((at == from && !stop_at_arrow)
+                    || prev.is_some_and(|p| p.is_ident("move") || p.is_ident("return"))
+                    || (prev.is_some_and(|p| p.is_punct("="))
+                        && !(at >= 2
+                            && matches!(toks[at - 2].kind, TokKind::Punct { .. })
+                            && matches!(
+                                toks[at - 2].text.as_str(),
+                                "=" | "<"
+                                    | ">"
+                                    | "!"
+                                    | "+"
+                                    | "-"
+                                    | "*"
+                                    | "/"
+                                    | "%"
+                                    | "&"
+                                    | "|"
+                                    | "^"
+                            )))) =>
+            {
+                // A closure's parameters: to the next `|` at depth 0.
+                let mut k = at + 1;
+                while k < toks.len() && !toks[k].is_punct("|") {
+                    k = if toks[k].kind == TokKind::Open {
+                        match_delim(toks, k)? + 1
+                    } else {
+                        k + 1
+                    };
+                }
+                at = k;
+            }
+            _ if t.is_punct("<")
+                && (prev.is_some_and(|p| p.is_punct(":") || p.is_ident("as"))
+                    || (at >= 2 && toks[at - 2].is_ident("as"))
+                    || (at >= 3 && toks[at - 2].is_punct(">") && toks[at - 3].is_punct("-"))) =>
+            {
+                if let Some(close) = angle_end(toks, at) {
+                    at = close;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Past the visibility (`pub`, `pub(..)`) and item modifiers (`unsafe`, `async`, `const`, `default`,
+/// `extern` and its ABI) at `at`: the next token, and whether there was a visibility, a modifier. An
+/// `unsafe {`/`async {` block or an `extern { }` block is no modifier.
+fn item_head(toks: &[Tok], mut at: usize) -> Option<(usize, bool, bool)> {
+    let start = at;
+    if toks.get(at).is_some_and(|t| t.is_ident("pub")) {
+        at += 1;
+        if toks.get(at).is_some_and(|t| t.is_punct("(")) {
+            at = match_delim(toks, at)? + 1;
+        }
+    }
+    let visibility = at > start;
+    let mut modifiers = false;
+    while let Some(t) = toks.get(at) {
+        let next = toks.get(at + 1);
+        let extern_block = t.is_ident("extern")
+            && (next.is_some_and(|n| n.is_punct("{"))
+                || (next.is_some_and(|n| n.kind == TokKind::Literal)
+                    && toks.get(at + 2).is_some_and(|n| n.is_punct("{"))));
+        let modifier = t.kind == TokKind::Ident
+            && matches!(
+                ident(t),
+                "unsafe" | "async" | "const" | "default" | "extern"
+            )
+            && !next.is_some_and(|n| n.is_punct("{") || n.is_ident("move"))
+            && !extern_block;
+        if !modifier {
+            break;
+        }
+        modifiers = true;
+        at += 1;
+        // An ABI string after `extern`.
+        if t.is_ident("extern") && toks.get(at).is_some_and(|n| n.kind == TokKind::Literal) {
+            at += 1;
+        }
+    }
+    Some((at, visibility, modifiers))
+}
+
+/// The last token of the item, statement, match arm or element an outer attribute at `from` (past
+/// its outer attributes) applies to, by Rust's grammar: a `let` statement ends at its `;`; a
+/// brace item (`struct`, `impl`, `mod` ..) at its body's `}` (or its `;`), another item at its
+/// `;`; a block-like expression (`if`/`else`, `match`, `loop`, `while`, `for`, `unsafe`, a block)
+/// at its last `}`; a macro call at its `{..}` group or its `;`; a match arm (a pattern before
+/// `=>`) at its block body's `}` and an optional `,`, or at the `,` ending its body; anything else
+/// at its `;` or `,`. `None` for a function (its attributes are its own) or an unclosed one.
 fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
     let mut at = from;
     while toks.get(at).is_some_and(|t| t.is_punct("#"))
@@ -410,26 +597,81 @@ fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
     {
         at = match_delim(toks, at + 1)? + 1;
     }
-    while at < toks.len() {
-        let tok = &toks[at];
-        if tok.is_ident("fn") && toks.get(at + 1).is_some_and(|t| t.kind == TokKind::Ident) {
-            return None;
-        }
-        match tok.kind {
-            TokKind::Open => {
-                let close = match_delim(toks, at)?;
-                if tok.is_punct("{") && !carries_on(toks.get(close + 1)) {
-                    return Some(close);
-                }
-                at = close;
-            }
-            TokKind::Close => return Some(at.saturating_sub(1)),
-            _ if tok.is_punct(";") || tok.is_punct(",") => return Some(at),
-            _ => {}
-        }
-        at += 1;
+    let (at, visibility, modifiers) = item_head(toks, at)?;
+    let item = visibility || modifiers;
+    let tok = toks.get(at)?;
+    let word = if tok.kind == TokKind::Ident {
+        ident(tok)
+    } else {
+        ""
+    };
+    if word == "fn" {
+        return None;
     }
-    None
+    if word == "let" {
+        return semi_end(toks, at);
+    }
+    if BRACE_ITEMS.contains(&word) || (word == "crate" && item) {
+        // `extern crate x;` ends at its `;`, an `extern { }` block at its `}`.
+        let mut k = at;
+        while k < toks.len() {
+            match toks[k].kind {
+                TokKind::Open if toks[k].is_punct("{") => return match_delim(toks, k),
+                TokKind::Open => k = match_delim(toks, k)?,
+                TokKind::Close => return Some(k.saturating_sub(1)),
+                _ if toks[k].is_punct(";") => return Some(k),
+                _ => {}
+            }
+            k += 1;
+        }
+        return None;
+    }
+    if SEMI_ITEMS.contains(&word) || modifiers {
+        return semi_end(toks, at);
+    }
+    if visibility {
+        // A field (`pub x: T,`, a tuple field `pub T`).
+        return element_end(toks, at, false).map(|(e, _)| e);
+    }
+    if BLOCK_LIKE.contains(&word) || tok.is_punct("{") || tok.is_punct("'") {
+        return block_like_end(toks, at);
+    }
+    // A macro call: `path!{..}` ends at its group; `path!(..)` / `path![..]` at its `;`.
+    if tok.kind == TokKind::Ident {
+        let mut k = at;
+        while toks.get(k + 1).is_some_and(|t| t.is_punct(":"))
+            && toks.get(k + 3).is_some_and(|t| t.kind == TokKind::Ident)
+        {
+            k += 3;
+        }
+        if toks.get(k + 1).is_some_and(|t| t.is_punct("!"))
+            && toks.get(k + 2).is_some_and(|t| t.kind == TokKind::Open)
+        {
+            if toks[k + 2].is_punct("{") {
+                return match_delim(toks, k + 2);
+            }
+            return element_end(toks, at, false).map(|(e, _)| e);
+        }
+    }
+    // A match arm (a pattern, then `=>`), or a statement or element.
+    let (end, arm) = element_end(toks, at, true)?;
+    if !arm {
+        return Some(end);
+    }
+    let body = end + 2;
+    let body_end = match toks.get(body) {
+        Some(t) if t.is_punct("{") => match_delim(toks, body)?,
+        Some(t) if t.kind == TokKind::Ident && BLOCK_LIKE.contains(&ident(t)) => {
+            block_like_end(toks, body)?
+        }
+        Some(_) => return element_end(toks, body, false).map(|(e, _)| e),
+        None => return None,
+    };
+    Some(if toks.get(body_end + 1).is_some_and(|t| t.is_punct(",")) {
+        body_end + 1
+    } else {
+        body_end
+    })
 }
 
 /// From `from`, the last token of a ghost statement (`clause = false`: through its `;`, past every
@@ -531,9 +773,9 @@ struct Node<'a> {
     /// Defined in another function's body (not in an `impl` there): a free function whatever the
     /// parser's impl facts say.
     nested: bool,
-    /// Names its parameters and `let` patterns bind, each with the last token of its scope: a bare
-    /// mention of one that is not a call names the binding, not a function.
-    bound: Vec<(&'a str, usize)>,
+    /// Names its parameters and `let` patterns bind, each with the first and last token where the
+    /// binding is in force: a bare mention of one there that is not a call names the binding.
+    bound: Vec<(&'a str, usize, usize)>,
 }
 
 impl Node<'_> {
@@ -776,6 +1018,11 @@ impl Rule {
         self.p.features.iter().any(|g| name_matches(feature, g))
     }
 
+    /// A feature only development builds turn on (`dev_features`), read like a test feature.
+    fn is_dev(&self, feature: &str) -> bool {
+        self.p.dev_features.iter().any(|g| name_matches(feature, g))
+    }
+
     /// The value of the predicate `toks`, and the control features it names. `test_feature`: is a
     /// feature in `[ast] test_features` for this file's crate?
     fn eval(
@@ -956,7 +1203,7 @@ impl Rule {
                     .params
                     .iter()
                     .filter_map(|p| p.name.as_deref())
-                    .map(|n| (n, end))
+                    .map(|n| (n, start, end))
                     .collect(),
             };
             // Back over modifiers (`pub(crate)`, `extern "C"`) and outer attributes.
@@ -1006,7 +1253,7 @@ impl Rule {
     fn gather<'a>(&self, file: &'a ParsedFile, fc: &FileCtx<'_, 'a>) -> Graph<'a> {
         let mut graph = Graph::default();
         let toks = &file.tokens;
-        let test_feature = |x: &str| listed(fc.test_features, fc.krate, x);
+        let test_feature = |x: &str| listed(fc.test_features, fc.krate, x) || self.is_dev(x);
         let module_gate = fc.pre.gated_files.get(file.path.as_str()).copied();
         let file_test = file.is_test_file
             || self.test_callers.is_match(&file.path)
@@ -1029,6 +1276,8 @@ impl Rule {
             }
         }
         let mut groups: Vec<usize> = Vec::new();
+        // The tokens of the `let` pattern being read: its names are definitions, not mentions.
+        let mut pattern: (usize, usize) = (0, 0);
         // Outer attributes of functions are read by `file_nodes`.
         let mut fn_attr = vec![false; toks.len()];
         for node in &nodes {
@@ -1161,13 +1410,17 @@ impl Rule {
             {
                 impls.push((open, close_of[open]));
             }
-            // `let` patterns bind names for the rest of their block.
+            // A `let` binds its pattern's names from the end of the statement to the end of its block;
+            // an `if let`/`while let` binds them in its body. A struct pattern's field name (`f: pat`)
+            // and a path (`Some(..)`, `E::V { .. }`) bind nothing.
             if tok.is_ident("let")
                 && let Some(o) = owner
             {
-                let scope = groups.last().map_or(nodes[o].end, |&g| close_of[g]);
+                let mut names: Vec<&'a str> = Vec::new();
                 let mut depth = 0usize;
-                for t in &toks[at + 1..] {
+                let mut k = at + 1;
+                while k < toks.len() {
+                    let t = &toks[k];
                     match t.kind {
                         TokKind::Open => depth += 1,
                         TokKind::Close if depth == 0 => break,
@@ -1178,12 +1431,40 @@ impl Rule {
                             break;
                         }
                         TokKind::Ident
-                            if !matches!(ident(t), "mut" | "ref" | "ghost" | "tracked") =>
+                            if !matches!(ident(t), "mut" | "ref" | "ghost" | "tracked" | "box") =>
                         {
-                            nodes[o].bound.push((ident(t), scope));
+                            let next = toks.get(k + 1);
+                            let path_next = next.is_some_and(|n| n.kind == TokKind::Open)
+                                || (next.is_some_and(|n| n.is_punct(":"))
+                                    && toks.get(k + 2).is_some_and(|n| n.is_punct(":")));
+                            let field = depth > 0
+                                && next.is_some_and(|n| n.is_punct(":"))
+                                && !toks.get(k + 2).is_some_and(|n| n.is_punct(":"));
+                            let path_prev =
+                                k >= 2 && toks[k - 1].is_punct(":") && toks[k - 2].is_punct(":");
+                            if !(path_next || field || path_prev) {
+                                names.push(ident(t));
+                            }
                         }
                         _ => {}
                     }
+                    k += 1;
+                }
+                pattern = (at + 1, k);
+                let conditional = prev
+                    .is_some_and(|p| p.is_ident("if") || p.is_ident("while") || p.is_punct("&"));
+                let span = if conditional {
+                    (k..toks.len())
+                        .find(|&b| toks[b].is_punct("{"))
+                        .map(|b| (b, close_of[b]))
+                } else {
+                    semi_end(toks, at)
+                        .map(|semi| (semi, groups.last().map_or(nodes[o].end, |&g| close_of[g])))
+                };
+                if let Some((first, last)) = span {
+                    nodes[o]
+                        .bound
+                        .extend(names.into_iter().map(|n| (n, first, last)));
                 }
             }
             // Inline modules and trait bodies, for qualifiers and site names.
@@ -1241,8 +1522,10 @@ impl Rule {
             }
             // Mentions.
             let mut found: Vec<Mention<'a>> = Vec::new();
+            let in_pattern = pattern.0 <= at && at < pattern.1;
             if tok.kind == TokKind::Ident
                 && !ghost[at]
+                && !in_pattern
                 && !prev.is_some_and(|p| p.is_ident("fn") || p.is_ident("mod"))
             {
                 found.push(mention(toks, at));
@@ -1260,16 +1543,32 @@ impl Rule {
                 && !toks.get(at + 1).is_some_and(|t| t.is_punct("("))
                 && !(toks.get(at + 1).is_some_and(|t| t.is_punct(":"))
                     && toks.get(at + 2).is_some_and(|t| t.is_punct(":")))
-                && nodes[o].bound.iter().any(|&(b, end)| b == n && at <= end)
+                && nodes[o]
+                    .bound
+                    .iter()
+                    .any(|&(b, first, last)| b == n && first <= at && at <= last)
             {
                 found.clear();
             }
-            // A re-export rename anywhere stands for its original (any function so named).
-            let reexported: Vec<Mention<'a>> = found
+            // A re-export rename anywhere stands for its original: a name for any function so named,
+            // a path qualifier for the item it renames.
+            let mut reexported: Vec<Mention<'a>> = found
                 .iter()
                 .flat_map(|m| fc.pre.reexport_renames.get(m.name()).into_iter().flatten())
                 .map(|&o| Mention::Any(o))
                 .collect();
+            for m in &found {
+                if let Mention::Path(q, n) = *m {
+                    reexported.extend(
+                        fc.pre
+                            .reexport_renames
+                            .get(q)
+                            .into_iter()
+                            .flatten()
+                            .map(|&o| Mention::Path(o, n)),
+                    );
+                }
+            }
             found.extend(reexported);
             // A rename in this file stands for its original.
             let translated: Vec<Mention<'a>> = found
@@ -1588,7 +1887,7 @@ impl Rule {
         let test_features = &ctx.ws.test_features;
         let gate_of = |f: &ParsedFile, m: &crate::parse::ModDecl| {
             let krate = ctx.crate_of(f).map(|c| c.name.as_str());
-            let test_feature = |x: &str| listed(test_features, krate, x);
+            let test_feature = |x: &str| listed(test_features, krate, x) || self.is_dev(x);
             let toks = &f.tokens;
             let mut gate = Gate::Shipped;
             for &line in &m.attr_lines {
@@ -2267,6 +2566,130 @@ mod tests {
         // The statement after a gated one is shipped.
         let main = "use crate::limits::window_ok;\nfn main() {\n    let c = true;\n    \
                     #[cfg(feature = \"mut-skip\")]\n    let r = if c { false } else { true };\n    window_ok(1);\n}\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
+    }
+
+    /// `body` in `main`, with `pick` and `window_ok` in scope: the check must stay unrun (planted code)
+    /// or run (shipped code).
+    fn gated(body: &str, shipped: bool) {
+        let main = format!(
+            "use crate::limits::window_ok;\nfn pick<A, B>(x: bool) -> bool {{ x }}\nfn main() {{\n{body}}}\n"
+        );
+        let d = run(&[(LIB, CHECK), (MAIN, &main)], "");
+        if shipped {
+            assert_eq!(d, Vec::<String>::new(), "{body}");
+        } else {
+            assert!(
+                d.len() == 1 && d[0].contains("nothing calls it"),
+                "{body}: {d:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gated_let_or_arm_ends_by_the_grammar_not_at_a_comma() {
+        // Commas inside generic arguments, a type and closure parameters stay inside the planted code.
+        gated(
+            "    #[cfg(feature = \"mut-skip\")]\n    let r = pick::<u8, u8>(window_ok(1));\n",
+            false,
+        );
+        gated(
+            "    #[cfg(feature = \"mut-skip\")]\n    let r: Result<bool, ()> = Ok(window_ok(1));\n",
+            false,
+        );
+        gated(
+            "    #[cfg(feature = \"mut-skip\")]\n    let f = |a: u64, b: u64| window_ok(a + b);\n",
+            false,
+        );
+        gated(
+            "    let _ = match 1u8 {\n        #[cfg(feature = \"mut-skip\")]\n        0 => pick::<u8, u8>(window_ok(1)),\n        \
+             _ => false,\n    };\n",
+            false,
+        );
+        gated(
+            "    let _ = match 1u8 {\n        #[cfg(feature = \"mut-skip\")]\n        0 => |a: u64, b: u64| window_ok(a + b),\n        \
+             _ => |a: u64, b: u64| false,\n    };\n",
+            false,
+        );
+    }
+
+    #[test]
+    fn nothing_carries_on_past_a_gated_block() {
+        // The statement or arm after a gated block is shipped, whatever operator it starts with.
+        gated(
+            "    let mut x = false;\n    #[cfg(feature = \"mut-skip\")]\n    if x { x = true; }\n    *(&mut x) = window_ok(1);\n",
+            true,
+        );
+        gated(
+            "    match 1i32 {\n        #[cfg(feature = \"mut-skip\")]\n        0 => { return; }\n        -1 => { window_ok(1); }\n        _ => {}\n    }\n",
+            true,
+        );
+        gated(
+            "    match &Some(1u64) {\n        #[cfg(feature = \"mut-skip\")]\n        None => { return; }\n        &Some(n) => { window_ok(n); }\n        _ => {}\n    }\n",
+            true,
+        );
+        gated(
+            "    #[cfg(feature = \"mut-skip\")]\n    { return; }\n    window_ok(1);\n",
+            true,
+        );
+        // An `if` runs through its `else if` and `else`; a leading `|` of an arm pattern is no closure.
+        gated(
+            "    let c = true;\n    #[cfg(feature = \"mut-skip\")]\n    if c { } else if !c { } else { window_ok(1); }\n",
+            false,
+        );
+        gated(
+            "    match 1u8 {\n        #[cfg(feature = \"mut-skip\")]\n        | 0 => {}\n        1 | 2 => { window_ok(1); }\n        _ => {}\n    }\n",
+            true,
+        );
+    }
+
+    #[test]
+    fn a_binding_starts_after_its_let_and_a_field_name_binds_nothing() {
+        // A struct pattern's field name is not a binding; the shorthand is.
+        let c = "pub struct C { pub window_ok: u64 }\nimpl C { pub fn new(v: u64) -> Self { Self { window_ok: v } } }\n";
+        let main = "use crate::limits::window_ok;\nuse crate::c::C;\nfn main() {\n    let C { window_ok: w } = C::new(3);\n    \
+                    let _ = [w].map(window_ok);\n}\n";
+        assert_eq!(
+            run(&[(LIB, CHECK), ("boot/src/c.rs", c), (MAIN, main)], ""),
+            Vec::<String>::new()
+        );
+        let main = main
+            .replace("let C { window_ok: w }", "let C { window_ok }")
+            .replace("[w]", "[window_ok]");
+        assert_eq!(
+            run(&[(LIB, CHECK), ("boot/src/c.rs", c), (MAIN, &main)], "").len(),
+            1
+        );
+        // The `let`'s own initializer still names the function; an `if let` binds only in its body.
+        let main = "use crate::limits::window_ok;\nfn main() {\n    let window_ok = [3u64].map(window_ok)[0];\n}\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
+        let main = "use crate::limits::window_ok;\nfn main() {\n    if let Some(window_ok) = Some(1) { }\n    \
+                    let a = 1;\n    let _ = [3u64].map(window_ok);\n}\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_call_of_a_bound_name_still_counts() {
+        // A local closure and the function are not told apart: the call is taken as a call.
+        let lib = format!(
+            "{CHECK}pub fn plan(u: u64) -> bool {{\n    let window_ok = |x: u64| x > 2;\n    window_ok(u)\n}}\n"
+        );
+        let main = "fn main() { boot::limits::plan(3); }\n";
+        assert_eq!(run(&[(LIB, &lib), (MAIN, main)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn dev_features_gate_like_test_features() {
+        let main = "use crate::limits::window_ok;\n#[cfg(feature = \"dev-serve\")]\nfn dev() { window_ok(1); }\n\
+                    fn main() {\n    #[cfg(feature = \"hw-smoke\")]\n    window_ok(2);\n    #[cfg(feature = \"dev-serve\")]\n    dev();\n}\n";
+        let d = run(
+            &[(LIB, CHECK), (MAIN, main)],
+            "dev_features = [\"dev-*\", \"hw-smoke\"]\n",
+        );
+        assert!(
+            d.len() == 1 && d[0].contains("only test code calls it"),
+            "{d:#?}"
+        );
         assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
     }
 
