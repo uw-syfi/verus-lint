@@ -34,6 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Aliases {
     map: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// Every segment of every path in `map`: a pattern naming none of them skips resolution.
+    segments: BTreeSet<String>,
 }
 
 /// Rounds of chain expansion in [`Aliases::close`]; a longer chain stops resolving there.
@@ -44,13 +46,14 @@ const MAX_PATHS: usize = 64;
 impl Aliases {
     /// Record that `name` may name `path` (a path that is just `name` records nothing; raw
     /// identifiers are recorded without their `r#`).
-    pub fn add(&mut self, name: &str, path: Vec<String>) {
+    pub fn add(&mut self, name: &str, path: &[String]) {
         let raw = |s: &str| s.strip_prefix("r#").unwrap_or(s).to_string();
         let name = raw(name);
         let path: Vec<String> = path.iter().map(|s| raw(s)).collect();
         if path.is_empty() || (path.len() == 1 && path[0] == name) {
             return;
         }
+        self.segments.extend(path.iter().cloned());
         self.map.entry(name).or_default().insert(path);
     }
 
@@ -66,20 +69,21 @@ impl Aliases {
         {
             let mut path = r.path.clone();
             path.push(r.name.clone());
-            a.add(&r.rename, path);
+            a.add(&r.rename, &path);
         }
         for t in f
             .type_aliases
             .iter()
             .filter(|t| t.exported || !exported_only)
         {
-            a.add(&t.name, t.head.clone());
+            a.add(&t.name, &t.head);
         }
         a
     }
 
     /// Add every entry of `other`.
     pub fn extend(&mut self, other: &Self) {
+        self.segments.extend(other.segments.iter().cloned());
         for (k, v) in &other.map {
             self.map
                 .entry(k.clone())
@@ -110,7 +114,9 @@ impl Aliases {
                     })
                     .collect();
                 for q in found {
-                    if paths.len() < MAX_PATHS && paths.insert(q) {
+                    if paths.len() < MAX_PATHS && !paths.contains(&q) {
+                        self.segments.extend(q.iter().cloned());
+                        paths.insert(q);
                         grew = true;
                     }
                 }
@@ -150,7 +156,7 @@ enum Part {
 }
 
 impl Part {
-    fn ident(&self) -> Option<&String> {
+    const fn ident(&self) -> Option<&String> {
         match self {
             Self::Ident(s) => Some(s),
             Self::Punct(_) => None,
@@ -205,10 +211,20 @@ impl Pattern {
     /// in `aliases`.
     #[must_use]
     pub fn find_all(&self, toks: &[Tok], aliases: &Aliases) -> Vec<usize> {
+        // Resolution only matters when some alias names one of the pattern's identifiers.
+        let none = Aliases::default();
+        let aliases = if self
+            .parts
+            .iter()
+            .filter_map(Part::ident)
+            .any(|s| aliases.segments.contains(s))
+        {
+            aliases
+        } else {
+            &none
+        };
         (0..toks.len())
-            .filter(|&i| {
-                self.matches_at(toks, i, aliases) && !(i > 0 && toks[i - 1].is_ident("fn"))
-            })
+            .filter(|&i| self.matches_at(toks, i, aliases) && !binding_site(toks, i))
             .collect()
     }
 
@@ -316,6 +332,20 @@ impl Pattern {
             && self.parts.get(p + 1) == Some(&Part::Punct(':'))
             && matches!(self.parts.get(p + 2), Some(Part::Ident(_)))
     }
+}
+
+/// Whether the token at `i` is the name a definition binds, not a use: right after `fn` or
+/// `type`, or a rename's new name (`as X` closing a `use` binding).
+fn binding_site(toks: &[Tok], i: usize) -> bool {
+    let Some(prev) = i.checked_sub(1).map(|k| &toks[k]) else {
+        return false;
+    };
+    prev.is_ident("fn")
+        || prev.is_ident("type")
+        || (prev.is_ident("as")
+            && toks
+                .get(i + 1)
+                .is_none_or(|n| n.is_punct(";") || n.is_punct(",") || n.kind == TokKind::Close))
 }
 
 /// Whether tokens `t`, `t + 1` are a macro metavariable (`$name`, not `$crate`).
