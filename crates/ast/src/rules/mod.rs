@@ -53,7 +53,7 @@ pub mod type_invariant_construction;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 43] = [
+    let all: [(&'static str, &'static str, crate::Factory); 44] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
