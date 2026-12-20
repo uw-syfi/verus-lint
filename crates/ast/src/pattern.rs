@@ -579,7 +579,15 @@ mod tests {
         let f = ParsedFile::parse("x.rs", src.into(), false);
         let mut a = Aliases::of_file(&f, false);
         a.close();
-        Pattern::new(pat).map_or(0, |p| p.find_all(&f.tokens, &a).len())
+        Pattern::new(pat).map_or(0, |p| {
+            let all = p.find_all(&f.tokens, &a);
+            assert_eq!(
+                all,
+                p.find_in(&f, &a),
+                "the token index finds what a scan finds"
+            );
+            all.len()
+        })
     }
 
     #[test]
