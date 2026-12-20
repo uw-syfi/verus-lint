@@ -206,7 +206,7 @@ impl AstRule for Rule {
             allows.iter().position(|a| a.item == item)
         };
         for pat in &self.pats {
-            for i in pat.find_all(&f.tokens, aliases) {
+            for i in pat.find_in(f, aliases) {
                 let t = &f.tokens[i];
                 if let Some(k) = allowed_at(i) {
                     used[k] = true;

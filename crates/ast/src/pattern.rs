@@ -239,6 +239,18 @@ impl Pattern {
     /// in `aliases`.
     #[must_use]
     pub fn find_all(&self, toks: &[Tok], aliases: &Aliases) -> Vec<usize> {
+        self.find(toks, aliases, None)
+    }
+
+    /// [`Pattern::find_all`] over all of `f`'s tokens, visiting only the tokens a match could
+    /// start at ([`ParsedFile::positions`]).
+    #[must_use]
+    pub fn find_in(&self, f: &ParsedFile, aliases: &Aliases) -> Vec<usize> {
+        self.find(&f.tokens, aliases, Some(f))
+    }
+
+    /// The matches in `toks`; with `file` (whose tokens `toks` are), through its token index.
+    fn find(&self, toks: &[Tok], aliases: &Aliases, file: Option<&ParsedFile>) -> Vec<usize> {
         // Per part, the names that stand for a path ending in that identifier (most patterns
         // have none, and then resolution costs nothing).
         let stands = |s: &String| {
@@ -286,12 +298,29 @@ impl Pattern {
                         || r.leading.iter().any(|&(_, next)| r.stands_for(next - 1, t))
                 })
         };
-        (0..toks.len())
-            .filter(|&i| {
-                could_start(&toks[i])
-                    && self.matches_at(toks, i, r.as_ref())
-                    && !binding_site(toks, i)
-            })
+        let hit = |i: usize| self.matches_at(toks, i, r.as_ref()) && !binding_site(toks, i);
+        let (Some(f), Part::Ident(first_text)) = (file, first) else {
+            return (0..toks.len())
+                .filter(|&i| could_start(&toks[i]) && hit(i))
+                .collect();
+        };
+        let mut starts: Vec<usize> = f.positions(first_text).to_vec();
+        if meta_first {
+            starts.extend_from_slice(f.positions("$"));
+        }
+        if let Some(r) = &r {
+            let parts = std::iter::once(0).chain(r.leading.iter().map(|&(_, next)| next - 1));
+            for p in parts {
+                for n in r.names[p].into_iter().flatten() {
+                    starts.extend_from_slice(f.positions(n));
+                }
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        starts
+            .into_iter()
+            .filter(|&i| could_start(&toks[i]) && hit(i))
             .collect()
     }
 

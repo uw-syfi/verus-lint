@@ -1039,6 +1039,9 @@ pub struct ParsedFile {
     pub non_test_lines: u32,
     /// Flat token list, comments and doc comments dropped.
     pub tokens: Vec<Tok>,
+    /// Token positions by text, built on first use ([`ParsedFile::positions`]).
+    #[serde(skip)]
+    token_index: std::sync::OnceLock<std::collections::HashMap<String, Vec<usize>>>,
     /// Functions.
     pub fns: Vec<FnInfo>,
     /// Renaming `use` bindings.
@@ -3481,6 +3484,29 @@ impl BraceDelim for verus_syn::Macro {
 }
 
 impl ParsedFile {
+    /// The positions in [`ParsedFile::tokens`] of the identifiers (`r#` dropped) and literals
+    /// spelled `text`, and of `$` for `"$"`, in order.
+    #[must_use]
+    pub fn positions(&self, text: &str) -> &[usize] {
+        self.token_index
+            .get_or_init(|| {
+                let mut m: std::collections::HashMap<String, Vec<usize>> =
+                    std::collections::HashMap::new();
+                for (i, t) in self.tokens.iter().enumerate() {
+                    let key = match t.kind {
+                        TokKind::Ident => t.text.strip_prefix("r#").unwrap_or(&t.text),
+                        TokKind::Literal => &t.text,
+                        _ if t.text == "$" => "$",
+                        _ => continue,
+                    };
+                    m.entry(key.to_string()).or_default().push(i);
+                }
+                m
+            })
+            .get(text)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Parse `source` (workspace-relative `path`) into facts. `is_test_file` comes from the
     /// workspace's `test_files` globs.
     #[must_use]

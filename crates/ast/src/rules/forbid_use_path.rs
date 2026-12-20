@@ -85,7 +85,7 @@ impl AstRule for Rule {
             }
         }
         for (pat, b) in self.pats.iter().zip(&self.p.paths) {
-            for i in pat.find_all(&f.tokens, aliases) {
+            for i in pat.find_in(f, aliases) {
                 let t = &f.tokens[i];
                 // `a::std::net` names a local module `a::std`, not the crate.
                 let qualified = i >= 3

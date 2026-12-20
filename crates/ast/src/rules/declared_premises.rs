@@ -257,7 +257,7 @@ impl Rule {
                 .any(|f| {
                     r.source
                         .iter()
-                        .any(|p| !p.find_all(&f.tokens, ctx.ws.aliases(f)).is_empty())
+                        .any(|p| !p.find_in(f, ctx.ws.aliases(f)).is_empty())
                 })
         {
             return true;
