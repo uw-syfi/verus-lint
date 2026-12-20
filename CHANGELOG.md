@@ -13,7 +13,9 @@
     file, `{ site = .. }`, or an array of these; a `by = "compiler"` site does not count). A site that names no function
     of its file is a finding.
   - A `cfg` is read with controls, `test` and `[ast] test_features` off: code it removes is test code when the test
-    options keep it, planted code otherwise; planted code is neither judged nor a caller.
+    options keep it, planted code otherwise; planted code is neither judged nor a caller. A gated statement or match
+    arm runs through its last `else` or `=>` branch; a `cfg` on an out-of-line `mod name;` applies to the files it
+    compiles.
   - Run: entry points (`main`, `roots` globs, `extern`, `no_mangle`/`export_name`, `proc_macro*`, methods of impls of
     traits the workspace does not define), then every function a mention in run code resolves to: `f` alone reaches
     the file's own free functions `f` and what its `use` items import as `f` (with neither, every free `f` under a glob
@@ -21,14 +23,18 @@
     module, `#[path]` name or crate is `Q` (or a `type` alias target of `Q`), and every function `f` when none answers to
     `Q` or a module or crate `Q` re-exports `f` or a glob by a `pub`/`pub(..)` `use`. Run code is a running function's body, signature and own outer attributes, and code outside every function
     (any identifier; not a `use` item or a `mod` name; of attribute strings, only serde's function keys). Spec and proof
-    functions and ghost code inside `verus!` (clauses, `proof { }`, `assert`/`assume`, `let ghost`/`let tracked`,
-    `Ghost(..)`/`Tracked(..)`) call nothing. `use .. as` renames count in their own file, outside test and planted code.
+    functions and ghost code inside `verus!` (clauses, `proof { }`, `assert`/`assume`, `let ghost`/`let tracked` with
+    any pattern, `Ghost(..)`/`Tracked(..)`) call nothing. A function nested in another's body is free, never a method.
+    `use .. as` renames count in their own file, outside test and planted code; `pub use .. as` renames count in every
+    file. A bare name a parameter or `let` pattern binds, in that block and not called, names the binding.
   - Test code never calls: `[ast] test_files`, `test_callers` globs, `#[cfg(test)]` items and statements,
     `test_features` code, `#[test]`-attributed functions.
   - The finding says whether nothing or only tests call the function, or names the unrun functions its callers' chains
     stop at. `allow = [{ file, item, reason }]` (reason required; `Type::f` or `Trait::f` for a method) is a per-function
     baseline; an entry that keeps out no finding is itself a finding. The limits of name and path resolution are in the
     module docs.
+- `Workspace::gated_module_files(gated)`: the files an out-of-line `mod name;` compiles when `gated` holds for the
+  declaration (with the declaring file); `cfg_test_module_files` is built on it.
 - `match_delim`, `match_open`, `split_commas`, `verus_bodies` (of `no_feature_cfg_in_verus`) and `workspace::listed` are
   shared inside the crate.
 

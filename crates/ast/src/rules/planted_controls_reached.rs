@@ -23,13 +23,15 @@
 //! **Code that runs.** A `cfg` is read with every control feature, `test` and every `[ast]
 //! test_features` feature off. Code it removes then is test code when turning the test options on
 //! keeps it (`#[cfg(test)]`, `any(feature = "test-support", feature = "mut-x")`), and planted code
-//! otherwise (`#[cfg(feature = "mut-x")]`, on an item, a statement or a whole file). Planted code is
+//! otherwise (`#[cfg(feature = "mut-x")]`, on an item, a statement through its last `else` or `=>`
+//! branch, a whole file, or an out-of-line `mod name;` and the files it compiles). Planted code is
 //! neither judged nor a caller. Test code never calls: files matching `[ast] test_files` or
 //! `test_callers` (test-only crates whose files the test globs do not match), `#[cfg(test)]` items
 //! and statements, `[ast] test_features` code, and functions with a `test` attribute (`#[test]`,
 //! `#[tokio::test]`). Ghost code never calls exec code: spec and proof functions, and inside a
 //! `verus!` body the clauses (`requires`, `ensures`, `invariant`, `decreases` ...), `proof { }`
-//! blocks, `assert`/`assume` statements, `let ghost`/`let tracked` and `Ghost(..)`/`Tracked(..)`.
+//! blocks, `assert`/`assume` statements, `let ghost`/`let tracked` with any pattern, and
+//! `Ghost(..)`/`Tracked(..)`.
 //!
 //! **Run.** A shipped exec function runs when it is an entry point or a mention in run code
 //! resolves to it. Entry points: a function named `main` or matching `roots` (globs), an `extern`
@@ -44,7 +46,7 @@
 //!   functions its `use` items import as `f` (resolved as `Q::f` by the import's path); with neither,
 //!   every free function `f` when the file has a glob import or the mention is in a `macro_rules!`
 //!   body, and nothing otherwise (a local variable, a standard library function);
-//! * `.f`: every method `f`;
+//! * `.f`: every method `f` (a function nested in another function's body is free, never a method);
 //! * `Q::f`: the functions `f` whose impl type, impl trait, trait, module (the file's or an inline
 //!   `mod`'s, or a `#[path]` name) or crate (for its root module) is `Q` or a `type` alias target of
 //!   `Q`; `Self::f`: every method `f`; and every function `f` when no function `f` answers to `Q`, or
@@ -55,18 +57,24 @@
 //!   `skip_serializing_if`: serde's).
 //!
 //! A `use path::f as g` rename makes a mention of `g` in that file (outside its test and planted
-//! code) count for `f`.
+//! code) count for `f`, and a `pub use path::f as g` (or `pub(..)`) makes a mention of `g` anywhere
+//! count for every function `f`. A bare name a parameter or a `let` pattern binds, in that binding's
+//! block and not called (`name(..)`), names the binding, not a function.
 //!
-//! **Limits.** Resolution is by name and coarse paths, so the rule misses some unrun checks and does
-//! not refuse a check a run function calls through any of these forms: a run function's mention of
-//! another function with the same name and form hides a check (any method `.check`; a free `check`
-//! named under a glob import or in a macro body; `Q::check` where another module is also named `Q`),
-//! and so does any identifier outside every function (a struct field, a constant nothing reads). A call under `if cfg!(feature = "mut-x") { .. }` counts. A check that is a method
-//! of an impl of a trait outside the workspace is an entry point and never judged. A `main` in
-//! `examples/`, `benches/`, `build.rs` or a `.rs` file no module declares counts as an entry point.
-//! A call written only in code a macro assembles (`paste!`) or in a file `include!`d from `OUT_DIR`
-//! is invisible: such a check is refused; list it in `roots` or `allow`. A `cfg` on an out-of-line
-//! `mod name;` is not followed into the module's file.
+//! **Limits.** Resolution is by name and coarse path and errs toward running, so it misses some unrun
+//! checks: a run function's `.check` runs every method `check`; a free `check` named under a glob
+//! import or in a macro body runs every free `check`; `Q::check` runs every `check` of a module named
+//! `Q`; any identifier outside every function counts (a struct field, a constant nothing reads), and
+//! so does a closure parameter, `for` or `match` binding named like a function; a call under
+//! `if cfg!(feature = "mut-x") { .. }` counts; a method of an impl of a trait outside the workspace is
+//! an entry point and never judged; a `main` in `examples/`, `benches/`, `build.rs` or a `.rs` file
+//! no module declares is an entry point.
+//!
+//! It refuses a check that a run function does call in two cases only: the call is in code a macro
+//! assembles (`paste!`) or in a file `include!`d from `OUT_DIR`, which the rule cannot see; or the
+//! function is used as a value, not called, after a `let` binding of the same name earlier in the
+//! same block (an `if let` or `while let` binding counts to the end of the block holding the `if`).
+//! List such a check in `roots` or `allow`.
 //!
 //! * `allow`: `[{ file, item, reason }]`, the per-function baseline (`item` is `f` for a free
 //!   function, `Type::f` or `Trait::f` for a method; `reason` says why, non-empty). An entry that
@@ -365,9 +373,36 @@ fn enclosing_group(toks: &[Tok], at: usize) -> Option<(usize, usize)> {
     match_delim(toks, open).map(|close| (open, close))
 }
 
-/// The last token of the item or statement starting at `from` (past its outer attributes): the
-/// brace group closing its first `{` at depth 0, or its `;` or `,`. `None` when it is a function (a
-/// function's attributes are its own) or nothing closes it.
+/// Does the token after a group carry the expression on (`else`, `as`, `.`, `?`, `=`, `=>`, an
+/// operator)?
+fn carries_on(next: Option<&Tok>) -> bool {
+    next.is_some_and(|n| {
+        n.is_ident("else")
+            || n.is_ident("as")
+            || (matches!(n.kind, TokKind::Punct { .. })
+                && matches!(
+                    n.text.as_str(),
+                    "." | "?"
+                        | "="
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "&"
+                        | "|"
+                        | "^"
+                        | "<"
+                        | ">"
+                        | "!"
+                ))
+    })
+}
+
+/// The last token of the item, statement or match arm starting at `from` (past its outer
+/// attributes): its `;` or `,` at depth 0, or a brace group no `else` or operator carries on from
+/// (`if c { .. } else { .. }` and `Op::A { n } => { .. }` run through their last group). `None` when
+/// it is a function (a function's attributes are its own) or nothing closes it.
 fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
     let mut at = from;
     while toks.get(at).is_some_and(|t| t.is_punct("#"))
@@ -381,8 +416,13 @@ fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
             return None;
         }
         match tok.kind {
-            TokKind::Open if tok.is_punct("{") => return match_delim(toks, at),
-            TokKind::Open => at = match_delim(toks, at)?,
+            TokKind::Open => {
+                let close = match_delim(toks, at)?;
+                if tok.is_punct("{") && !carries_on(toks.get(close + 1)) {
+                    return Some(close);
+                }
+                at = close;
+            }
             TokKind::Close => return Some(at.saturating_sub(1)),
             _ if tok.is_punct(";") || tok.is_punct(",") => return Some(at),
             _ => {}
@@ -392,18 +432,18 @@ fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
     None
 }
 
-/// From `from`, the last token of a ghost statement (`clause = false`: up to its `;`, or through
-/// the brace group after a `by`, as in `assert(p) by { .. }`) or clause (up to, not including, the
-/// next `{` or through the next `;`); never past the enclosing group.
+/// From `from`, the last token of a ghost statement (`clause = false`: through its `;`, past every
+/// group, or through the brace group after a `by`, as in `assert(p) by { .. }`) or clause (up to,
+/// not including, the next `{`, or through the next `;`); never past the enclosing group.
 fn ghost_end(toks: &[Tok], from: usize, clause: bool) -> usize {
     let mut at = from;
     let mut by = false;
     while at < toks.len() {
         let tok = &toks[at];
         match tok.kind {
-            TokKind::Open if tok.is_punct("{") && (clause || !by) => return at - 1,
+            TokKind::Open if tok.is_punct("{") && clause => return at - 1,
             TokKind::Open => match match_delim(toks, at) {
-                Some(close) if tok.is_punct("{") => return close,
+                Some(close) if tok.is_punct("{") && by => return close,
                 Some(close) => at = close,
                 None => return toks.len() - 1,
             },
@@ -437,7 +477,9 @@ fn ghost_tokens(toks: &[Tok]) -> Vec<bool> {
                 Some((at, ghost_end(toks, at + 1, false)))
             } else if tok.is_ident("let")
                 && next.is_some_and(|n| n.is_ident("ghost") || n.is_ident("tracked"))
-                && toks.get(at + 2).is_some_and(|n| n.kind == TokKind::Ident)
+                && toks
+                    .get(at + 2)
+                    .is_some_and(|n| !(n.is_punct("=") || n.is_punct(":") || n.is_punct(";")))
             {
                 Some((at, ghost_end(toks, at + 2, false)))
             } else if tok.kind == TokKind::Ident && CLAUSES.contains(&ident(tok)) {
@@ -458,6 +500,10 @@ fn ghost_tokens(toks: &[Tok]) -> Vec<bool> {
 }
 
 /// One function, its token range and what the rule knows of it.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one function"
+)]
 struct Node<'a> {
     file: &'a ParsedFile,
     info: &'a FnInfo,
@@ -482,6 +528,12 @@ struct Node<'a> {
     /// The module names it lives under (its inline `mod`'s, else its file's), and its crate's name
     /// at a crate root.
     modules: Vec<String>,
+    /// Defined in another function's body (not in an `impl` there): a free function whatever the
+    /// parser's impl facts say.
+    nested: bool,
+    /// Names its parameters and `let` patterns bind, each with the last token of its scope: a bare
+    /// mention of one that is not a call names the binding, not a function.
+    bound: Vec<(&'a str, usize)>,
 }
 
 impl Node<'_> {
@@ -495,26 +547,35 @@ impl Node<'_> {
         self.shipped() && self.info.mode == FnMode::Exec
     }
 
+    /// Its impl's self type (`None` for a free function, a nested one included).
+    fn impl_self(&self) -> Option<&str> {
+        self.info.impl_self.as_deref().filter(|_| !self.nested)
+    }
+
+    /// The trait its impl implements (`None` for a free function, a nested one included).
+    fn impl_trait(&self) -> Option<&str> {
+        self.info.impl_trait.as_deref().filter(|_| !self.nested)
+    }
+
     const fn is_method(&self) -> bool {
-        self.info.impl_self.is_some() || self.info.impl_trait.is_some() || self.info.in_trait
+        !self.nested
+            && (self.info.impl_self.is_some()
+                || self.info.impl_trait.is_some()
+                || self.info.in_trait)
     }
 
     /// The name it is reported by: `Type::name` or `Trait::name` for a method, else `name`.
     fn qualified(&self) -> String {
-        self.info
-            .impl_self
-            .as_deref()
-            .or(self.trait_name)
-            .map_or_else(
-                || self.info.name.clone(),
-                |owner| format!("{owner}::{}", self.info.name),
-            )
+        self.impl_self().or(self.trait_name).map_or_else(
+            || self.info.name.clone(),
+            |owner| format!("{owner}::{}", self.info.name),
+        )
     }
 
     /// Does path qualifier `q` name its impl type, impl trait, trait, module or crate?
     fn answers_to(&self, q: &str) -> bool {
-        self.info.impl_self.as_deref() == Some(q)
-            || self.info.impl_trait.as_deref() == Some(q)
+        self.impl_self() == Some(q)
+            || self.impl_trait() == Some(q)
             || self.trait_name == Some(q)
             || self.modules.iter().any(|m| m == q)
     }
@@ -524,8 +585,8 @@ impl Node<'_> {
         match item.rsplit_once("::") {
             Some((owner, name)) => {
                 name == self.info.name
-                    && (self.info.impl_self.as_deref() == Some(owner)
-                        || self.info.impl_trait.as_deref() == Some(owner)
+                    && (self.impl_self() == Some(owner)
+                        || self.impl_trait() == Some(owner)
                         || self.trait_name == Some(owner))
             }
             None => item == self.info.name,
@@ -544,10 +605,15 @@ impl Node<'_> {
 
 /// Facts of the whole workspace the per-file pass reads.
 struct Pre<'a> {
-    /// Names of exec functions: the only names worth recording.
+    /// Names of exec functions and of re-export renames: the only names worth recording.
     known: HashSet<&'a str>,
     /// Per file path: its module names (its file's, `#[path]` names, its crate's at a crate root).
     modules: HashMap<&'a str, Vec<String>>,
+    /// `pub use path::f as g` anywhere outside test code: `g` -> the names it renames.
+    reexport_renames: HashMap<&'a str, Vec<&'a str>>,
+    /// Files an out-of-line `mod name;` gated on control features compiles: planted code, or test
+    /// code when a test feature gates it too.
+    gated_files: HashMap<&'a str, Gate>,
 }
 
 /// What the per-file pass gathers, from one file or merged from all.
@@ -663,6 +729,39 @@ fn macro_bodies(toks: &[Tok]) -> Vec<(usize, usize)> {
         })
         .filter_map(|k| match_delim(toks, k + 3).map(|close| (k + 3, close)))
         .collect()
+}
+
+/// `pub use path::f as g` (or `pub(..)`) outside test code, from the parser's renames: `g` stands
+/// for `f` in every file.
+fn reexport_renames(files: &[ParsedFile]) -> HashMap<&str, Vec<&str>> {
+    let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in files.iter().filter(|f| !f.is_test_file) {
+        let toks = &f.tokens;
+        for r in f.use_renames.iter().filter(|r| !f.is_test_line(r.line)) {
+            // Back to the item's `use` keyword, then its visibility.
+            let at = f
+                .token_index((r.line, r.col))
+                .min(toks.len().saturating_sub(1));
+            let Some(k) = (0..=at)
+                .rev()
+                .take_while(|&k| !toks[k].is_punct(";"))
+                .find(|&k| toks[k].is_ident("use"))
+            else {
+                continue;
+            };
+            let visible = k >= 1
+                && (toks[k - 1].is_ident("pub")
+                    || (toks[k - 1].is_punct(")")
+                        && match_open(toks, k - 1)
+                            .is_some_and(|o| o > 0 && toks[o - 1].is_ident("pub"))));
+            if visible {
+                out.entry(r.rename.as_str())
+                    .or_default()
+                    .push(r.name.as_str());
+            }
+        }
+    }
+    out
 }
 
 /// A file's facts the per-file pass needs besides the file.
@@ -852,6 +951,13 @@ impl Rule {
                 mentions: HashSet::new(),
                 trait_name: None,
                 modules: Vec::new(),
+                nested: false,
+                bound: info
+                    .params
+                    .iter()
+                    .filter_map(|p| p.name.as_deref())
+                    .map(|n| (n, end))
+                    .collect(),
             };
             // Back over modifiers (`pub(crate)`, `extern "C"`) and outer attributes.
             let mut head = start;
@@ -897,14 +1003,32 @@ impl Rule {
 
     /// One file's nodes, mentions and facts.
     #[allow(clippy::too_many_lines, reason = "one pass over the tokens")]
-    fn gather<'a>(&self, file: &'a ParsedFile, fc: &FileCtx<'_, '_>) -> Graph<'a> {
+    fn gather<'a>(&self, file: &'a ParsedFile, fc: &FileCtx<'_, 'a>) -> Graph<'a> {
         let mut graph = Graph::default();
         let toks = &file.tokens;
         let test_feature = |x: &str| listed(fc.test_features, fc.krate, x);
-        let file_test = file.is_test_file || self.test_callers.is_match(&file.path);
+        let module_gate = fc.pre.gated_files.get(file.path.as_str()).copied();
+        let file_test = file.is_test_file
+            || self.test_callers.is_match(&file.path)
+            || module_gate == Some(Gate::Test);
         let lines = self.line_gates(file, file_test, &test_feature);
         let mut nodes = self.file_nodes(file, file_test, &test_feature);
         let ghost = ghost_tokens(toks);
+        // The closing token of each opening one, and the groups open at the walk's token.
+        let mut close_of = vec![usize::MAX; toks.len()];
+        let mut opens: Vec<usize> = Vec::new();
+        for (k, t) in toks.iter().enumerate() {
+            match t.kind {
+                TokKind::Open => opens.push(k),
+                TokKind::Close => {
+                    if let Some(o) = opens.pop() {
+                        close_of[o] = k;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut groups: Vec<usize> = Vec::new();
         // Outer attributes of functions are read by `file_nodes`.
         let mut fn_attr = vec![false; toks.len()];
         for node in &nodes {
@@ -918,12 +1042,7 @@ impl Rule {
             .map(|r| (r.rename.as_str(), r.name.as_str()))
             .collect();
         // What a bare `f` can name here: the file's free functions, its `use` imports, a glob.
-        let local_free: HashSet<&'a str> = file
-            .fns
-            .iter()
-            .filter(|x| x.impl_self.is_none() && x.impl_trait.is_none() && !x.in_trait)
-            .map(|x| x.name.as_str())
-            .collect();
+        let local_free: HashSet<&'a str> = file.fns.iter().map(|x| x.name.as_str()).collect();
         let mut imported: HashMap<&'a str, Vec<Option<&'a str>>> = HashMap::new();
         let mut glob = false;
         for u in file
@@ -944,12 +1063,17 @@ impl Rule {
         let mut reexports: (HashSet<&'a str>, bool) = (HashSet::new(), false);
         // Items (not functions) a control `cfg` switches: (first token, last token, controls, gate).
         let mut gated: Vec<(usize, usize, BTreeSet<String>, Gate)> = Vec::new();
-        let mut file_gate = Gate::Shipped;
+        let mut file_gate = if module_gate == Some(Gate::Planted) {
+            Gate::Planted
+        } else {
+            Gate::Shipped
+        };
         // The last token of the outermost test or planted region (not a function) open so far.
         let mut region: Option<(usize, Gate)> = None;
-        // Inline `mod name { }` and `trait Name { }` bodies: (open, close, name).
+        // Inline `mod name { }`, `trait Name { }` and `impl .. { }` bodies: (open, close, name).
         let mut mods: Vec<(usize, usize, &'a str)> = Vec::new();
         let mut traits: Vec<(usize, usize, &'a str)> = Vec::new();
+        let mut impls: Vec<(usize, usize)> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
         let mut next = 0usize;
         let mut attr_end = 0usize;
@@ -967,6 +1091,13 @@ impl Rule {
             let owner = stack.last().copied();
             let tok = &toks[at];
             let prev = at.checked_sub(1).map(|p| &toks[p]);
+            match tok.kind {
+                TokKind::Open => groups.push(at),
+                TokKind::Close => {
+                    groups.pop();
+                }
+                _ => {}
+            }
             // A `use` item calls nothing.
             if tok.is_ident("use")
                 && prev.is_none_or(|p| {
@@ -1013,6 +1144,47 @@ impl Rule {
                 }
                 at += 1;
                 continue;
+            }
+            // `impl` item bodies (not `-> impl Trait`), to tell a method from a nested function.
+            if tok.is_ident("impl")
+                && prev.is_none_or(|p| {
+                    p.is_punct(";")
+                        || p.is_punct("{")
+                        || p.is_punct("}")
+                        || p.is_punct("]")
+                        || p.is_ident("unsafe")
+                        || p.is_ident("default")
+                })
+                && let Some(open) = (at + 1..toks.len())
+                    .find(|&k| toks[k].is_punct("{") || toks[k].is_punct(";"))
+                    .filter(|&k| toks[k].is_punct("{"))
+            {
+                impls.push((open, close_of[open]));
+            }
+            // `let` patterns bind names for the rest of their block.
+            if tok.is_ident("let")
+                && let Some(o) = owner
+            {
+                let scope = groups.last().map_or(nodes[o].end, |&g| close_of[g]);
+                let mut depth = 0usize;
+                for t in &toks[at + 1..] {
+                    match t.kind {
+                        TokKind::Open => depth += 1,
+                        TokKind::Close if depth == 0 => break,
+                        TokKind::Close => depth -= 1,
+                        _ if depth == 0
+                            && (t.is_punct("=") || t.is_punct(":") || t.is_punct(";")) =>
+                        {
+                            break;
+                        }
+                        TokKind::Ident
+                            if !matches!(ident(t), "mut" | "ref" | "ghost" | "tracked") =>
+                        {
+                            nodes[o].bound.push((ident(t), scope));
+                        }
+                        _ => {}
+                    }
+                }
             }
             // Inline modules and trait bodies, for qualifiers and site names.
             if (tok.is_ident("mod") || tok.is_ident("trait"))
@@ -1083,6 +1255,22 @@ impl Rule {
             {
                 found.extend(words(text).map(Mention::Any));
             }
+            // A bare name a parameter or `let` binds, not called, names the binding.
+            if let (Some(Mention::Bare(n)), Some(o)) = (found.first().copied(), owner)
+                && !toks.get(at + 1).is_some_and(|t| t.is_punct("("))
+                && !(toks.get(at + 1).is_some_and(|t| t.is_punct(":"))
+                    && toks.get(at + 2).is_some_and(|t| t.is_punct(":")))
+                && nodes[o].bound.iter().any(|&(b, end)| b == n && at <= end)
+            {
+                found.clear();
+            }
+            // A re-export rename anywhere stands for its original (any function so named).
+            let reexported: Vec<Mention<'a>> = found
+                .iter()
+                .flat_map(|m| fc.pre.reexport_renames.get(m.name()).into_iter().flatten())
+                .map(|&o| Mention::Any(o))
+                .collect();
+            found.extend(reexported);
             // A rename in this file stands for its original.
             let translated: Vec<Mention<'a>> = found
                 .iter()
@@ -1176,12 +1364,25 @@ impl Rule {
                 }
             }
             let inside = |body: &&(usize, usize, &str)| body.0 < head && end <= body.1;
+            // In another function's body and in no `impl` or trait body inside it: a free function.
+            let around = (0..k)
+                .rev()
+                .find(|&j| nodes[j].head < head && end <= nodes[j].end)
+                .map(|j| nodes[j].start);
+            let block = impls
+                .iter()
+                .copied()
+                .chain(traits.iter().map(|t| (t.0, t.1)))
+                .filter(|b| b.0 < head && end <= b.1)
+                .map(|b| b.0)
+                .max();
+            nodes[k].nested = around.is_some_and(|f| block.is_none_or(|b| b < f));
             nodes[k].trait_name = traits
                 .iter()
                 .filter(inside)
                 .max_by_key(|body| body.0)
                 .map(|body| body.2)
-                .filter(|_| nodes[k].info.in_trait);
+                .filter(|_| nodes[k].info.in_trait && !nodes[k].nested);
             nodes[k].modules = mods
                 .iter()
                 .filter(inside)
@@ -1371,43 +1572,83 @@ impl<'g, 'a> Reach<'g, 'a> {
     }
 }
 
-/// The workspace facts each file's pass reads.
-fn prepass<'a>(ctx: &WorkspaceCtx<'a>) -> Pre<'a> {
-    let files = &ctx.ws.files;
-    let known = files
-        .iter()
-        .flat_map(|f| f.fns.iter())
-        .filter(|x| x.mode == FnMode::Exec)
-        .map(|x| x.name.as_str())
-        .collect();
-    let mut modules: HashMap<&'a str, Vec<String>> = HashMap::new();
-    for f in files {
-        let krate = ctx.crate_of(f);
-        let rel = krate.map_or(f.path.as_str(), |c| {
-            f.path
-                .strip_prefix(c.dir.as_str())
-                .and_then(|r| r.strip_prefix('/'))
-                .unwrap_or(&f.path)
-        });
-        let names = modules.entry(f.path.as_str()).or_default();
-        match file_module(rel) {
-            Some(m) => names.push(m),
-            None => names.extend(krate.map(|c| c.name.replace('-', "_"))),
+impl Rule {
+    /// The workspace facts each file's pass reads.
+    fn prepass<'a>(&self, ctx: &WorkspaceCtx<'a>) -> Pre<'a> {
+        let files = &ctx.ws.files;
+        let reexport_renames = reexport_renames(files);
+        let mut known: HashSet<&'a str> = files
+            .iter()
+            .flat_map(|f| f.fns.iter())
+            .filter(|x| x.mode == FnMode::Exec)
+            .map(|x| x.name.as_str())
+            .collect();
+        known.extend(reexport_renames.keys().copied());
+        // Out-of-line modules a `cfg` on their `mod name;` keeps out of the shipped build.
+        let test_features = &ctx.ws.test_features;
+        let gate_of = |f: &ParsedFile, m: &crate::parse::ModDecl| {
+            let krate = ctx.crate_of(f).map(|c| c.name.as_str());
+            let test_feature = |x: &str| listed(test_features, krate, x);
+            let toks = &f.tokens;
+            let mut gate = Gate::Shipped;
+            for &line in &m.attr_lines {
+                let mut k = f.token_index((line, 1));
+                while k < toks.len() && toks[k].line == line {
+                    match self.attr(toks, k, &test_feature) {
+                        Some(a) => {
+                            match a.cfg.map(Value::gate) {
+                                Some(Gate::Planted) => gate = Gate::Planted,
+                                Some(Gate::Test) if gate == Gate::Shipped => gate = Gate::Test,
+                                _ => {}
+                            }
+                            k = a.end + 1;
+                        }
+                        None => k += 1,
+                    }
+                }
+            }
+            gate
+        };
+        let gated_files = ctx
+            .ws
+            .gated_module_files(&|f, m| gate_of(f, m) != Gate::Shipped)
+            .into_iter()
+            .map(|(path, f, m)| (path, gate_of(f, m)))
+            .collect();
+        let mut modules: HashMap<&'a str, Vec<String>> = HashMap::new();
+        for f in files {
+            let krate = ctx.crate_of(f);
+            let rel = krate.map_or(f.path.as_str(), |c| {
+                f.path
+                    .strip_prefix(c.dir.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+                    .unwrap_or(&f.path)
+            });
+            let names = modules.entry(f.path.as_str()).or_default();
+            match file_module(rel) {
+                Some(m) => names.push(m),
+                None => names.extend(krate.map(|c| c.name.replace('-', "_"))),
+            }
         }
-    }
-    // `#[path = ".."] mod name;`: the file is also module `name`.
-    for f in files {
-        let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
-        for m in &f.mods {
-            if let Some(p) = &m.path_attr {
-                let target = normalize(&format!("{dir}/{p}"));
-                if let Some(names) = modules.get_mut(target.as_str()) {
-                    names.push(m.name.clone());
+        // `#[path = ".."] mod name;`: the file is also module `name`.
+        for f in files {
+            let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
+            for m in &f.mods {
+                if let Some(p) = &m.path_attr {
+                    let target = normalize(&format!("{dir}/{p}"));
+                    if let Some(names) = modules.get_mut(target.as_str()) {
+                        names.push(m.name.clone());
+                    }
                 }
             }
         }
+        Pre {
+            known,
+            modules,
+            reexport_renames,
+            gated_files,
+        }
     }
-    Pre { known, modules }
 }
 
 impl AstRule for Rule {
@@ -1427,7 +1668,7 @@ impl AstRule for Rule {
                 return;
             }
         };
-        let pre = prepass(ctx);
+        let pre = self.prepass(ctx);
         let mut graph = ctx
             .ws
             .files
@@ -1442,8 +1683,9 @@ impl AstRule for Rule {
             })
             .reduce(Graph::default, Graph::merge);
         for node in &mut graph.nodes {
-            if let Some(tr) = &node.info.impl_trait
-                && !graph.traits.contains(tr.as_str())
+            if node
+                .impl_trait()
+                .is_some_and(|tr| !graph.traits.contains(tr))
             {
                 node.entry = true;
             }
@@ -1948,41 +2190,149 @@ mod tests {
 
     #[test]
     fn ghost_code_calls_nothing() {
-        // A spec function of the same name, a clause, a proof block, an assert, a ghost let and a
-        // `Ghost(..)` argument mention `window_ok`; none of them runs it.
-        let spec = "verus! {\npub open spec fn window_ok(u: u64) -> bool { u > 4 }\n\
-                    pub open spec fn calls_it(u: u64) -> bool { window_ok(u) }\n\
-                    pub fn run(u: u64) -> (r: bool)\n    requires window_ok(u),\n    ensures r == window_ok(u),\n{\n    \
-                    proof { assert(window_ok(u)); }\n    assert(window_ok(u)) by { };\n    \
-                    let ghost g = window_ok(u);\n    helper(Ghost(window_ok(u)));\n    u > 4\n}\n\
-                    fn helper(g: Ghost<bool>) {}\n}\n";
+        // Each ghost position names the exec check by its path, which resolves to it: a clause, a proof
+        // block, an assert with `by`, ghost lets (a tuple pattern too), a `Ghost(..)` argument. None
+        // runs it.
+        let spec = "verus! {\npub fn run(u: u64) -> (r: bool)\n    requires limits::window_ok(u),\n    \
+                    ensures r == limits::window_ok(u),\n{\n    proof { assert(limits::window_ok(u)); }\n    \
+                    assert(limits::window_ok(u)) by { };\n    let ghost g = limits::window_ok(u);\n    \
+                    let ghost (a, b) = (limits::window_ok(u), 1int);\n    \
+                    let tracked t = if u > 1 { limits::window_ok(u) } else { false };\n    \
+                    helper(Ghost(limits::window_ok(u)));\n    u > 4\n}\nfn helper(g: Ghost<bool>) {}\n}\n";
+        let main = "use crate::spec::run;\nfn main() { run(1); }\n";
         let d = run(
-            &[
-                (LIB, CHECK),
-                ("boot/src/spec.rs", spec),
-                (MAIN, "use crate::spec::run;\nfn main() { run(1); }\n"),
-            ],
+            &[(LIB, CHECK), ("boot/src/spec.rs", spec), (MAIN, main)],
             "",
         );
         assert!(
             d.len() == 1 && d[0].contains("::window_ok: ") && d[0].contains("nothing calls it"),
             "{d:#?}"
         );
-        // An exec call after a ghost statement still counts.
-        let spec = format!(
-            "use crate::limits::window_ok as exec_window_ok;\n{}",
-            spec.replace("    u > 4\n}", "    exec_window_ok(u)\n}")
-        );
+        // An exec call after the ghost statements still counts.
+        let exec = spec.replace("    u > 4\n}", "    limits::window_ok(u)\n}");
         assert_eq!(
             run(
-                &[
-                    (LIB, CHECK),
-                    ("boot/src/spec.rs", &spec),
-                    (MAIN, "use crate::spec::run;\nfn main() { run(1); }\n")
-                ],
+                &[(LIB, CHECK), ("boot/src/spec.rs", &exec), (MAIN, main)],
                 ""
             ),
             Vec::<String>::new()
+        );
+        // A spec function never runs: an exec call that resolves to every `plan` reaches the exec
+        // `plan` only, not the spec `plan` whose body names the check.
+        let plans = "verus! {\npub open spec fn plan(u: u64) -> bool { limits::window_ok(u) }\n}\n";
+        let exec_plan = "pub fn plan(u: u64) -> bool { u > 1 }\n";
+        let main = "use crate::spec::*;\nuse crate::other::*;\nfn main() { plan(1); }\n";
+        let d = run(
+            &[
+                (LIB, CHECK),
+                ("boot/src/spec.rs", plans),
+                ("boot/src/other.rs", exec_plan),
+                (MAIN, main),
+            ],
+            "",
+        );
+        assert!(d.len() == 1 && d[0].contains("::window_ok: "), "{d:#?}");
+    }
+
+    #[test]
+    fn a_ghost_let_with_a_pattern_calls_nothing() {
+        // `S::rank` is a spec function; `T::rank` is the exec check of the same name.
+        let lib = "verus! {\npub struct S { pub v: u64 }\nimpl S { pub open spec fn rank(&self) -> nat { self.v as nat } }\n\
+                   pub struct T { pub v: u64 }\nimpl T {\n    pub fn rank(&self) -> u64 {\n        \
+                   #[cfg(feature = \"mut-r\")]\n        return 0;\n        self.v\n    }\n}\n\
+                   pub fn plan(s: &S) -> u64 {\n    let ghost (a, b) = (s.rank(), 1int);\n    s.v\n}\n}\n";
+        let main = "fn main() { boot::limits::plan(&boot::limits::S { v: 1 }); }\n";
+        let d = run(&[(LIB, lib), (MAIN, main)], "");
+        assert!(
+            d.len() == 1 && d[0].contains("::T::rank: ") && d[0].contains("nothing calls it"),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn a_gated_statement_runs_through_its_last_branch() {
+        // A planted `let .. = if .. { } else { .. };` and a `#[cfg(test)]` match arm with a struct
+        // pattern are planted and test code to their end.
+        let main = "use crate::limits::window_ok;\nfn main() {\n    let c = true;\n    \
+                    #[cfg(feature = \"mut-skip\")]\n    let r = if c { false } else { window_ok(1) };\n}\n";
+        let d = run(&[(LIB, CHECK), (MAIN, main)], "");
+        assert!(d.len() == 1 && d[0].contains("nothing calls it"), "{d:#?}");
+        let main = "use crate::limits::window_ok;\npub enum Op { A { n: u64 }, B }\nfn main() {\n    match Op::B {\n        \
+                    #[cfg(test)]\n        Op::A { n } => { let _ = window_ok(n); }\n        _ => {}\n    }\n}\n";
+        let d = run(&[(LIB, CHECK), (MAIN, main)], "");
+        assert!(
+            d.len() == 1 && d[0].contains("only test code calls it"),
+            "{d:#?}"
+        );
+        // The statement after a gated one is shipped.
+        let main = "use crate::limits::window_ok;\nfn main() {\n    let c = true;\n    \
+                    #[cfg(feature = \"mut-skip\")]\n    let r = if c { false } else { true };\n    window_ok(1);\n}\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_function_nested_in_a_method_is_free() {
+        let main = "pub struct W;\nimpl W {\n    pub fn run(&self) -> bool {\n        fn helper(u: u64) -> bool {\n            \
+                    #[cfg(feature = \"mut-h\")]\n            return true;\n            u > 4\n        }\n        helper(5)\n    }\n}\n\
+                    fn main() { W.run(); }\n";
+        assert_eq!(run(&[(MAIN, main)], ""), Vec::<String>::new());
+        // An impl inside a function body still holds methods.
+        let main = "fn main() {\n    struct V;\n    impl V {\n        fn check(&self) -> bool {\n            \
+                    #[cfg(feature = \"mut-v\")]\n            return true;\n            false\n        }\n    }\n}\n";
+        let d = run(&[(MAIN, main)], "");
+        assert!(d.len() == 1 && d[0].contains("::V::check: "), "{d:#?}");
+    }
+
+    #[test]
+    fn a_reexport_rename_counts_everywhere() {
+        let lib = "pub mod limits;\npub use limits::window_ok as wok;\n";
+        let main = "use boot::wok;\nfn main() { wok(1); }\n";
+        let files = [("boot/src/lib.rs", lib), (LIB, CHECK), (MAIN, main)];
+        assert_eq!(run(&files, ""), Vec::<String>::new());
+        // A private rename does not leave its file.
+        let lib = "pub mod limits;\nuse limits::window_ok as wok;\n";
+        let main = "fn wok(u: u64) {}\nfn main() { wok(1); }\n";
+        let files = [("boot/src/lib.rs", lib), (LIB, CHECK), (MAIN, main)];
+        assert_eq!(run(&files, "").len(), 1);
+    }
+
+    #[test]
+    fn a_binding_named_like_the_check_is_not_the_check() {
+        let lib =
+            format!("{CHECK}pub fn plan(u: u64) -> bool {{ let window_ok = u > 2; window_ok }}\n");
+        let main = "fn main() { boot::limits::plan(3); }\n";
+        let d = run(&[(LIB, &lib), (MAIN, main)], "");
+        assert!(d.len() == 1 && d[0].contains("::window_ok: "), "{d:#?}");
+        // A parameter too; a call of the name still counts, and so does a use after the binding's block.
+        let lib = format!("{CHECK}pub fn plan(window_ok: bool) -> bool {{ window_ok }}\n");
+        assert_eq!(run(&[(LIB, &lib), (MAIN, main)], "").len(), 1);
+        let lib = format!(
+            "{CHECK}pub fn plan(u: u64) -> bool {{\n    {{ let window_ok = 1; }}\n    [u].map(window_ok)[0]\n}}\n"
+        );
+        assert_eq!(run(&[(LIB, &lib), (MAIN, main)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_control_gated_module_file_is_planted() {
+        let lib = "pub mod limits;\n#[cfg(feature = \"mut-forge\")]\nmod forge;\n#[cfg(any(test, feature = \"mut-y\"))]\nmod fixtures;\n";
+        let forge = "pub fn planted() -> bool { crate::limits::window_ok(1) }\n";
+        let fixtures = "pub fn cases() -> bool { crate::limits::window_ok(2) }\n";
+        let files = [
+            ("boot/src/lib.rs", lib),
+            (LIB, CHECK),
+            ("boot/src/forge.rs", forge),
+            ("boot/src/fixtures.rs", fixtures),
+            (
+                MAIN,
+                "fn main() { boot::forge::planted(); boot::fixtures::cases(); }\n",
+            ),
+        ];
+        let d = run(&files, "");
+        assert!(
+            d.len() == 1
+                && d[0].contains("::window_ok: ")
+                && d[0].contains("only test code calls it"),
+            "{d:#?}"
         );
     }
 
