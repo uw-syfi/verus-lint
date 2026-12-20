@@ -420,32 +420,26 @@ impl AstRule for Rule {
                     ));
                 }
             }
-            for (a, _) in allows.iter().zip(&used).filter(|(_, u)| **u > 1) {
-                out.push(
-                    Diagnostic::at(
-                        &f.path,
-                        1,
-                        1,
-                        format!("allow entry `{}` keeps out more than one impl", a.imp),
-                    )
-                    .help(
-                        "an entry names one impl: split the file, or give the impls distinct \
-                         self types",
-                    ),
-                );
-            }
-            for (a, _) in allows.iter().zip(&used).filter(|(_, u)| **u == 0) {
-                out.push(
-                    Diagnostic::at(
-                        &f.path,
-                        1,
-                        1,
-                        format!("allow entry `{}` keeps out no finding", a.imp),
-                    )
-                    .help("remove the entry: the impl is fixed or gone"),
-                );
-            }
+            report_allows(&f.path, &allows, &used, out);
         }
+    }
+}
+
+/// The allow entries of one file that keep out no impl, or more than one (`used[k]` the impls entry `k` kept out).
+fn report_allows(path: &str, allows: &[&Allow], used: &[usize], out: &mut Vec<Diagnostic>) {
+    for (a, &n) in allows.iter().zip(used) {
+        let (msg, help) = match n {
+            0 => (
+                format!("allow entry `{}` keeps out no finding", a.imp),
+                "remove the entry: the impl is fixed or gone",
+            ),
+            1 => continue,
+            _ => (
+                format!("allow entry `{}` keeps out more than one impl", a.imp),
+                "an entry names one impl: split the file, or give the impls distinct self types",
+            ),
+        };
+        out.push(Diagnostic::at(path, 1, 1, msg).help(help));
     }
 }
 
