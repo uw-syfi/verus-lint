@@ -41,12 +41,17 @@
 //! runner's `tests` key as usual; files declared by a parent's `#[cfg(test)] mod name;`
 //! ([`crate::Workspace::cfg_test_module_files`]) are always skipped.
 //!
-//! Use `exclude` for an allowlist.
+//! `allow = [{ file, impl }]` (default none) is a per-impl baseline: the finding of an impl in
+//! `file` whose `impl` is `<Trait> for <Type>` (the trait's last path identifier and the self
+//! type's last identifier, `..` when it has none, as for a tuple: what the finding prints, less
+//! the trait's path) is kept out. An entry of a judged file that keeps out no finding is itself
+//! a finding, so the list only shrinks. `exclude` keeps out whole files.
 //!
 //! ```toml
 //! [ast.rules.ghost-trait-impls-verify]
 //! kind = "ghost_trait_impl"
 //! contracts = true   # default false: only ghost items count
+//! allow = [{ file = "src/ffi.rs", impl = "Device for FfiDevice" }]
 //! ```
 
 use crate::diag::Diagnostic;
@@ -63,12 +68,24 @@ pub const ID: &str = "ghost_trait_impl";
 pub const SUMMARY: &str = "an impl of a trait with ghost items is in a verified crate and supplies them \
      (`contracts`: an impl of a method with a contract is code Verus checks)";
 
+/// One baseline entry: the impl `<Trait> for <Type>` in `file`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Allow {
+    file: String,
+    #[serde(rename = "impl")]
+    imp: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
     /// Also judge impls of exec methods with a contract clause.
     #[serde(default)]
     contracts: bool,
+    /// Impls whose finding is kept out.
+    #[serde(default)]
+    allow: Vec<Allow>,
 }
 
 struct Rule(Params);
@@ -356,6 +373,8 @@ impl AstRule for Rule {
             if test_modules.contains(f.path.as_str()) {
                 continue;
             }
+            let allows: Vec<&Allow> = self.0.allow.iter().filter(|a| a.file == f.path).collect();
+            let mut used = vec![false; allows.len()];
             for imp in &f.trait_impls {
                 let Some(traits) = index.get(imp.trait_name.as_str()) else {
                     continue;
@@ -369,6 +388,15 @@ impl AstRule for Rule {
                     defect(t, imp, verified[ci]).map(|d| (t, d))
                 });
                 if let Some((t, d)) = found {
+                    let key = format!(
+                        "{} for {}",
+                        imp.trait_name,
+                        imp.self_type.as_deref().unwrap_or("..")
+                    );
+                    if let Some(k) = allows.iter().position(|a| a.imp == key) {
+                        used[k] = true;
+                        continue;
+                    }
                     let trait_at =
                         format!("{}:{}, crate `{}`", t.file, t.line, crates[t.krate].name);
                     out.push(finding(
@@ -380,6 +408,17 @@ impl AstRule for Rule {
                         &d,
                     ));
                 }
+            }
+            for (a, _) in allows.iter().zip(&used).filter(|(_, u)| !**u) {
+                out.push(
+                    Diagnostic::at(
+                        &f.path,
+                        1,
+                        1,
+                        format!("allow entry `{}` keeps out no finding", a.imp),
+                    )
+                    .help("remove the entry: the impl is fixed or gone"),
+                );
             }
         }
     }
@@ -683,6 +722,46 @@ mod tests {
         let d = check_snippet("ghost_trait_impl", "contracts = true", &files).unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("ghost items `code`"), "{d:#?}");
+    }
+
+    #[test]
+    fn allow_keeps_out_one_impl_and_reports_an_unused_entry() {
+        let manifest = unverified_crate("u");
+        let files = [
+            TRAIT_CRATE,
+            CONTRACT_SRC,
+            ("u/Cargo.toml", manifest.as_str()),
+            ("u/src/lib.rs", PLAIN_IMPLS),
+        ];
+        let cfg = "contracts = true\nallow = [\
+                   { file = \"u/src/lib.rs\", impl = \"Port for A\" },\
+                   { file = \"u/src/lib.rs\", impl = \"Defaulted for u8\" },\
+                   { file = \"u/src/lib.rs\", impl = \"Defaulted for A\" },\
+                   { file = \"u/src/other.rs\", impl = \"Quiet for A\" }]";
+        let d = check_snippet("ghost_trait_impl", cfg, &files).unwrap();
+        let got: Vec<_> = d.iter().map(|d| (d.line, d.message.as_str())).collect();
+        // Quiet stays (its entry names another file); `Defaulted for A` keeps out nothing.
+        assert_eq!(got.len(), 2, "{d:#?}");
+        assert_eq!(
+            got[0],
+            (1, "allow entry `Defaulted for A` keeps out no finding"),
+            "{d:#?}"
+        );
+        assert_eq!(got[1].0, 9, "{d:#?}");
+        // A tuple self type is spelled `..`.
+        let files = [
+            TRAIT_CRATE,
+            CONTRACT_SRC,
+            ("u/Cargo.toml", manifest.as_str()),
+            (
+                "u/src/lib.rs",
+                "impl t::Quiet for (Vec<u8>, u64) { fn q(&self) {} fn h(&self) -> u64 { 0 } }\n",
+            ),
+        ];
+        let cfg =
+            "contracts = true\nallow = [{ file = \"u/src/lib.rs\", impl = \"Quiet for ..\" }]";
+        let d = check_snippet("ghost_trait_impl", cfg, &files).unwrap();
+        assert!(d.is_empty(), "{d:#?}");
     }
 
     #[test]

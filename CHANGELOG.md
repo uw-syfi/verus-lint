@@ -10,6 +10,9 @@
   the fix is the impl inside `verus!` in a verified crate (an `external_body` method where the contract is trusted).
   An impl that keeps a verified default passes; an impl missing ghost items keeps the E0046 finding. Test code follows
   the runner's `tests` key as before.
+- `ghost_trait_impl` takes `allow = [{ file, impl }]`, a per-impl baseline: `impl` is `<Trait> for <Type>` (last
+  identifiers; `..` for a self type with none, such as a tuple), and an entry of a judged file that keeps out no finding
+  is itself a finding, so the list only shrinks.
 - New parse fact: `TraitInfo::contract_fns`. The parse cache format is now 3.
 - `ghost_trait_impl` refuses an unknown parameter with serde's message (``unknown field `x` ``).
 
