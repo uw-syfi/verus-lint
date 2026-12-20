@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.47
+
+- `quarantined_syntax` takes `modes = ["spec" | "proof" | "exec", ..]` (default: every mode, and code outside any
+  function): `patterns` are judged only inside functions of those modes, by the innermost function whose lines hold
+  the site. `modes = ["exec"]` with `patterns = ["arbitrary()"]` refuses a ghost value from nothing in executable code
+  (its `proof { }` blocks and `Ghost(..)` arguments included) while spec and proof functions keep it. `allow` entries
+  work as before; an unknown mode is a config error.
+
 ## 0.8.46
 
 - `ghost_trait_impl` takes `contracts = true` (default false): a verified crate's trait also counts when it declares an

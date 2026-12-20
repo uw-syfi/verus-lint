@@ -23,6 +23,13 @@ impl Modes {
         self.0.is_empty() || func.is_some_and(|f| self.has(f.mode))
     }
 
+    /// Does a construct inside a function of mode `mode` (`None`: outside any function) fall under
+    /// these modes?
+    #[must_use]
+    pub fn admits_mode(&self, mode: Option<FnMode>) -> bool {
+        self.0.is_empty() || mode.is_some_and(|m| self.has(m))
+    }
+
     /// Is `mode` listed (or the list empty)?
     #[must_use]
     pub fn has(&self, mode: FnMode) -> bool {

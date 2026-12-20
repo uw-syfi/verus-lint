@@ -10,6 +10,11 @@
 //!   naming it, transitively), `Self::Dev` in a function of an `impl` of one of those names, and a
 //!   `use` importing the variant by name (`use ..::Mode::Dev`, `use ..::Mode::{Dev}`, with or without
 //!   `as`) or all of them (`use ..::Mode::*`), which would hide its later bare uses.
+//! * `modes`: judge `patterns` only inside functions of these modes (`spec`, `proof`, `exec`;
+//!   default: everywhere, code outside any function included), by the innermost function whose
+//!   lines hold the site: `modes = ["exec"]` with `patterns = ["arbitrary()"]` refuses a ghost value
+//!   from nothing in executable code (a `proof { }` block or `Ghost(..)` inside an `exec fn`
+//!   included) while spec and proof functions keep it.
 //! * `allow`: per-item exceptions, `[{ file = "a/src/x.rs", item = "f" }]`: a `patterns` or
 //!   `variants` finding inside the item `item` of `file` (the innermost function whose lines hold
 //!   it, a method being `Type::name` or its bare name; outside any function, the `const` or `static`
@@ -28,6 +33,7 @@ use crate::diag::Diagnostic;
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
+use crate::rules::modes::Modes;
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -60,6 +66,8 @@ struct Variant {
 struct Params {
     #[serde(default)]
     patterns: Vec<String>,
+    #[serde(default)]
+    modes: Modes,
     #[serde(default)]
     allow: Vec<Allow>,
     #[serde(default)]
@@ -207,6 +215,13 @@ impl AstRule for Rule {
         for pat in &self.pats {
             for i in pat.find_all(&f.tokens) {
                 let t = &f.tokens[i];
+                if !self
+                    .p
+                    .modes
+                    .admits_mode(enclosing_fn(f, t.line).map(|func| func.mode))
+                {
+                    continue;
+                }
                 if let Some(k) = allowed_at(i) {
                     used[k] = true;
                     continue;
@@ -361,6 +376,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
+    }
+
+    #[test]
+    fn modes_judge_patterns_only_inside_functions_of_those_modes() {
+        // `arbitrary()` in an exec fn (in its `proof { }` block and in a `Ghost(..)`, an exec method,
+        // and one nested in an exec fn's closure) is refused; in a spec fn, a proof fn and a const
+        // outside any function it is not.
+        let src = "verus! {\nspec fn s() -> int { arbitrary() }\nproof fn p() { let x: int = arbitrary(); }\n\
+                   fn e() {\n    proof { let y: int = arbitrary(); }\n    let g: Ghost<int> = Ghost(arbitrary());\n}\n\
+                   impl S {\n    fn m(&self) -> Ghost<int> { Ghost(arbitrary()) }\n}\n\
+                   fn c() {\n    let f = || { let _z: Ghost<int> = Ghost(arbitrary()); };\n}\n}\n\
+                   const K: u8 = arbitrary();\n";
+        let d = check_snippet(
+            "quarantined_syntax",
+            "patterns = [\"arbitrary()\"]\nmodes = [\"exec\"]",
+            &[("lib/a/src/lib.rs", src)],
+        )
+        .unwrap();
+        let lines: Vec<u32> = d.iter().map(|x| x.line).collect();
+        assert_eq!(lines, [5, 6, 9, 12], "{d:#?}");
+        // Without `modes`, every site is judged (control).
+        let all = check_snippet(
+            "quarantined_syntax",
+            "patterns = [\"arbitrary()\"]",
+            &[("lib/a/src/lib.rs", src)],
+        )
+        .unwrap();
+        assert_eq!(all.len(), 7, "{all:#?}");
+        // An unknown mode is a config error.
+        assert!(
+            check_snippet(
+                "quarantined_syntax",
+                "patterns = [\"arbitrary()\"]\nmodes = [\"ghost\"]",
+                &[("lib/a/src/lib.rs", src)],
+            )
+            .is_err()
+        );
     }
 
     #[test]
