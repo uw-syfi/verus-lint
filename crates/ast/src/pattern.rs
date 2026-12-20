@@ -55,12 +55,20 @@ impl Aliases {
     #[must_use]
     pub fn of_file(f: &ParsedFile, exported_only: bool) -> Self {
         let mut a = Self::default();
-        for r in f.use_renames.iter().filter(|r| r.exported || !exported_only) {
+        for r in f
+            .use_renames
+            .iter()
+            .filter(|r| r.exported || !exported_only)
+        {
             let mut path = r.path.clone();
             path.push(r.name.clone());
             a.add(&r.rename, path);
         }
-        for t in f.type_aliases.iter().filter(|t| t.exported || !exported_only) {
+        for t in f
+            .type_aliases
+            .iter()
+            .filter(|t| t.exported || !exported_only)
+        {
             a.add(&t.name, t.head.clone());
         }
         a
@@ -69,7 +77,10 @@ impl Aliases {
     /// Add every entry of `other`.
     pub fn extend(&mut self, other: &Self) {
         for (k, v) in &other.map {
-            self.map.entry(k.clone()).or_default().extend(v.iter().cloned());
+            self.map
+                .entry(k.clone())
+                .or_default()
+                .extend(v.iter().cloned());
         }
     }
 
@@ -90,7 +101,8 @@ impl Aliases {
                     .iter()
                     .filter_map(|p| snapshot.get(&p[0]).map(|qs| (p, qs)))
                     .flat_map(|(p, qs)| {
-                        qs.iter().map(move |q| q.iter().chain(&p[1..]).cloned().collect())
+                        qs.iter()
+                            .map(move |q| q.iter().chain(&p[1..]).cloned().collect())
                     })
                     .collect();
                 for q in found {
@@ -205,16 +217,14 @@ impl Pattern {
         // `use a::b as X;`, `X` covers `a::b` of `a::b::c`.
         let Some(tok) = toks.get(i) else { return false };
         aliases.paths(tok).any(|path| {
-            self.leading_segments()
-                .into_iter()
-                .any(|(k, next)| {
-                    path.len() > k
-                        && path[path.len() - 1 - k..]
-                            .iter()
-                            .zip(self.parts.iter().filter_map(Part::ident))
-                            .all(|(a, b)| a == b)
-                        && self.match_rest(toks, i, i + 1, next, 1, aliases)
-                })
+            self.leading_segments().into_iter().any(|(k, next)| {
+                path.len() > k
+                    && path[path.len() - 1 - k..]
+                        .iter()
+                        .zip(self.parts.iter().filter_map(Part::ident))
+                        .all(|(a, b)| a == b)
+                    && self.match_rest(toks, i, i + 1, next, 1, aliases)
+            })
         })
     }
 
