@@ -2315,34 +2315,22 @@ impl Rule {
         Ok(out)
     }
 
-    /// Rule `proof_reachable` on the gathered graph: roots, reach, judged proof functions, `allow`.
-    fn check_proof(&self, ctx: &WorkspaceCtx<'_>, mut graph: Graph<'_>, out: &mut Vec<Diagnostic>) {
-        let mut matched = vec![false; self.p.roots.len()];
-        for node in graph.nodes.iter_mut().filter(|n| n.runs()) {
-            for (r, root) in self.p.roots.iter().enumerate() {
-                if node.named_by_root(root) {
-                    node.entry = true;
-                    matched[r] = true;
-                }
-            }
-        }
-        for (root, _) in self.p.roots.iter().zip(&matched).filter(|(_, m)| !**m) {
-            out.push(
-                Diagnostic::workspace(format!(
-                    "rule `{PROOF_ID}`: root `{root}` names no function outside tests"
-                ))
-                .help("fix the root (`f`, a glob, or `path.rs::f` / `path.rs::Type::f`) or the function's name"),
-            );
-        }
+    /// Rule `proof_reachable`: which nodes each witness reaches, after checking each witness root
+    /// names a function that a `require_witness` rule requires (`None`: `witness_config` unreadable).
+    fn witness_reach(
+        &self,
+        ctx: &WorkspaceCtx<'_>,
+        reach: &mut Reach<'_, '_>,
+        out: &mut Vec<Diagnostic>,
+    ) -> Option<Vec<Vec<bool>>> {
+        let graph = reach.graph;
         let witness_names = match self.witness_names(ctx) {
             Ok(n) => n,
             Err(e) => {
                 out.push(Diagnostic::workspace(format!("rule `{PROOF_ID}`: {e}")));
-                return;
+                return None;
             }
         };
-        let mut reach = Reach::new(&graph);
-        let ran = reach.run();
         // Each witness's reach: a lemma of the witness's own files that it reaches builds the toy.
         let mut by_witness: Vec<Vec<bool>> = Vec::new();
         for w in &self.p.witnesses {
@@ -2375,6 +2363,33 @@ impl Rule {
             }
             by_witness.push(reach.run_from(&starts));
         }
+        Some(by_witness)
+    }
+
+    /// Rule `proof_reachable` on the gathered graph: roots, reach, judged proof functions, `allow`.
+    fn check_proof(&self, ctx: &WorkspaceCtx<'_>, mut graph: Graph<'_>, out: &mut Vec<Diagnostic>) {
+        let mut matched = vec![false; self.p.roots.len()];
+        for node in graph.nodes.iter_mut().filter(|n| n.runs()) {
+            for (r, root) in self.p.roots.iter().enumerate() {
+                if node.named_by_root(root) {
+                    node.entry = true;
+                    matched[r] = true;
+                }
+            }
+        }
+        for (root, _) in self.p.roots.iter().zip(&matched).filter(|(_, m)| !**m) {
+            out.push(
+                Diagnostic::workspace(format!(
+                    "rule `{PROOF_ID}`: root `{root}` names no function outside tests"
+                ))
+                .help("fix the root (`f`, a glob, or `path.rs::f` / `path.rs::Type::f`) or the function's name"),
+            );
+        }
+        let mut reach = Reach::new(&graph);
+        let ran = reach.run();
+        let Some(by_witness) = self.witness_reach(ctx, &mut reach, out) else {
+            return;
+        };
         let mut used = vec![false; self.p.allow.len()];
         let mut found: Vec<usize> = Vec::new();
         let mut via_witness: HashMap<usize, &str> = HashMap::new();
