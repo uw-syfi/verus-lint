@@ -47,7 +47,7 @@ pub struct Workspace {
 
 /// Whether feature `x` of the crate named `krate` is in `[ast] test_features`: listed as
 /// `<krate>/<x>`, or as `<x>` for every crate. A file in no crate matches only the bare form.
-fn listed(set: &BTreeSet<String>, krate: Option<&str>, x: &str) -> bool {
+pub(crate) fn listed(set: &BTreeSet<String>, krate: Option<&str>, x: &str) -> bool {
     set.contains(x) || krate.is_some_and(|k| set.contains(&format!("{k}/{x}")))
 }
 
@@ -408,8 +408,31 @@ impl Workspace {
     /// `test_files` globs nor the `#[cfg(test)]` item spans of one file cover them.
     #[must_use]
     pub fn cfg_test_module_files(&self) -> BTreeSet<&str> {
-        let mut roots: Vec<String> = Vec::new();
-        let mut prefixes: Vec<String> = Vec::new();
+        let test_mod = |f: &ParsedFile, m: &crate::parse::ModDecl| {
+            let name = f.crate_index.map(|i| self.crates[i].name.as_str());
+            m.cfg_test
+                || (!m.cfg_features.is_empty()
+                    && m.cfg_features
+                        .iter()
+                        .all(|x| listed(&self.test_features, name, x)))
+        };
+        self.gated_module_files(&test_mod)
+            .into_iter()
+            .map(|(p, _, _)| p)
+            .collect()
+    }
+
+    /// Files an out-of-line `mod name;` compiles when `gated` (given the declaring file and the
+    /// declaration) holds for it, plus every file under that module's directory, each with the
+    /// declaring file and the declaration.
+    #[must_use]
+    pub fn gated_module_files(
+        &self,
+        gated: &dyn Fn(&ParsedFile, &crate::parse::ModDecl) -> bool,
+    ) -> Vec<(&str, &ParsedFile, &crate::parse::ModDecl)> {
+        type Gated<'w> = (String, &'w ParsedFile, &'w crate::parse::ModDecl);
+        let mut roots: Vec<Gated<'_>> = Vec::new();
+        let mut prefixes: Vec<Gated<'_>> = Vec::new();
         for f in &self.files {
             let (parent, file) = f.path.rsplit_once('/').unwrap_or(("", f.path.as_str()));
             let join = |a: &str, b: &str| {
@@ -425,29 +448,25 @@ impl Workspace {
             } else {
                 join(parent, file.trim_end_matches(".rs"))
             };
-            let name = f.crate_index.map(|i| self.crates[i].name.as_str());
-            let test_mod = |m: &&crate::parse::ModDecl| {
-                m.cfg_test
-                    || (!m.cfg_features.is_empty()
-                        && m.cfg_features
-                            .iter()
-                            .all(|x| listed(&self.test_features, name, x)))
-            };
-            for m in f.mods.iter().filter(|m| m.external).filter(test_mod) {
+            for m in f.mods.iter().filter(|m| m.external && gated(f, m)) {
                 if let Some(p) = &m.path_attr {
-                    roots.push(join(parent, p));
+                    roots.push((join(parent, p), f, m));
                 } else {
-                    roots.push(join(&dir, &format!("{}.rs", m.name)));
-                    roots.push(join(&dir, &format!("{}/mod.rs", m.name)));
+                    roots.push((join(&dir, &format!("{}.rs", m.name)), f, m));
+                    roots.push((join(&dir, &format!("{}/mod.rs", m.name)), f, m));
                 }
-                prefixes.push(join(&dir, &format!("{}/", m.name)));
+                prefixes.push((join(&dir, &format!("{}/", m.name)), f, m));
             }
         }
         self.files
             .iter()
-            .map(|f| f.path.as_str())
-            .filter(|p| {
-                roots.iter().any(|r| r == p) || prefixes.iter().any(|x| p.starts_with(x.as_str()))
+            .filter_map(|f| {
+                let p = f.path.as_str();
+                roots
+                    .iter()
+                    .find(|(r, _, _)| r == p)
+                    .or_else(|| prefixes.iter().find(|(x, _, _)| p.starts_with(x.as_str())))
+                    .map(|(_, d, m)| (p, *d, *m))
             })
             .collect()
     }

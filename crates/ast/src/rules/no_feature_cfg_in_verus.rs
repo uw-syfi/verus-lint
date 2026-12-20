@@ -80,7 +80,7 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 }
 
 /// Index of the delimiter closing the group opened at `start`, or `None`.
-fn match_delim(toks: &[Tok], start: usize) -> Option<usize> {
+pub(crate) fn match_delim(toks: &[Tok], start: usize) -> Option<usize> {
     if toks.get(start)?.kind != TokKind::Open {
         return None;
     }
@@ -101,7 +101,7 @@ fn match_delim(toks: &[Tok], start: usize) -> Option<usize> {
 }
 
 /// Index of the delimiter opening the group closed at `close`, or `None`.
-fn match_open(toks: &[Tok], close: usize) -> Option<usize> {
+pub(crate) fn match_open(toks: &[Tok], close: usize) -> Option<usize> {
     if toks.get(close)?.kind != TokKind::Close {
         return None;
     }
@@ -127,7 +127,7 @@ fn is_verus_at(toks: &[Tok], i: usize) -> bool {
 }
 
 /// The token ranges `(open, close)` of every `verus! { .. }` body (any delimiter, any path spelling).
-fn verus_bodies(toks: &[Tok]) -> Vec<(usize, usize)> {
+pub(crate) fn verus_bodies(toks: &[Tok]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 2 < toks.len() {
@@ -162,7 +162,7 @@ fn path_start(toks: &[Tok], k: usize) -> usize {
 }
 
 /// `toks` split at its top-level commas (empty pieces dropped).
-fn split_commas(toks: &[Tok]) -> Vec<&[Tok]> {
+pub(crate) fn split_commas(toks: &[Tok]) -> Vec<&[Tok]> {
     let mut out = Vec::new();
     let (mut depth, mut from) = (0usize, 0usize);
     for (i, t) in toks.iter().enumerate() {
