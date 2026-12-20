@@ -34,8 +34,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Aliases {
     map: BTreeMap<String, BTreeSet<Vec<String>>>,
-    /// Every segment of every path in `map`: a pattern naming none of them skips resolution.
-    segments: BTreeSet<String>,
+    /// Per last segment of a path in `map`, the names standing for such a path: a pattern
+    /// identifier no path ends in resolves nothing, so it costs nothing.
+    by_last: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Rounds of chain expansion in [`Aliases::close`]; a longer chain stops resolving there.
@@ -53,7 +54,12 @@ impl Aliases {
         if path.is_empty() || (path.len() == 1 && path[0] == name) {
             return;
         }
-        self.segments.extend(path.iter().cloned());
+        if let Some(last) = path.last() {
+            self.by_last
+                .entry(last.clone())
+                .or_default()
+                .insert(name.clone());
+        }
         self.map.entry(name).or_default().insert(path);
     }
 
@@ -83,7 +89,12 @@ impl Aliases {
 
     /// Add every entry of `other`.
     pub fn extend(&mut self, other: &Self) {
-        self.segments.extend(other.segments.iter().cloned());
+        for (k, v) in &other.by_last {
+            self.by_last
+                .entry(k.clone())
+                .or_default()
+                .extend(v.iter().cloned());
+        }
         for (k, v) in &other.map {
             self.map
                 .entry(k.clone())
@@ -102,27 +113,31 @@ impl Aliases {
     /// paths followed by its remaining segments.
     pub fn close(&mut self) {
         for _ in 0..CHAIN_ROUNDS {
-            let mut grew = false;
-            let snapshot = self.map.clone();
-            for paths in self.map.values_mut() {
-                let found: Vec<Vec<String>> = paths
-                    .iter()
-                    .filter_map(|p| snapshot.get(&p[0]).map(|qs| (p, qs)))
-                    .flat_map(|(p, qs)| {
-                        qs.iter()
-                            .map(move |q| q.iter().chain(&p[1..]).cloned().collect())
-                    })
-                    .collect();
-                for q in found {
-                    if paths.len() < MAX_PATHS && !paths.contains(&q) {
-                        self.segments.extend(q.iter().cloned());
-                        paths.insert(q);
-                        grew = true;
+            let mut grew = Vec::new();
+            for (name, paths) in &self.map {
+                for p in paths {
+                    let Some(qs) = self.map.get(&p[0]) else {
+                        continue;
+                    };
+                    for q in qs {
+                        let r: Vec<String> = q.iter().chain(&p[1..]).cloned().collect();
+                        if !paths.contains(&r) {
+                            grew.push((name.clone(), r));
+                        }
                     }
                 }
             }
-            if !grew {
+            if grew.is_empty() {
                 break;
+            }
+            for (name, r) in grew {
+                let paths = self.map.entry(name.clone()).or_default();
+                if paths.len() < MAX_PATHS {
+                    if let Some(last) = r.last() {
+                        self.by_last.entry(last.clone()).or_default().insert(name);
+                    }
+                    paths.insert(r);
+                }
             }
         }
     }
@@ -211,40 +226,42 @@ impl Pattern {
     /// in `aliases`.
     #[must_use]
     pub fn find_all(&self, toks: &[Tok], aliases: &Aliases) -> Vec<usize> {
-        // Resolution only matters when some alias names one of the pattern's identifiers.
-        let none = Aliases::default();
-        let aliases = if self
+        // Per part, the names that stand for a path ending in that identifier (most patterns
+        // have none, and then resolution costs nothing).
+        let names: Vec<Option<&BTreeSet<String>>> = self
             .parts
             .iter()
-            .filter_map(Part::ident)
-            .any(|s| aliases.segments.contains(s))
-        {
-            aliases
-        } else {
-            &none
-        };
+            .map(|p| p.ident().and_then(|s| aliases.by_last.get(s)))
+            .collect();
+        let r = names.iter().any(Option::is_some).then_some(Resolve {
+            aliases,
+            names: &names,
+        });
         (0..toks.len())
-            .filter(|&i| self.matches_at(toks, i, aliases) && !binding_site(toks, i))
+            .filter(|&i| self.matches_at(toks, i, r.as_ref()) && !binding_site(toks, i))
             .collect()
     }
 
     /// Whether the pattern matches the tokens starting at `i`.
-    fn matches_at(&self, toks: &[Tok], i: usize, aliases: &Aliases) -> bool {
-        if self.match_rest(toks, i, i, 0, 0, aliases) {
+    fn matches_at(&self, toks: &[Tok], i: usize, r: Option<&Resolve<'_>>) -> bool {
+        if self.match_rest(toks, i, i, 0, 0, r) {
             return true;
         }
         // A renamed path at the start may stand for the pattern's first segments: after
         // `use a::b as X;`, `X` covers `a::b` of `a::b::c`.
-        let Some(tok) = toks.get(i) else { return false };
-        aliases.paths(tok).any(|path| {
-            self.leading_segments().into_iter().any(|(k, next)| {
-                path.len() > k
-                    && path[path.len() - 1 - k..]
-                        .iter()
-                        .zip(self.parts.iter().filter_map(Part::ident))
-                        .all(|(a, b)| a == b)
-                    && self.match_rest(toks, i, i + 1, next, 1, aliases)
-            })
+        let (Some(r), Some(tok)) = (r, toks.get(i)) else {
+            return false;
+        };
+        self.leading_segments().into_iter().any(|(k, next)| {
+            r.stands_for(next - 1, tok)
+                && r.aliases.paths(tok).any(|path| {
+                    path.len() > k
+                        && path[path.len() - 1 - k..]
+                            .iter()
+                            .zip(self.parts.iter().filter_map(Part::ident))
+                            .all(|(a, b)| a == b)
+                })
+                && self.match_rest(toks, i, i + 1, next, 1, Some(r))
         })
     }
 
@@ -271,7 +288,7 @@ impl Pattern {
         mut t: usize,
         mut p: usize,
         mut seg: usize,
-        aliases: &Aliases,
+        r: Option<&Resolve<'_>>,
     ) -> bool {
         while p < self.parts.len() {
             if self.path_sep(p) {
@@ -297,7 +314,7 @@ impl Pattern {
                 // A call's turbofish: `assume_new::<T>(` is the call `assume_new(`.
                 t = skip_generics(toks, t);
             }
-            if let Part::Ident(name) = &self.parts[p] {
+            if matches!(self.parts[p], Part::Ident(_)) {
                 if self.path_sep(p + 1) && is_metavariable(toks, t) {
                     // `$t` in a macro body: any segment but the last.
                     t += 2;
@@ -308,7 +325,7 @@ impl Pattern {
                 match toks.get(t) {
                     Some(tok)
                         if Self::part_matches(&self.parts[p], tok)
-                            || aliases.paths(tok).any(|path| path.last() == Some(name)) => {}
+                            || r.is_some_and(|r| r.stands_for(p, tok)) => {}
                     _ => return false,
                 }
                 seg += 1;
@@ -331,6 +348,21 @@ impl Pattern {
             && self.parts.get(p) == Some(&Part::Punct(':'))
             && self.parts.get(p + 1) == Some(&Part::Punct(':'))
             && matches!(self.parts.get(p + 2), Some(Part::Ident(_)))
+    }
+}
+
+/// The aliases a pattern resolves, with the names standing for each of its parts.
+struct Resolve<'a> {
+    aliases: &'a Aliases,
+    names: &'a [Option<&'a BTreeSet<String>>],
+}
+
+impl Resolve<'_> {
+    /// Whether identifier token `t` stands for a path ending in part `p`'s identifier.
+    fn stands_for(&self, p: usize, t: &Tok) -> bool {
+        t.kind == TokKind::Ident
+            && self.names[p]
+                .is_some_and(|ns| ns.contains(t.text.strip_prefix("r#").unwrap_or(&t.text)))
     }
 }
 
