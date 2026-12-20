@@ -735,7 +735,7 @@ mod tests {
         "theorem = \"served\"\nwitness = \"lemma_witness\"\ndistinct_from = \"exact\"";
 
     const THEOREM: &str = "pub proof fn served<S: Rules>(sd: Deploy, recs: Seq<Rec>)\n\
-        requires\n    deploy_ok::<S, Q>(sd),\n    &&& all_ranks(recs, sd.world)\n    &&& covered(sd.kset),\n\
+        requires\n    deploy_ok::<S, Q>(sd),\n    all_ranks(recs, sd.world) && covered(sd.kset),\n\
         ensures served_ok(sd),\n{}\n";
 
     fn run(witness: &str) -> Vec<crate::Diagnostic> {
