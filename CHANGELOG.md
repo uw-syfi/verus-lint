@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.48
+
+- New rule `no_module_broadcast_use` (file): a `broadcast use` item at module scope (directly in a `verus!` block or a
+  `mod` body) is a finding. It puts the named lemmas' `ensures` into every query of every function of the module,
+  read or not; inside a function body, a `proof { }` block or an `assert .. by { }` it reaches only that proof and
+  passes. No parameters; files that keep a module-level use on purpose go in the instance's `exclude`.
+
 ## 0.8.47
 
 - New rule `planted_controls_reached` (workspace): an exec function that a planted negative control guards must run from

@@ -1606,7 +1606,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "verus-lint"
-version = "0.8.47"
+version = "0.8.48"
 dependencies = [
  "anyhow",
  "clap",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "verus-lint-ast"
-version = "0.8.47"
+version = "0.8.48"
 dependencies = [
  "anyhow",
  "clap",
