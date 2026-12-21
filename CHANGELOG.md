@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.54
+
+- `restricted_constructors`: `once_in_main = true` on a constructor makes it a once-per-process mint. Each authorized
+  call site (from `allow` or the ledger) calls it exactly once, as a call, directly in the body of the file's
+  `fn main`. Refused, by site: a second call anywhere in the file, a call inside a nested block (a loop, `if`, `match`
+  arm, closure body or inner `fn`), a call in a statement that starts a closure, a loop or an async block, a call
+  outside `fn main` or in a file without one, the function named as a value (`repeat_with(T::new)`), and an
+  authorized file that never calls it. Before, a process-wide "one value" fact rested on a lock or on review.
+
 ## 0.8.53
 
 - `doc_link_targets` judges two more docs rustdoc renders: the doc of a public `broadcast group` (Verus's erasure
