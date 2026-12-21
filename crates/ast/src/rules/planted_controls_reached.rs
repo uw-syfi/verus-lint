@@ -103,8 +103,8 @@ use crate::diag::Diagnostic;
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::forbid_type_pattern::name_matches;
-use crate::rules::premise_intro;
 use crate::rules::no_feature_cfg_in_verus::{match_delim, match_open, split_commas, verus_bodies};
+use crate::rules::premise_intro;
 use crate::workspace::{WorkspaceCtx, globset, listed};
 use anyhow::{Result, bail};
 use globset::GlobSet;
@@ -217,7 +217,9 @@ pub(crate) fn build(id: &str, t: &toml::Table, mode: Mode) -> Result<Box<dyn Ast
             bail!("rule `{id}`: witness `{}` has no `files`", w.root);
         }
         if p.premise_intros && p.witnesses.is_empty() {
-            bail!("rule `{id}`: `premise_intros` needs `witnesses` (the premises are their require_witness rules')");
+            bail!(
+                "rule `{id}`: `premise_intros` needs `witnesses` (the premises are their require_witness rules')"
+            );
         }
     } else if !p.witnesses.is_empty() || !p.witness_config.is_empty() || p.premise_intros {
         bail!(
@@ -2282,7 +2284,10 @@ impl Rule {
     /// Rule `proof_reachable`: the `witness` of every `require_witness` rule instance in the
     /// `witness_config` TOML files (each a file or a directory of them), with the `premises` the
     /// instance makes it state.
-    fn witness_names(&self, ctx: &WorkspaceCtx<'_>) -> Result<HashMap<String, Vec<String>>, String> {
+    fn witness_names(
+        &self,
+        ctx: &WorkspaceCtx<'_>,
+    ) -> Result<HashMap<String, Vec<String>>, String> {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         for entry in &self.p.witness_config {
             let files = if std::path::Path::new(entry)
@@ -2365,7 +2370,12 @@ impl Rule {
             for &k in &starts {
                 let name = graph.nodes[k].info.name.as_str();
                 if let Some(ps) = witness_names.get(name) {
-                    premises.extend(ps.iter().filter(|p| !premises.contains(p)).cloned().collect::<Vec<_>>());
+                    premises.extend(
+                        ps.iter()
+                            .filter(|p| !premises.contains(p))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    );
                 } else {
                     out.push(
                         Diagnostic::at(
@@ -2391,7 +2401,12 @@ impl Rule {
     /// `require_witness` premises, closed under top-level conjuncts; a listed premise that names no
     /// spec function with a body is a finding) and the premise each judged proof function
     /// introduces (module `premise_intro`).
-    fn premise_intros(&self, graph: &Graph<'_>, seeds: &[String], out: &mut Vec<Diagnostic>) -> HashMap<usize, String> {
+    fn premise_intros(
+        &self,
+        graph: &Graph<'_>,
+        seeds: &[String],
+        out: &mut Vec<Diagnostic>,
+    ) -> HashMap<usize, String> {
         let mut specs: HashMap<&str, Vec<usize>> = HashMap::new();
         for (k, node) in graph.nodes.iter().enumerate() {
             if node.shipped() && node.info.mode == FnMode::Spec && node.info.has_body {
@@ -2399,6 +2414,8 @@ impl Rule {
             }
         }
         let mut registry: HashSet<String> = HashSet::new();
+        // Each premise -> the premises it is a top-level conjunct of.
+        let mut parents: HashMap<String, HashSet<String>> = HashMap::new();
         let mut todo: Vec<String> = Vec::new();
         for seed in seeds {
             if specs.contains_key(seed.as_str()) {
@@ -2423,22 +2440,50 @@ impl Rule {
                     continue;
                 };
                 for c in premise_intro::conjunct_calls(node.file.tokens_between(open, close)) {
-                    if specs.contains_key(c) && !registry.contains(c) {
-                        todo.push(c.to_string());
+                    if specs.contains_key(c) {
+                        parents
+                            .entry(c.to_string())
+                            .or_default()
+                            .insert(name.clone());
+                        if !registry.contains(c) {
+                            todo.push(c.to_string());
+                        }
                     }
                 }
             }
         }
+        // Each premise -> the premises holding it: itself and, transitively, those it is a conjunct of.
+        let holders: HashMap<String, HashSet<String>> = registry
+            .iter()
+            .map(|p| {
+                let mut seen: HashSet<String> = HashSet::from([p.clone()]);
+                let mut up: Vec<&String> = vec![p];
+                while let Some(x) = up.pop() {
+                    for q in parents.get(x).into_iter().flatten() {
+                        if seen.insert(q.clone()) {
+                            up.push(q);
+                        }
+                    }
+                }
+                (p.clone(), seen)
+            })
+            .collect();
         let mut own: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for node in graph.nodes.iter().filter(|n| n.shipped() && n.info.mode == FnMode::Spec && n.info.has_body) {
-            own.entry(node.file.path.as_str()).or_default().insert(node.info.name.as_str());
+        for node in graph
+            .nodes
+            .iter()
+            .filter(|n| n.shipped() && n.info.mode == FnMode::Spec && n.info.has_body)
+        {
+            own.entry(node.file.path.as_str())
+                .or_default()
+                .insert(node.info.name.as_str());
         }
         let none = HashSet::new();
         let mut intros = HashMap::new();
         for (k, node) in graph.nodes.iter().enumerate() {
             if node.runs() && node.info.mode == FnMode::Proof && node.impl_trait().is_none() {
                 let specs_here = own.get(node.file.path.as_str()).unwrap_or(&none);
-                if let Some(p) = premise_intro::intro_premise(node.info, &registry, specs_here) {
+                if let Some(p) = premise_intro::intro_premise(node.info, &holders, specs_here) {
                     intros.insert(k, p.to_string());
                 }
             }
