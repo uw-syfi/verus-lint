@@ -922,6 +922,41 @@ pub struct ItemDoc {
     pub col: u32,
 }
 
+/// One variant of an enum (rustdoc renders its doc on the enum's page).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VariantInfo {
+    /// The enum's name.
+    pub enum_name: String,
+    /// Line of the enum's name.
+    pub enum_line: u32,
+    /// The variant's name.
+    pub name: String,
+    /// The enum is declared `pub`.
+    pub public: bool,
+    /// The enum is gated on `cfg(verus_keep_ghost)` (not under `not`): plain Rust compiles it out.
+    pub ghost_only: bool,
+    /// Line of the variant's name.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// One `broadcast group` item. Plain Rust (Verus's erasure) keeps a stub of it, so rustdoc
+/// renders its doc, unlike the doc of a `spec fn` or `proof fn`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BroadcastGroupInfo {
+    /// The group's name.
+    pub name: String,
+    /// Declared `pub` (not `pub(crate)` or private).
+    pub public: bool,
+    /// Gated on `cfg(verus_keep_ghost)` (not under `not`).
+    pub ghost_only: bool,
+    /// Line of the name.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
 /// Why a numeric literal in a [`LiteralExempt`] span is not a magic number.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExemptReason {
@@ -1098,6 +1133,10 @@ pub struct ParsedFile {
     pub surface: Vec<SurfaceItem>,
     /// Documentable items (consts, statics, functions, types, traits, modules) with their docs.
     pub items: Vec<ItemDoc>,
+    /// Enum variants.
+    pub variants: Vec<VariantInfo>,
+    /// `broadcast group` items.
+    pub broadcast_groups: Vec<BroadcastGroupInfo>,
     /// Trait definitions.
     pub traits: Vec<TraitInfo>,
     /// Trait impls.
@@ -3034,9 +3073,20 @@ impl<'ast> Visit<'ast> for Collector {
             line,
             col,
         });
+        let ghost_only = is_cfg_ghost(&i.attrs);
         for v in &i.variants {
             let owner = format!("{}::{}", i.ident, v.ident);
             self.field_sites(&owner, &v.fields, is_pub(&i.vis), false);
+            let (vline, vcol) = pos(v.ident.span());
+            self.out.variants.push(VariantInfo {
+                enum_name: i.ident.to_string(),
+                enum_line: line,
+                name: v.ident.to_string(),
+                public: is_pub(&i.vis),
+                ghost_only,
+                line: vline,
+                col: vcol,
+            });
         }
         visit::visit_item_enum(self, i);
     }
@@ -3412,6 +3462,18 @@ impl<'ast> Visit<'ast> for Collector {
             col,
         });
         visit::visit_reveal_hide(self, i);
+    }
+
+    fn visit_item_broadcast_group(&mut self, i: &'ast verus_syn::ItemBroadcastGroup) {
+        let (line, col) = pos(i.ident.span());
+        self.out.broadcast_groups.push(BroadcastGroupInfo {
+            name: i.ident.to_string(),
+            public: is_pub(&i.vis),
+            ghost_only: is_cfg_ghost(&i.attrs),
+            line,
+            col,
+        });
+        visit::visit_item_broadcast_group(self, i);
     }
 
     fn visit_broadcast_use(&mut self, i: &'ast verus_syn::BroadcastUse) {

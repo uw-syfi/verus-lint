@@ -10,14 +10,16 @@
 //! A link is a `[`path`]` (a code span in brackets, not followed by `(`, `[` or `:`), the target of
 //! `[text](path)`, or the target of a reference definition `[label]: path`, in a `///` or `//!`
 //! comment outside fenced or indented code and outside test code, on a doc rustdoc renders: the
-//! file's inner doc, or the outer doc of a public item, a public field of a public struct, or an
-//! impl of a public type or trait. The target loses its
+//! file's inner doc, or the outer doc of a public item (a `broadcast group` too: erasure keeps a
+//! stub of it), a variant of a public enum, a public field of a public struct, or an impl of a
+//! public type or trait. The target loses its
 //! disambiguator (`fn@`), a trailing `()` or `!`, generic arguments and a leading `crate`, `self`,
 //! `super` or `Self`; a target that is not a path (a URL, prose) is skipped, and so is a path
 //! whose first segment is in `external_roots`. With `name` its last segment:
 //!
-//! * **ghost**: `name` has a `spec fn` or `proof fn` definition in the workspace and no plain one (a
-//!   plain `fn`, a `struct`, `enum`, `union`, `trait`, `type`, `const`, `static`, `mod`, a
+//! * **ghost**: `name` has a `spec fn` or `proof fn` definition in the workspace and no plain one
+//!   the link may resolve to (a `pub` plain `fn` anywhere, or a non-`pub` one in the linking crate; a
+//!   `struct`, `enum`, `union`, `trait`, `type`, `const`, `static`, `mod`, a
 //!   `macro_rules!`, a named field, an enum variant, or a `use .. as name`); or, for `Owner::name`,
 //!   every function `name` of an `impl` of `Owner` is ghost (or `name` is a ghost item of trait
 //!   `Owner`, the only trait or type of that name) and no plain function, field or variant `name`
@@ -330,8 +332,12 @@ const PRELUDE: &str = "\
 /// What the workspace defines, by name.
 #[derive(Default)]
 struct Defs {
-    /// Names with a plain definition rustdoc sees.
+    /// Names with a plain definition rustdoc sees from any crate (every plain definition but a
+    /// function not declared `pub`).
     plain: BTreeSet<String>,
+    /// Names of plain functions not declared `pub`, with the crates that define them: such a
+    /// function is in scope only inside its own crate, so it never resolves another crate's link.
+    crate_plain: BTreeMap<String, BTreeSet<usize>>,
     /// Names with a `spec fn` or `proof fn` definition.
     ghost: BTreeSet<String>,
     /// Names with a definition under features `cargo doc` leaves off, with one such feature.
@@ -352,6 +358,15 @@ struct Defs {
 }
 
 impl Defs {
+    /// Does `name` have a plain definition a link in crate `krate` may resolve to (`None`: any)?
+    fn plain_in(&self, name: &str, krate: Option<usize>) -> bool {
+        self.plain.contains(name)
+            || self
+                .crate_plain
+                .get(name)
+                .is_some_and(|cs| krate.is_none_or(|k| cs.contains(&k)))
+    }
+
     /// Record one definition of `name` at `line`: plain or ghost, unless the line is gated off.
     fn def(&mut self, name: &str, ghost: bool, off: Option<&str>) {
         if let Some(feat) = off {
@@ -370,7 +385,15 @@ impl Defs {
         for func in &f.fns {
             let ghost = func.mode != FnMode::Exec;
             let o = off(func.line);
-            self.def(&func.name, ghost, o.as_deref());
+            match f.crate_index {
+                Some(c) if !ghost && !func.public && o.is_none() => {
+                    self.crate_plain
+                        .entry(func.name.clone())
+                        .or_default()
+                        .insert(c);
+                }
+                _ => self.def(&func.name, ghost, o.as_deref()),
+            }
             if o.is_some() {
                 continue;
             }
@@ -816,13 +839,15 @@ impl<'a> Gate<'a> {
 
 impl Rule {
     /// Why the link with these segments is broken, if the rule is sure it is. `open_glob`: the
-    /// linking file imports a glob whose names the rule cannot list.
+    /// linking file imports a glob whose names the rule cannot list. `krate`: the linking file's
+    /// crate (a function not declared `pub` in another crate is never in scope there).
     fn fault(
         &self,
         segs: &[String],
         defs: &Defs,
         crates: &BTreeSet<String>,
         open_glob: bool,
+        krate: Option<usize>,
     ) -> Option<String> {
         let explicit_local = matches!(segs[0].as_str(), "crate" | "self" | "super" | "Self");
         let single = segs.len() == 1;
@@ -850,14 +875,14 @@ impl Rule {
                      erases: the link is broken there"
                 ));
             }
-            if !defs.plain.contains(owner)
+            if !defs.plain_in(owner, krate)
                 && !defs.ghost.contains(owner)
                 && let Some(feat) = defs.gated.get(owner)
             {
                 return Some(gated_msg(owner, feat));
             }
         }
-        if defs.plain.contains(name) {
+        if defs.plain_in(name, krate) {
             return None;
         }
         if defs.ghost.contains(name) {
@@ -953,7 +978,8 @@ impl AstRule for Rule {
                 let Some(segs) = segments(&link.target) else {
                     continue;
                 };
-                let fault = self.fault(&segs, &defs, &crates, open_glob).or_else(|| {
+                let k = f.crate_index;
+                let fault = self.fault(&segs, &defs, &crates, open_glob, k).or_else(|| {
                     let private = Private {
                         file: f,
                         dir: &c.dir,
@@ -1333,8 +1359,9 @@ fn inherent_self(toks: &[Tok], line: u32) -> Option<String> {
 
 /// Does plain `cargo doc` see the doc comment holding `line`: an inner (`//!`) doc of the file, or
 /// the outer doc of a public item that survives erasure (not a `spec fn` or `proof fn`, not gated
-/// on `cfg(verus_keep_ghost)` or on features that are off), of a public field of a public struct,
-/// or of an impl of a public type or trait. Docs of variants and other places are not judged.
+/// on `cfg(verus_keep_ghost)` or on features that are off), of a public `broadcast group` (erasure
+/// keeps a stub of it), of a variant of a public enum, of a public field of a public struct, or of
+/// an impl of a public type or trait. Docs of a variant's fields and other places are not judged.
 /// `Some(exported)`: rendered, and `exported` when the rule is sure the item is public API too
 /// (rustdoc's `private_intra_doc_links` judges only those): a top-level item, a method of a
 /// public type, or a field or impl as above. A method of a non-public type, a trait's own
@@ -1395,7 +1422,26 @@ fn documented(
         let ok = field.public && f.types.iter().any(|t| t.name == field.strukt && t.public);
         return ok.then_some(true);
     }
-    let item = f.items.iter().find(|i| i.line >= first && i.line <= code)?;
+    if let Some(g) = f
+        .broadcast_groups
+        .iter()
+        .find(|g| g.line >= first && g.line <= code)
+    {
+        // Erasure keeps a stub of a `broadcast group` (unlike a spec or proof fn), so its doc renders.
+        return (g.public && !g.ghost_only).then_some(true);
+    }
+    let Some(item) = f.items.iter().find(|i| i.line >= first && i.line <= code) else {
+        // A variant of a public enum: rustdoc renders its doc on the enum's page.
+        let v = f
+            .variants
+            .iter()
+            .find(|v| v.line >= first && v.line <= code)?;
+        let exported = f
+            .surface
+            .iter()
+            .any(|s| s.public && s.name == v.enum_name && s.line == v.enum_line);
+        return (v.public && !v.ghost_only).then_some(exported);
+    };
     let top = f
         .surface
         .iter()
@@ -1630,6 +1676,55 @@ mod tests {
                    /// [`inv`]\n#[cfg(verus_keep_ghost)]\npub fn kept() {}\n/// [`inv`]\n#[inline]\npub fn shown() {}\n\
                    spec fn inv() -> bool { true }\n}\n";
         assert_eq!(one(src), [9]);
+    }
+
+    #[test]
+    fn a_public_broadcast_group_doc_is_judged() {
+        // A broadcast group survives erasure as a stub whose doc rustdoc renders (its member
+        // lemmas' docs do not): the group's link to the closed spec fn is refused, the lemma's is
+        // not. A `pub(crate)` or cfg(verus_keep_ghost) group is not rendered.
+        let src = "verus! {\npub closed spec fn args_of() -> int { 0 }\n/// [`args_of`]\n\
+                   pub broadcast proof fn lemma_a()\n    ensures args_of() == 0,\n{\n}\n\
+                   /// **What [`args_of`] holds**.\n#[allow(clippy::panic)]\npub broadcast group group_a {\n    lemma_a,\n}\n\
+                   /// [`args_of`]\npub(crate) broadcast group group_b {\n    lemma_a,\n}\n\
+                   /// [`args_of`]\n#[cfg(verus_keep_ghost)]\npub broadcast group group_c {\n    lemma_a,\n}\n}\n";
+        assert_eq!(one(src), [8]);
+    }
+
+    #[test]
+    fn a_non_pub_plain_fn_of_another_crate_does_not_hide_a_ghost_link() {
+        // A plain fn not declared `pub` is in scope only in its own crate: another crate's private
+        // or `pub(crate)` `args_of` leaves crate a's link to its spec fn broken; a `pub` one
+        // anywhere, or a private one in crate a itself, may be what the link means (passes).
+        let a = "verus! {\npub closed spec fn args_of() -> int { 0 }\npub broadcast proof fn lemma_a()\n    \
+                 ensures args_of() == 0,\n{\n}\n/// [`args_of`]\npub broadcast group group_a {\n    lemma_a,\n}\n}\n";
+        let at = |other: &str| found(&[("a/src/lib.rs", a), ("b/src/lib.rs", other)]);
+        let hit = vec![("a/src/lib.rs".to_string(), 7)];
+        assert_eq!(
+            at("fn args_of() {}\npub(crate) fn g() { args_of() }\n"),
+            hit
+        );
+        assert_eq!(at("pub(crate) fn args_of() {}\n"), hit);
+        assert_eq!(at("pub fn args_of() {}\n"), NONE);
+        let own = format!("{a}fn args_of_x() {{}}\nmod m {{ fn args_of() {{}} }}\n");
+        assert_eq!(found(&[("a/src/lib.rs", own.as_str())]), NONE);
+    }
+
+    #[test]
+    fn a_public_enum_variant_doc_is_judged() {
+        // A variant's doc renders on its public enum's page: its link to the closed spec fn is
+        // refused; the spec fn's own doc (erased) and a private enum's variant are not judged.
+        let src = "verus! {\npub enum RunnerErr {\n    /// Device.\n    Device,\n    /// Refused ([`no_row_picks`]).\n\
+                   NoDecodeNode,\n    /// [`no_row_picks`]\n    #[allow(dead_code)]\n    Tuple(u8),\n}\n\
+                   enum Hidden {\n    /// [`no_row_picks`]\n    A,\n}\n\
+                   /// Closed: [`no_row_picks`].\npub closed spec fn no_row_picks() -> bool { true }\n}\n";
+        assert_eq!(one(src), [5, 7]);
+    }
+
+    #[test]
+    fn a_variant_doc_link_to_a_plain_item_passes() {
+        let src = "pub enum E {\n    /// [`f`] and [`E::B`]\n    A,\n    B,\n}\npub fn f() {}\n";
+        assert_eq!(one(src), Vec::<u32>::new());
     }
 
     #[test]
