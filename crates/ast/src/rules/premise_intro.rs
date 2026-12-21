@@ -56,13 +56,23 @@ fn angle_end(toks: &[Tok], open: usize) -> Option<usize> {
 }
 
 /// Start of every top-level occurrence of the operator `pat`, one punctuation character per piece
-/// (`==>` is `=`, `=`, `>`, joined), not inside a longer operator (`<==>`); groups are skipped.
+/// (`==>` is `=`, `=`, `>`, joined), not inside a longer operator (`<==>`); groups and turbofish
+/// type arguments are skipped.
 fn top_level(toks: &[Tok], pat: &[&str]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         if toks[i].kind == TokKind::Open {
             match group_end(toks, i) {
+                Some(e) => i = e + 1,
+                None => return out,
+            }
+            continue;
+        }
+        // A turbofish's type arguments (`f::<A, B>`) are no top-level operands.
+        if toks[i].is_punct("<") && i >= 2 && toks[i - 1].is_punct(":") && toks[i - 2].is_punct(":")
+        {
+            match angle_end(toks, i) {
                 Some(e) => i = e + 1,
                 None => return out,
             }
@@ -271,6 +281,8 @@ mod tests {
             served::<D, L>(sp, dag) ==> sampler::<D, L>(sp, dag),\n{\n}\n\
         pub proof fn lemma_mem_empty_swapped<L: Run, M: Run>(dag: Dag)\n    ensures\n        \
             mem_empty::<M>(dag),\n{\n}\n\
+        pub proof fn lemma_two_clauses<L: Run>(dag: Dag)\n    ensures\n        \
+            dag == dag,\n        mem_empty::<L>(dag),\n{\n}\n\
         }\n";
 
     fn file() -> ParsedFile {
@@ -312,6 +324,8 @@ mod tests {
         assert_eq!(intro("lemma_served_intro"), Some("served"));
         assert_eq!(intro("lemma_sampler_of_served"), None);
         assert_eq!(intro("lemma_mem_empty_swapped"), None);
+        // A second ensures clause: no intro.
+        assert_eq!(intro("lemma_two_clauses"), None);
         // Not defined in the lemma's file: no intro.
         let elsewhere: HashSet<&str> = HashSet::new();
         let info = f

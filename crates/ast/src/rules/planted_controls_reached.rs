@@ -2370,12 +2370,11 @@ impl Rule {
             for &k in &starts {
                 let name = graph.nodes[k].info.name.as_str();
                 if let Some(ps) = witness_names.get(name) {
-                    premises.extend(
-                        ps.iter()
-                            .filter(|p| !premises.contains(p))
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                    );
+                    for p in ps {
+                        if !premises.contains(p) {
+                            premises.push(p.clone());
+                        }
+                    }
                 } else {
                     out.push(
                         Diagnostic::at(
@@ -2402,7 +2401,6 @@ impl Rule {
     /// spec function with a body is a finding) and the premise each judged proof function
     /// introduces (module `premise_intro`).
     fn premise_intros(
-        &self,
         graph: &Graph<'_>,
         seeds: &[String],
         out: &mut Vec<Diagnostic>,
@@ -2491,6 +2489,67 @@ impl Rule {
         intros
     }
 
+    /// Rule `proof_reachable` with `premise_intros`: the verdict on node `k`, an intro of premise
+    /// `p`. A root reaches it: a finding (the theorem assumes its premises and never constructs
+    /// one). Only witness code calls it (a witness reaches it and every caller that runs): the
+    /// derived premise-intro category, a warning-level line with its premise that never fails the
+    /// run. Otherwise `None`: it is judged like any other lemma.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the reach facts check_proof computed once"
+    )]
+    fn intro_verdict(
+        &self,
+        graph: &Graph<'_>,
+        k: usize,
+        p: &str,
+        ran: bool,
+        reached_by: &[usize],
+        by_witness: &[Vec<bool>],
+        callers: &HashMap<usize, Vec<usize>>,
+    ) -> Option<Diagnostic> {
+        let node = &graph.nodes[k];
+        if ran {
+            return Some(
+                Diagnostic::at(
+                    &node.file.path,
+                    node.info.line,
+                    node.info.col,
+                    format!(
+                        "{}::{}: introduces premise `{p}` but a root reaches it: the theorem assumes its premises \
+                         and never constructs one",
+                        node.file.path,
+                        node.qualified()
+                    ),
+                )
+                .help("only a non-vacuity witness may build a premise; the root's proof must not call this"),
+            );
+        }
+        let &w = reached_by.first()?;
+        let witness_only = callers
+            .get(&k)
+            .into_iter()
+            .flatten()
+            .filter(|&&c| graph.nodes[c].runs())
+            .all(|&c| by_witness.iter().any(|r| r[c]));
+        if !witness_only {
+            return None;
+        }
+        let mut d = Diagnostic::at(
+            &node.file.path,
+            node.info.line,
+            node.info.col,
+            format!(
+                "{}::{}: premise intro of `{p}`, reached only from witness `{}` (accepted, not a finding)",
+                node.file.path,
+                node.qualified(),
+                self.p.witnesses[w].root
+            ),
+        );
+        d.level = Level::Warn;
+        Some(d)
+    }
+
     /// Rule `proof_reachable` on the gathered graph: roots, reach, judged proof functions, `allow`.
     fn check_proof(&self, ctx: &WorkspaceCtx<'_>, mut graph: Graph<'_>, out: &mut Vec<Diagnostic>) {
         let mut matched = vec![false; self.p.roots.len()];
@@ -2516,7 +2575,7 @@ impl Rule {
             return;
         };
         let intros = if self.p.premise_intros {
-            self.premise_intros(&graph, &premises, out)
+            Self::premise_intros(&graph, &premises, out)
         } else {
             HashMap::new()
         };
@@ -2537,53 +2596,27 @@ impl Rule {
             {
                 continue;
             }
-            if ran[k] {
-                // Production assumes the premises; it never constructs one.
-                if let Some(p) = intros.get(&k) {
-                    out.push(
-                        Diagnostic::at(
-                            &node.file.path,
-                            node.info.line,
-                            node.info.col,
-                            format!(
-                                "{}::{}: introduces premise `{p}` but a root reaches it: the theorem assumes its \
-                                 premises and never constructs one",
-                                node.file.path,
-                                node.qualified()
-                            ),
-                        )
-                        .help("only a non-vacuity witness may build a premise; the root's proof must not call this"),
-                    );
-                }
-                continue;
-            }
             let reached_by: Vec<usize> = (0..by_witness.len())
                 .filter(|&w| by_witness[w][k])
                 .collect();
-            // A premise intro only witness code calls: the derived premise-intro category, printed
-            // at warning level (never failing the run) with its premise.
             if let Some(p) = intros.get(&k)
-                && let Some(&w) = reached_by.first()
-                && intro_callers
-                    .get(&k)
-                    .into_iter()
-                    .flatten()
-                    .filter(|&&c| graph.nodes[c].runs())
-                    .all(|&c| by_witness.iter().any(|r| r[c]))
+                && let Some(d) = self.intro_verdict(
+                    &graph,
+                    k,
+                    p,
+                    ran[k],
+                    &reached_by,
+                    &by_witness,
+                    &intro_callers,
+                )
             {
-                let mut d = Diagnostic::at(
-                    &node.file.path,
-                    node.info.line,
-                    node.info.col,
-                    format!(
-                        "{}::{}: premise intro of `{p}`, reached only from witness `{}` (accepted, not a finding)",
-                        node.file.path,
-                        node.qualified(),
-                        self.p.witnesses[w].root
-                    ),
-                );
-                d.level = Level::Warn;
+                let accepted = d.level == Level::Warn;
                 out.push(d);
+                if accepted {
+                    continue;
+                }
+            }
+            if ran[k] {
                 continue;
             }
             if reached_by
