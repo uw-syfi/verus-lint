@@ -2489,6 +2489,27 @@ impl Rule {
         intros
     }
 
+    /// Rule `proof_reachable`: the premise intros (empty without `premise_intros`) and, when there
+    /// are any, every unreached node's callers.
+    fn intros_and_callers(
+        &self,
+        reach: &mut Reach<'_, '_>,
+        ran: &[bool],
+        premises: &[String],
+        out: &mut Vec<Diagnostic>,
+    ) -> (HashMap<usize, String>, HashMap<usize, Vec<usize>>) {
+        if !self.p.premise_intros {
+            return (HashMap::new(), HashMap::new());
+        }
+        let intros = Self::premise_intros(reach.graph, premises, out);
+        let callers = if intros.is_empty() {
+            HashMap::new()
+        } else {
+            unrun_callers(reach, ran)
+        };
+        (intros, callers)
+    }
+
     /// Rule `proof_reachable` with `premise_intros`: the verdict on node `k`, an intro of premise
     /// `p`. A root reaches it: a finding (the theorem assumes its premises and never constructs
     /// one). Only witness code calls it (a witness reaches it and every caller that runs): the
@@ -2574,16 +2595,7 @@ impl Rule {
         let Some((by_witness, premises)) = self.witness_reach(ctx, &mut reach, out) else {
             return;
         };
-        let intros = if self.p.premise_intros {
-            Self::premise_intros(&graph, &premises, out)
-        } else {
-            HashMap::new()
-        };
-        let intro_callers = if intros.is_empty() {
-            HashMap::new()
-        } else {
-            unrun_callers(&mut reach, &ran)
-        };
+        let (intros, intro_callers) = self.intros_and_callers(&mut reach, &ran, &premises, out);
         let mut used = vec![false; self.p.allow.len()];
         let mut found: Vec<usize> = Vec::new();
         let mut via_witness: HashMap<usize, &str> = HashMap::new();
