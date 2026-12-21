@@ -98,10 +98,12 @@
 //! allow = [{ file = "boot/src/limits.rs", item = "window_region_ok", reason = "boot does not size windows yet" }]
 //! ```
 
+use crate::config::Level;
 use crate::diag::Diagnostic;
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::forbid_type_pattern::name_matches;
+use crate::rules::premise_intro;
 use crate::rules::no_feature_cfg_in_verus::{match_delim, match_open, split_commas, verus_bodies};
 use crate::workspace::{WorkspaceCtx, globset, listed};
 use anyhow::{Result, bail};
@@ -152,6 +154,8 @@ struct Params {
     witnesses: Vec<Witness>,
     #[serde(default)]
     witness_config: Vec<String>,
+    #[serde(default)]
+    premise_intros: bool,
     help: Option<String>,
 }
 
@@ -212,8 +216,13 @@ pub(crate) fn build(id: &str, t: &toml::Table, mode: Mode) -> Result<Box<dyn Ast
         if let Some(w) = p.witnesses.iter().find(|w| w.files.is_empty()) {
             bail!("rule `{id}`: witness `{}` has no `files`", w.root);
         }
-    } else if !p.witnesses.is_empty() || !p.witness_config.is_empty() {
-        bail!("rule `{id}`: `witnesses` and `witness_config` are parameters of `{PROOF_ID}` only");
+        if p.premise_intros && p.witnesses.is_empty() {
+            bail!("rule `{id}`: `premise_intros` needs `witnesses` (the premises are their require_witness rules')");
+        }
+    } else if !p.witnesses.is_empty() || !p.witness_config.is_empty() || p.premise_intros {
+        bail!(
+            "rule `{id}`: `witnesses`, `witness_config` and `premise_intros` are parameters of `{PROOF_ID}` only"
+        );
     }
     let test_callers = globset(&p.test_callers)?;
     let witness_files = p
@@ -2271,9 +2280,10 @@ impl AstRule for Rule {
 
 impl Rule {
     /// Rule `proof_reachable`: the `witness` of every `require_witness` rule instance in the
-    /// `witness_config` TOML files (each a file or a directory of them).
-    fn witness_names(&self, ctx: &WorkspaceCtx<'_>) -> Result<HashSet<String>, String> {
-        let mut out = HashSet::new();
+    /// `witness_config` TOML files (each a file or a directory of them), with the `premises` the
+    /// instance makes it state.
+    fn witness_names(&self, ctx: &WorkspaceCtx<'_>) -> Result<HashMap<String, Vec<String>>, String> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
         for entry in &self.p.witness_config {
             let files = if std::path::Path::new(entry)
                 .extension()
@@ -2307,7 +2317,14 @@ impl Rule {
                     if kind == "require_witness"
                         && let Some(w) = rule.get("witness").and_then(toml::Value::as_str)
                     {
-                        out.insert(w.to_string());
+                        let premises = rule
+                            .get("premises")
+                            .and_then(toml::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(toml::Value::as_str)
+                            .map(str::to_string);
+                        out.entry(w.to_string()).or_default().extend(premises);
                     }
                 }
             }
@@ -2316,13 +2333,14 @@ impl Rule {
     }
 
     /// Rule `proof_reachable`: which nodes each witness reaches, after checking each witness root
-    /// names a function that a `require_witness` rule requires (`None`: `witness_config` unreadable).
+    /// names a function that a `require_witness` rule requires, and the premises those rules make
+    /// the witness roots state (`None`: `witness_config` unreadable).
     fn witness_reach(
         &self,
         ctx: &WorkspaceCtx<'_>,
         reach: &mut Reach<'_, '_>,
         out: &mut Vec<Diagnostic>,
-    ) -> Option<Vec<Vec<bool>>> {
+    ) -> Option<(Vec<Vec<bool>>, Vec<String>)> {
         let graph = reach.graph;
         let witness_names = match self.witness_names(ctx) {
             Ok(n) => n,
@@ -2333,6 +2351,7 @@ impl Rule {
         };
         // Each witness's reach: a lemma of the witness's own files that it reaches builds the toy.
         let mut by_witness: Vec<Vec<bool>> = Vec::new();
+        let mut premises: Vec<String> = Vec::new();
         for w in &self.p.witnesses {
             let starts: Vec<usize> = (0..graph.nodes.len())
                 .filter(|&k| graph.nodes[k].runs() && graph.nodes[k].named_by_root(&w.root))
@@ -2345,7 +2364,9 @@ impl Rule {
             }
             for &k in &starts {
                 let name = graph.nodes[k].info.name.as_str();
-                if !witness_names.contains(name) {
+                if let Some(ps) = witness_names.get(name) {
+                    premises.extend(ps.iter().filter(|p| !premises.contains(p)).cloned().collect::<Vec<_>>());
+                } else {
                     out.push(
                         Diagnostic::at(
                             &graph.nodes[k].file.path,
@@ -2363,7 +2384,66 @@ impl Rule {
             }
             by_witness.push(reach.run_from(&starts));
         }
-        Some(by_witness)
+        Some((by_witness, premises))
+    }
+
+    /// Rule `proof_reachable` with `premise_intros`: the premise registry (the witness roots'
+    /// `require_witness` premises, closed under top-level conjuncts; a listed premise that names no
+    /// spec function with a body is a finding) and the premise each judged proof function
+    /// introduces (module `premise_intro`).
+    fn premise_intros(&self, graph: &Graph<'_>, seeds: &[String], out: &mut Vec<Diagnostic>) -> HashMap<usize, String> {
+        let mut specs: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (k, node) in graph.nodes.iter().enumerate() {
+            if node.shipped() && node.info.mode == FnMode::Spec && node.info.has_body {
+                specs.entry(node.info.name.as_str()).or_default().push(k);
+            }
+        }
+        let mut registry: HashSet<String> = HashSet::new();
+        let mut todo: Vec<String> = Vec::new();
+        for seed in seeds {
+            if specs.contains_key(seed.as_str()) {
+                todo.push(seed.clone());
+            } else {
+                out.push(
+                    Diagnostic::workspace(format!(
+                        "rule `{PROOF_ID}`: premise `{seed}` of a witness's `require_witness` rule names no spec \
+                         function with a body"
+                    ))
+                    .help("fix the rule's `premises` entry or the spec function's name"),
+                );
+            }
+        }
+        while let Some(name) = todo.pop() {
+            if !registry.insert(name.clone()) {
+                continue;
+            }
+            for &k in specs.get(name.as_str()).into_iter().flatten() {
+                let node = &graph.nodes[k];
+                let Some((open, close)) = node.info.body_span else {
+                    continue;
+                };
+                for c in premise_intro::conjunct_calls(node.file.tokens_between(open, close)) {
+                    if specs.contains_key(c) && !registry.contains(c) {
+                        todo.push(c.to_string());
+                    }
+                }
+            }
+        }
+        let mut own: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for node in graph.nodes.iter().filter(|n| n.shipped() && n.info.mode == FnMode::Spec && n.info.has_body) {
+            own.entry(node.file.path.as_str()).or_default().insert(node.info.name.as_str());
+        }
+        let none = HashSet::new();
+        let mut intros = HashMap::new();
+        for (k, node) in graph.nodes.iter().enumerate() {
+            if node.runs() && node.info.mode == FnMode::Proof && node.impl_trait().is_none() {
+                let specs_here = own.get(node.file.path.as_str()).unwrap_or(&none);
+                if let Some(p) = premise_intro::intro_premise(node.info, &registry, specs_here) {
+                    intros.insert(k, p.to_string());
+                }
+            }
+        }
+        intros
     }
 
     /// Rule `proof_reachable` on the gathered graph: roots, reach, judged proof functions, `allow`.
@@ -2387,8 +2467,18 @@ impl Rule {
         }
         let mut reach = Reach::new(&graph);
         let ran = reach.run();
-        let Some(by_witness) = self.witness_reach(ctx, &mut reach, out) else {
+        let Some((by_witness, premises)) = self.witness_reach(ctx, &mut reach, out) else {
             return;
+        };
+        let intros = if self.p.premise_intros {
+            self.premise_intros(&graph, &premises, out)
+        } else {
+            HashMap::new()
+        };
+        let intro_callers = if intros.is_empty() {
+            HashMap::new()
+        } else {
+            unrun_callers(&mut reach, &ran)
         };
         let mut used = vec![false; self.p.allow.len()];
         let mut found: Vec<usize> = Vec::new();
@@ -2398,14 +2488,59 @@ impl Rule {
             if !node.runs()
                 || node.info.mode != FnMode::Proof
                 || node.impl_trait().is_some()
-                || ran[k]
                 || !ctx.in_scope(node.file)
             {
+                continue;
+            }
+            if ran[k] {
+                // Production assumes the premises; it never constructs one.
+                if let Some(p) = intros.get(&k) {
+                    out.push(
+                        Diagnostic::at(
+                            &node.file.path,
+                            node.info.line,
+                            node.info.col,
+                            format!(
+                                "{}::{}: introduces premise `{p}` but a root reaches it: the theorem assumes its \
+                                 premises and never constructs one",
+                                node.file.path,
+                                node.qualified()
+                            ),
+                        )
+                        .help("only a non-vacuity witness may build a premise; the root's proof must not call this"),
+                    );
+                }
                 continue;
             }
             let reached_by: Vec<usize> = (0..by_witness.len())
                 .filter(|&w| by_witness[w][k])
                 .collect();
+            // A premise intro only witness code calls: the derived premise-intro category, printed
+            // at warning level (never failing the run) with its premise.
+            if let Some(p) = intros.get(&k)
+                && let Some(&w) = reached_by.first()
+                && intro_callers
+                    .get(&k)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&c| graph.nodes[c].runs())
+                    .all(|&c| by_witness.iter().any(|r| r[c]))
+            {
+                let mut d = Diagnostic::at(
+                    &node.file.path,
+                    node.info.line,
+                    node.info.col,
+                    format!(
+                        "{}::{}: premise intro of `{p}`, reached only from witness `{}` (accepted, not a finding)",
+                        node.file.path,
+                        node.qualified(),
+                        self.p.witnesses[w].root
+                    ),
+                );
+                d.level = Level::Warn;
+                out.push(d);
+                continue;
+            }
             if reached_by
                 .iter()
                 .any(|&w| self.witness_files[w].is_match(&node.file.path))

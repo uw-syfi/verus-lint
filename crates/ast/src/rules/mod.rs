@@ -47,6 +47,7 @@ pub mod restricted_constructors;
 pub mod scoped_calls;
 pub mod single_home_newtype;
 pub mod spec_readability;
+pub(crate) mod premise_intro;
 mod tautology;
 pub mod tcb_boundary;
 pub mod type_invariant_construction;

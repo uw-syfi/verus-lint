@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.54
+
+- `proof_reachable`: `premise_intros = true` (needs `witnesses`) derives the premise-intro category instead of
+  hand-listed `allow` entries. A lemma whose only job is to build one of the theorem's open premises for the
+  non-vacuity witness is accepted when its `ensures` is `P(params)` or `A ==> P(params)`, `P` is a premise (a
+  witness root's `require_witness` `premises`, closed under top-level conjuncts) defined in the lemma's own file, the
+  arguments are exactly the lemma's parameters, `A` names no premise, no root reaches it and every caller is
+  witness-reached. Accepted intros print at warning level with their premise. An intro a root reaches is a finding
+  (the theorem assumes premises, never constructs them), and so is a listed premise that names no spec function.
+- The runner caps a finding's level at its instance's level instead of overwriting it, so a rule can print a
+  warning-level line from a deny instance.
+
 ## 0.8.53
 
 - `doc_link_targets` judges two more docs rustdoc renders: the doc of a public `broadcast group` (Verus's erasure

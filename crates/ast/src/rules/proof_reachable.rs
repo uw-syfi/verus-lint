@@ -28,6 +28,18 @@
 //!   only from witness `root`": the witness shows the premises can hold, not that the theorem uses
 //!   the lemma. Each witness root must name a function that is the `witness` of a
 //!   `require_witness` instance in `witness_config`; otherwise that is a finding.
+//! * `premise_intros` (default false; needs `witnesses`): the derived premise-intro category. The
+//!   premises are the `premises` of the `require_witness` instances whose `witness` is a witness
+//!   root, closed under top-level conjuncts (a premise's body split at top-level `&&&`/`&&`; each
+//!   piece that is exactly one call to a spec function with a body is a premise too). A listed
+//!   premise that names no spec function with a body is a finding. A proof function introduces
+//!   premise `P` when its `ensures` is `P(params)` or `A ==> P(params)` with `P` defined in its own
+//!   file, the arguments exactly its parameters (bare, all, in order; a turbofish, when written,
+//!   exactly its type parameters) and `A` naming no premise (that would be an elimination). An
+//!   intro that no root reaches, that a witness reaches, and whose every caller a witness reaches
+//!   is accepted: it is printed at warning level with its premise and is never a finding (an
+//!   `allow` entry for it is stale). An intro a root reaches is a finding: the theorem assumes its
+//!   premises and never constructs one.
 //! * `allow`: `[{ file, item, reason }]`, the per-function baseline, as in
 //!   `planted_controls_reached`: an entry that keeps out no finding is itself a finding, so an
 //!   entry goes once its lemma is reached or deleted. `sites` is not a parameter here.
@@ -304,6 +316,118 @@ mod tests {
         );
     }
 
+    /// The premise registry's spec functions and their lemmas, one file (an intro sits with its premise).
+    const PREMISES: &str = "pub closed spec fn served(a: nat, b: nat) -> bool {\n    &&& part_a(a)\n    &&& gen_part::<nat>(b)\n}\n\
+        pub closed spec fn part_a(a: nat) -> bool { a > 0 }\n\
+        pub closed spec fn gen_part<T>(b: nat) -> bool { b > 0 }\n\
+        pub open spec fn other(a: nat) -> bool { a > 1 }\n\
+        pub proof fn lemma_served_intro(a: nat, b: nat)\n    ensures\n        part_a(a) && gen_part::<nat>(b) ==> served(a, b),\n{\n}\n\
+        pub proof fn lemma_part_a_intro(a: nat)\n    ensures\n        a > 0 ==> part_a(a),\n{\n}\n\
+        pub proof fn lemma_gen_intro<T>(b: nat)\n    ensures\n        b > 0 ==> gen_part::<T>(b),\n{\n}\n\
+        pub proof fn lemma_gen_swapped<T, U>(b: nat)\n    ensures\n        b > 0 ==> gen_part::<U>(b),\n{\n}\n\
+        pub proof fn lemma_other_intro(a: nat)\n    ensures\n        a > 1 ==> other(a),\n{\n}\n\
+        pub proof fn lemma_extra_input(a: nat, b: nat)\n    ensures\n        b > 0 && a > 0 ==> part_a(a),\n{\n}\n\
+        pub proof fn lemma_part_a_of_served(a: nat)\n    ensures\n        served(a, a) ==> part_a(a),\n{\n}\n\
+        pub proof fn lemma_part_a_at_one()\n    ensures\n        part_a(1),\n{\n}";
+    const PWCFG: &str = "[ast.rules.w]\nkind = \"require_witness\"\ntheorem = \"top_theorem\"\nwitness = \"toy_witness\"\n\
+        premises = [\"served\"]\n";
+    const ALL_CALLS: &str = "lemma_served_intro(1, 2); lemma_part_a_intro(1); lemma_gen_intro::<nat>(2); \
+        lemma_gen_swapped::<nat, int>(2); lemma_other_intro(2); lemma_extra_input(1, 2); lemma_part_a_of_served(1); \
+        lemma_part_a_at_one();";
+
+    fn pcfg(on: bool) -> String {
+        format!("{}premise_intros = {on}\n", wcfg("toy_witness"))
+    }
+
+    /// Findings with their level word.
+    fn run_levels(files: &[(&str, &str)], cfg: &str) -> Vec<String> {
+        check_snippet("proof_reachable", cfg, files)
+            .unwrap()
+            .into_iter()
+            .map(|d| format!("{} {}", d.level.word(), d.message))
+            .collect()
+    }
+
+    fn premise_files(thm: &str, wit: &str, extra: &str) -> Vec<(String, String)> {
+        vec![
+            (THM.to_string(), t(thm)),
+            (WIT.to_string(), t(wit)),
+            (LIB.to_string(), v(&format!("{PREMISES}\n{extra}"))),
+            ("lint.d/w.toml".to_string(), PWCFG.to_string()),
+        ]
+    }
+
+    fn run_premises(files: &[(String, String)], cfg: &str) -> Vec<String> {
+        let f: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        run_levels(&f, cfg)
+    }
+
+    fn one<'d>(d: &'d [String], item: &str) -> &'d str {
+        let hits: Vec<&String> = d.iter().filter(|x| x.contains(&format!("::{item}: "))).collect();
+        assert_eq!(hits.len(), 1, "{item}: {d:#?}");
+        hits[0]
+    }
+
+    #[test]
+    fn premise_intros_only_the_witness_calls_are_accepted_and_printed() {
+        let files = premise_files("pub proof fn top_theorem() {}", &format!("pub proof fn toy_witness() {{ {ALL_CALLS} }}"), "");
+        let d = run_premises(&files, &pcfg(true));
+        // Accepted, at warning level, with the premise: an intro of the listed premise and of its conjuncts.
+        for (item, premise) in [("lemma_served_intro", "served"), ("lemma_part_a_intro", "part_a"), ("lemma_gen_intro", "gen_part")] {
+            let x = one(&d, item);
+            assert!(
+                x.starts_with("warning ") && x.contains(&format!("premise intro of `{premise}`, reached only from witness `toy_witness`")),
+                "{x}"
+            );
+        }
+        // Still findings: a non-premise lemma, an extra input, an elimination, swapped type arguments, a
+        // conclusion at a constant.
+        for item in ["lemma_other_intro", "lemma_extra_input", "lemma_part_a_of_served", "lemma_gen_swapped", "lemma_part_a_at_one"] {
+            let x = one(&d, item);
+            assert!(x.starts_with("error ") && x.contains("reached only from witness `toy_witness`"), "{x}");
+        }
+        assert_eq!(d.len(), 8, "{d:#?}");
+        // Off by default: every one is a finding.
+        let d = run_premises(&files, &pcfg(false));
+        assert!(d.len() == 8 && d.iter().all(|x| x.starts_with("error ")), "{d:#?}");
+    }
+
+    #[test]
+    fn a_premise_intro_a_root_reaches_is_refused() {
+        let files = premise_files("pub proof fn top_theorem() { lemma_part_a_intro(1); }", &format!("pub proof fn toy_witness() {{ {ALL_CALLS} }}"), "");
+        let d = run_premises(&files, &pcfg(true));
+        let x = one(&d, "lemma_part_a_intro");
+        assert!(x.starts_with("error ") && x.contains("introduces premise `part_a` but a root reaches it"), "{x}");
+        // A lemma a root reaches that is no intro passes as before.
+        let files = premise_files("pub proof fn top_theorem() { lemma_other_intro(1); }", &format!("pub proof fn toy_witness() {{ {ALL_CALLS} }}"), "");
+        let d = run_premises(&files, &pcfg(true));
+        assert!(!d.iter().any(|x| x.contains("::lemma_other_intro: ")), "{d:#?}");
+    }
+
+    #[test]
+    fn an_intro_an_orphan_also_calls_is_not_accepted() {
+        let files = premise_files(
+            "pub proof fn top_theorem() {}",
+            &format!("pub proof fn toy_witness() {{ {ALL_CALLS} }}"),
+            "pub proof fn lemma_orphan() { lemma_served_intro(3, 4); }",
+        );
+        let d = run_premises(&files, &pcfg(true));
+        let x = one(&d, "lemma_served_intro");
+        assert!(x.starts_with("error ") && x.contains("reached only from witness"), "{x}");
+        assert!(one(&d, "lemma_orphan").contains("nothing calls it"), "{d:#?}");
+    }
+
+    #[test]
+    fn a_premise_naming_no_spec_function_is_refused() {
+        let mut files = premise_files("pub proof fn top_theorem() {}", "pub proof fn toy_witness() {}", "");
+        files[3].1 = PWCFG.replace("[\"served\"]", "[\"served_gone\"]");
+        let d = run_premises(&files, &pcfg(true));
+        assert!(
+            d.iter().any(|x| x.starts_with("error ") && x.contains("premise `served_gone` of a witness's `require_witness` rule names no spec function")),
+            "{d:#?}"
+        );
+    }
+
     #[test]
     fn bad_configs_are_refused() {
         for (cfg, why) in [
@@ -324,6 +448,7 @@ mod tests {
                 "roots = [\"t\"]\nwitness_config = [\"d\"]\nwitnesses = [{ root = \"w\", files = [] }]\n",
                 "has no `files`",
             ),
+            ("roots = [\"t\"]\npremise_intros = true\n", "`premise_intros` needs `witnesses`"),
         ] {
             let e = check_snippet("proof_reachable", cfg, &[(THM, "")]).unwrap_err();
             assert!(format!("{e:#}").contains(why), "{cfg}: {e:#}");
