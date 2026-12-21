@@ -7,6 +7,9 @@
   enum. A link there to a `spec fn` or `proof fn` broke `cargo doc` with nothing caught before it ran: a group's doc
   linking the closed spec fn it describes, and a variant's doc linking the spec fn its refusal checks. A `pub(crate)`
   or `cfg(verus_keep_ghost)` group, a private enum's variants and a variant's fields are still not judged.
+- `doc_link_targets`'s ghost verdict no longer gives way to a plain function of the same name that the link cannot
+  reach: a function not declared `pub` counts only in its own crate. A private `fn args_of` in two other crates hid
+  a broken link to the spec fn `args_of`. A `pub` function anywhere, and every other plain definition, still count.
 
 ## 0.8.52
 

@@ -17,8 +17,9 @@
 //! `super` or `Self`; a target that is not a path (a URL, prose) is skipped, and so is a path
 //! whose first segment is in `external_roots`. With `name` its last segment:
 //!
-//! * **ghost**: `name` has a `spec fn` or `proof fn` definition in the workspace and no plain one (a
-//!   plain `fn`, a `struct`, `enum`, `union`, `trait`, `type`, `const`, `static`, `mod`, a
+//! * **ghost**: `name` has a `spec fn` or `proof fn` definition in the workspace and no plain one
+//!   the link may resolve to (a `pub` plain `fn` anywhere, or a non-`pub` one in the linking crate; a
+//!   `struct`, `enum`, `union`, `trait`, `type`, `const`, `static`, `mod`, a
 //!   `macro_rules!`, a named field, an enum variant, or a `use .. as name`); or, for `Owner::name`,
 //!   every function `name` of an `impl` of `Owner` is ghost (or `name` is a ghost item of trait
 //!   `Owner`, the only trait or type of that name) and no plain function, field or variant `name`
@@ -331,8 +332,12 @@ const PRELUDE: &str = "\
 /// What the workspace defines, by name.
 #[derive(Default)]
 struct Defs {
-    /// Names with a plain definition rustdoc sees.
+    /// Names with a plain definition rustdoc sees from any crate (every plain definition but a
+    /// function not declared `pub`).
     plain: BTreeSet<String>,
+    /// Names of plain functions not declared `pub`, with the crates that define them: such a
+    /// function is in scope only inside its own crate, so it never resolves another crate's link.
+    crate_plain: BTreeMap<String, BTreeSet<usize>>,
     /// Names with a `spec fn` or `proof fn` definition.
     ghost: BTreeSet<String>,
     /// Names with a definition under features `cargo doc` leaves off, with one such feature.
@@ -353,6 +358,15 @@ struct Defs {
 }
 
 impl Defs {
+    /// Does `name` have a plain definition a link in crate `krate` may resolve to (`None`: any)?
+    fn plain_in(&self, name: &str, krate: Option<usize>) -> bool {
+        self.plain.contains(name)
+            || self
+                .crate_plain
+                .get(name)
+                .is_some_and(|cs| krate.is_none_or(|k| cs.contains(&k)))
+    }
+
     /// Record one definition of `name` at `line`: plain or ghost, unless the line is gated off.
     fn def(&mut self, name: &str, ghost: bool, off: Option<&str>) {
         if let Some(feat) = off {
@@ -371,7 +385,15 @@ impl Defs {
         for func in &f.fns {
             let ghost = func.mode != FnMode::Exec;
             let o = off(func.line);
-            self.def(&func.name, ghost, o.as_deref());
+            match f.crate_index {
+                Some(c) if !ghost && !func.public && o.is_none() => {
+                    self.crate_plain
+                        .entry(func.name.clone())
+                        .or_default()
+                        .insert(c);
+                }
+                _ => self.def(&func.name, ghost, o.as_deref()),
+            }
             if o.is_some() {
                 continue;
             }
@@ -817,13 +839,15 @@ impl<'a> Gate<'a> {
 
 impl Rule {
     /// Why the link with these segments is broken, if the rule is sure it is. `open_glob`: the
-    /// linking file imports a glob whose names the rule cannot list.
+    /// linking file imports a glob whose names the rule cannot list. `krate`: the linking file's
+    /// crate (a function not declared `pub` in another crate is never in scope there).
     fn fault(
         &self,
         segs: &[String],
         defs: &Defs,
         crates: &BTreeSet<String>,
         open_glob: bool,
+        krate: Option<usize>,
     ) -> Option<String> {
         let explicit_local = matches!(segs[0].as_str(), "crate" | "self" | "super" | "Self");
         let single = segs.len() == 1;
@@ -851,14 +875,14 @@ impl Rule {
                      erases: the link is broken there"
                 ));
             }
-            if !defs.plain.contains(owner)
+            if !defs.plain_in(owner, krate)
                 && !defs.ghost.contains(owner)
                 && let Some(feat) = defs.gated.get(owner)
             {
                 return Some(gated_msg(owner, feat));
             }
         }
-        if defs.plain.contains(name) {
+        if defs.plain_in(name, krate) {
             return None;
         }
         if defs.ghost.contains(name) {
@@ -954,7 +978,7 @@ impl AstRule for Rule {
                 let Some(segs) = segments(&link.target) else {
                     continue;
                 };
-                let fault = self.fault(&segs, &defs, &crates, open_glob).or_else(|| {
+                let fault = self.fault(&segs, &defs, &crates, open_glob, f.crate_index).or_else(|| {
                     let private = Private {
                         file: f,
                         dir: &c.dir,
@@ -1664,6 +1688,22 @@ mod tests {
                    /// [`args_of`]\npub(crate) broadcast group group_b {\n    lemma_a,\n}\n\
                    /// [`args_of`]\n#[cfg(verus_keep_ghost)]\npub broadcast group group_c {\n    lemma_a,\n}\n}\n";
         assert_eq!(one(src), [8]);
+    }
+
+    #[test]
+    fn a_non_pub_plain_fn_of_another_crate_does_not_hide_a_ghost_link() {
+        // A plain fn not declared `pub` is in scope only in its own crate: another crate's private
+        // or `pub(crate)` `args_of` leaves crate a's link to its spec fn broken; a `pub` one
+        // anywhere, or a private one in crate a itself, may be what the link means (passes).
+        let a = "verus! {\npub closed spec fn args_of() -> int { 0 }\npub broadcast proof fn lemma_a()\n    \
+                 ensures args_of() == 0,\n{\n}\n/// [`args_of`]\npub broadcast group group_a {\n    lemma_a,\n}\n}\n";
+        let at = |other: &str| found(&[("a/src/lib.rs", a), ("b/src/lib.rs", other)]);
+        let hit = vec![("a/src/lib.rs".to_string(), 7)];
+        assert_eq!(at("fn args_of() {}\npub(crate) fn g() { args_of() }\n"), hit);
+        assert_eq!(at("pub(crate) fn args_of() {}\n"), hit);
+        assert_eq!(at("pub fn args_of() {}\n"), NONE);
+        let own = format!("{a}fn args_of_x() {{}}\nmod m {{ fn args_of() {{}} }}\n");
+        assert_eq!(found(&[("a/src/lib.rs", own.as_str())]), NONE);
     }
 
     #[test]
