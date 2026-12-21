@@ -276,13 +276,19 @@ fn not_direct(toks: &[Tok], (open, close): (usize, usize), i: usize) -> Option<&
         }
     }
     if stack.contains(&"{") {
-        return Some("inside a nested block (a loop, `if`, `match` arm, closure body or inner `fn`)");
+        return Some(
+            "inside a nested block (a loop, `if`, `match` arm, closure body or inner `fn`)",
+        );
     }
     let stmt = &toks[start..i];
     if stmt.iter().any(|t| t.is_punct("|")) {
         return Some("inside a closure");
     }
-    if stmt.iter().any(|t| ["loop", "while", "for", "async"].iter().any(|k| t.is_ident(k))) {
+    if stmt.iter().any(|t| {
+        ["loop", "while", "for", "async"]
+            .iter()
+            .any(|k| t.is_ident(k))
+    }) {
         return Some("inside a loop or an async block");
     }
     None
@@ -294,7 +300,13 @@ fn once_in_main(f: &ParsedFile, c: &Ctor, out: &mut Vec<Diagnostic>) {
     let help = "a once-per-process mint is called exactly once, directly in the body of `fn main`";
     let Some(&first) = hs.first() else {
         out.push(
-            Diagnostic::at(&f.path, 1, 1, format!("authorized call site of `{}` never calls it", c.name)).help(help),
+            Diagnostic::at(
+                &f.path,
+                1,
+                1,
+                format!("authorized call site of `{}` never calls it", c.name),
+            )
+            .help(help),
         );
         return;
     };
@@ -305,30 +317,42 @@ fn once_in_main(f: &ParsedFile, c: &Ctor, out: &mut Vec<Diagnostic>) {
                 &f.path,
                 t.line,
                 t.col,
-                format!("`{}` called {} times in this file; it is called once", c.name, hs.len()),
+                format!(
+                    "`{}` called {} times in this file; it is called once",
+                    c.name,
+                    hs.len()
+                ),
             )
             .help(help),
         );
     }
     let t = &f.tokens[first];
-    if !f.tokens.get(first + 1).is_some_and(|n| n.kind == TokKind::Open && n.text == "(") {
+    if !f
+        .tokens
+        .get(first + 1)
+        .is_some_and(|n| n.kind == TokKind::Open && n.text == "(")
+    {
         out.push(
             Diagnostic::at(
                 &f.path,
                 t.line,
                 t.col,
-                format!("`{}` named without a call: a function value can be called many times", c.name),
+                format!(
+                    "`{}` named without a call: a function value can be called many times",
+                    c.name
+                ),
             )
             .help(help),
         );
         return;
     }
-    let why = match main_body(&f.tokens) {
-        None => Some("in a file with no `fn main`"),
-        Some(body) => not_direct(&f.tokens, body, first),
-    };
+    let why = main_body(&f.tokens).map_or(Some("in a file with no `fn main`"), |body| {
+        not_direct(&f.tokens, body, first)
+    });
     if let Some(why) = why {
-        out.push(Diagnostic::at(&f.path, t.line, t.col, format!("`{}` called {why}", c.name)).help(help));
+        out.push(
+            Diagnostic::at(&f.path, t.line, t.col, format!("`{}` called {why}", c.name)).help(help),
+        );
     }
 }
 
@@ -546,7 +570,14 @@ mod tests {
         check_snippet("restricted_constructors", cfg, &all)
             .unwrap()
             .iter()
-            .map(|d| format!("{}:{} {}", d.file.as_deref().unwrap_or("-"), d.line, d.message))
+            .map(|d| {
+                format!(
+                    "{}:{} {}",
+                    d.file.as_deref().unwrap_or("-"),
+                    d.line,
+                    d.message
+                )
+            })
             .collect()
     }
 
@@ -559,7 +590,10 @@ mod tests {
         let d = run_once(&[("bin/main.rs", main), OTHER_OK]);
         assert!(d.is_empty(), "{d:#?}");
         // An argument position is direct too: evaluated once.
-        let d = run_once(&[("bin/main.rs", "fn main() { serve(&mut Admitted::new()); }"), OTHER_OK]);
+        let d = run_once(&[
+            ("bin/main.rs", "fn main() { serve(&mut Admitted::new()); }"),
+            OTHER_OK,
+        ]);
         assert!(d.is_empty(), "{d:#?}");
     }
 
@@ -568,9 +602,14 @@ mod tests {
     fn once_in_main_refuses_a_second_call() {
         let main = "fn main() {\n    let a = Admitted::new();\n    let b = Admitted::new();\n}\n";
         let d = run_once(&[("bin/main.rs", main), OTHER_OK]);
-        assert_eq!(d, ["bin/main.rs:3 `Admitted::new` called 2 times in this file; it is called once"], "{d:#?}");
+        assert_eq!(
+            d,
+            ["bin/main.rs:3 `Admitted::new` called 2 times in this file; it is called once"],
+            "{d:#?}"
+        );
         // A second call in another function of the file counts too.
-        let main = "fn main() { let a = Admitted::new(); }\nfn again() { let b = Admitted::new(); }\n";
+        let main =
+            "fn main() { let a = Admitted::new(); }\nfn again() { let b = Admitted::new(); }\n";
         let d = run_once(&[("bin/main.rs", main), OTHER_OK]);
         assert_eq!(d.len(), 1, "{d:#?}");
     }
@@ -589,18 +628,36 @@ mod tests {
             let main = format!("fn main() {{\n    {body}\n}}\n");
             let d = run_once(&[("bin/main.rs", &main), OTHER_OK]);
             assert_eq!(d.len(), 1, "{body}: {d:#?}");
-            assert!(d[0].starts_with("bin/main.rs:2 `Admitted::new` called inside"), "{body}: {d:#?}");
+            assert!(
+                d[0].starts_with("bin/main.rs:2 `Admitted::new` called inside"),
+                "{body}: {d:#?}"
+            );
         }
     }
 
     #[test]
     fn once_in_main_refuses_other_placements() {
         let cases = [
-            ("fn main() { if x { let a = Admitted::new(); } }", "inside a nested block"),
-            ("fn main() { helper(); }\nfn helper() { let a = Admitted::new(); }", "outside the body of `fn main`"),
-            ("fn main() { fn inner() { let a = Admitted::new(); } }", "inside a nested block"),
-            ("fn start() { let a = Admitted::new(); }", "in a file with no `fn main`"),
-            ("fn main() { let v: Vec<_> = std::iter::repeat_with(Admitted::new).take(2).collect(); }", "named without a call"),
+            (
+                "fn main() { if x { let a = Admitted::new(); } }",
+                "inside a nested block",
+            ),
+            (
+                "fn main() { helper(); }\nfn helper() { let a = Admitted::new(); }",
+                "outside the body of `fn main`",
+            ),
+            (
+                "fn main() { fn inner() { let a = Admitted::new(); } }",
+                "inside a nested block",
+            ),
+            (
+                "fn start() { let a = Admitted::new(); }",
+                "in a file with no `fn main`",
+            ),
+            (
+                "fn main() { let v: Vec<_> = std::iter::repeat_with(Admitted::new).take(2).collect(); }",
+                "named without a call",
+            ),
             ("fn main() { }", "never calls it"),
         ];
         for (src, why) in cases {
@@ -618,7 +675,11 @@ mod tests {
             OTHER_OK,
             ("bin/third.rs", "fn main() { let a = Admitted::new(); }"),
         ]);
-        assert_eq!(d, ["bin/third.rs:1 `Admitted::new` called outside its authorized call sites"], "{d:#?}");
+        assert_eq!(
+            d,
+            ["bin/third.rs:1 `Admitted::new` called outside its authorized call sites"],
+            "{d:#?}"
+        );
     }
 
     #[test]
