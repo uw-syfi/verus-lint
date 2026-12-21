@@ -978,7 +978,8 @@ impl AstRule for Rule {
                 let Some(segs) = segments(&link.target) else {
                     continue;
                 };
-                let fault = self.fault(&segs, &defs, &crates, open_glob, f.crate_index).or_else(|| {
+                let k = f.crate_index;
+                let fault = self.fault(&segs, &defs, &crates, open_glob, k).or_else(|| {
                     let private = Private {
                         file: f,
                         dir: &c.dir,
@@ -1699,7 +1700,10 @@ mod tests {
                  ensures args_of() == 0,\n{\n}\n/// [`args_of`]\npub broadcast group group_a {\n    lemma_a,\n}\n}\n";
         let at = |other: &str| found(&[("a/src/lib.rs", a), ("b/src/lib.rs", other)]);
         let hit = vec![("a/src/lib.rs".to_string(), 7)];
-        assert_eq!(at("fn args_of() {}\npub(crate) fn g() { args_of() }\n"), hit);
+        assert_eq!(
+            at("fn args_of() {}\npub(crate) fn g() { args_of() }\n"),
+            hit
+        );
         assert_eq!(at("pub(crate) fn args_of() {}\n"), hit);
         assert_eq!(at("pub fn args_of() {}\n"), NONE);
         let own = format!("{a}fn args_of_x() {{}}\nmod m {{ fn args_of() {{}} }}\n");
