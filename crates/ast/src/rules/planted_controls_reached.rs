@@ -2640,35 +2640,7 @@ impl Rule {
             found.push(k);
         }
         found.sort_by_key(|&k| (&graph.nodes[k].file.path, graph.nodes[k].info.line));
-        if !found.is_empty() {
-            let callers = unrun_callers(&mut reach, &ran);
-            let help = self.p.help.clone().unwrap_or_else(|| {
-                "call the lemma from a proof the roots reach, or delete it; until then list it in `allow` \
-                 with a reason"
-                    .to_string()
-            });
-            let roots = self.p.roots.join("`, `");
-            for &k in &found {
-                let node = &graph.nodes[k];
-                out.push(
-                    Diagnostic::at(
-                        &node.file.path,
-                        node.info.line,
-                        node.info.col,
-                        format!(
-                            "{}::{}: proof function is reached from no root (`{roots}`): {}",
-                            node.file.path,
-                            node.qualified(),
-                            via_witness.get(&k).map_or_else(
-                                || unrun_why(&graph, &callers, k, "no root reaches"),
-                                |w| format!("reached only from witness `{w}`")
-                            )
-                        ),
-                    )
-                    .help(help.clone()),
-                );
-            }
-        }
+        self.report_proof(&mut reach, &ran, &found, &via_witness, out);
         for (a, _) in self.p.allow.iter().zip(&used).filter(|(_, u)| !**u) {
             out.push(
                 Diagnostic::at(
@@ -2678,6 +2650,49 @@ impl Rule {
                     format!("allow entry `{}` keeps out no finding", a.item),
                 )
                 .help("remove the entry: a root reaches the function now, or it is gone"),
+            );
+        }
+    }
+
+    /// Rule `proof_reachable`: one finding per unreached judged proof function, naming the witness
+    /// that alone reaches it or why no root does.
+    fn report_proof(
+        &self,
+        reach: &mut Reach<'_, '_>,
+        ran: &[bool],
+        found: &[usize],
+        via_witness: &HashMap<usize, &str>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if found.is_empty() {
+            return;
+        }
+        let graph = reach.graph;
+        let callers = unrun_callers(reach, ran);
+        let help = self.p.help.clone().unwrap_or_else(|| {
+            "call the lemma from a proof the roots reach, or delete it; until then list it in `allow` \
+             with a reason"
+                .to_string()
+        });
+        let roots = self.p.roots.join("`, `");
+        for &k in found {
+            let node = &graph.nodes[k];
+            out.push(
+                Diagnostic::at(
+                    &node.file.path,
+                    node.info.line,
+                    node.info.col,
+                    format!(
+                        "{}::{}: proof function is reached from no root (`{roots}`): {}",
+                        node.file.path,
+                        node.qualified(),
+                        via_witness.get(&k).map_or_else(
+                            || unrun_why(graph, &callers, k, "no root reaches"),
+                            |w| format!("reached only from witness `{w}`")
+                        )
+                    ),
+                )
+                .help(help.clone()),
             );
         }
     }
