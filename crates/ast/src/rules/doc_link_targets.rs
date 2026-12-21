@@ -10,8 +10,9 @@
 //! A link is a `[`path`]` (a code span in brackets, not followed by `(`, `[` or `:`), the target of
 //! `[text](path)`, or the target of a reference definition `[label]: path`, in a `///` or `//!`
 //! comment outside fenced or indented code and outside test code, on a doc rustdoc renders: the
-//! file's inner doc, or the outer doc of a public item, a public field of a public struct, or an
-//! impl of a public type or trait. The target loses its
+//! file's inner doc, or the outer doc of a public item (a `broadcast group` too: erasure keeps a
+//! stub of it), a variant of a public enum, a public field of a public struct, or an impl of a
+//! public type or trait. The target loses its
 //! disambiguator (`fn@`), a trailing `()` or `!`, generic arguments and a leading `crate`, `self`,
 //! `super` or `Self`; a target that is not a path (a URL, prose) is skipped, and so is a path
 //! whose first segment is in `external_roots`. With `name` its last segment:
@@ -1333,8 +1334,9 @@ fn inherent_self(toks: &[Tok], line: u32) -> Option<String> {
 
 /// Does plain `cargo doc` see the doc comment holding `line`: an inner (`//!`) doc of the file, or
 /// the outer doc of a public item that survives erasure (not a `spec fn` or `proof fn`, not gated
-/// on `cfg(verus_keep_ghost)` or on features that are off), of a public field of a public struct,
-/// or of an impl of a public type or trait. Docs of variants and other places are not judged.
+/// on `cfg(verus_keep_ghost)` or on features that are off), of a public `broadcast group` (erasure
+/// keeps a stub of it), of a variant of a public enum, of a public field of a public struct, or of
+/// an impl of a public type or trait. Docs of a variant's fields and other places are not judged.
 /// `Some(exported)`: rendered, and `exported` when the rule is sure the item is public API too
 /// (rustdoc's `private_intra_doc_links` judges only those): a top-level item, a method of a
 /// public type, or a field or impl as above. A method of a non-public type, a trait's own
@@ -1395,7 +1397,26 @@ fn documented(
         let ok = field.public && f.types.iter().any(|t| t.name == field.strukt && t.public);
         return ok.then_some(true);
     }
-    let item = f.items.iter().find(|i| i.line >= first && i.line <= code)?;
+    if let Some(g) = f
+        .broadcast_groups
+        .iter()
+        .find(|g| g.line >= first && g.line <= code)
+    {
+        // Erasure keeps a stub of a `broadcast group` (unlike a spec or proof fn), so its doc renders.
+        return (g.public && !g.ghost_only).then_some(true);
+    }
+    let Some(item) = f.items.iter().find(|i| i.line >= first && i.line <= code) else {
+        // A variant of a public enum: rustdoc renders its doc on the enum's page.
+        let v = f
+            .variants
+            .iter()
+            .find(|v| v.line >= first && v.line <= code)?;
+        let exported = f
+            .surface
+            .iter()
+            .any(|s| s.public && s.name == v.enum_name && s.line == v.enum_line);
+        return (v.public && !v.ghost_only).then_some(exported);
+    };
     let top = f
         .surface
         .iter()
@@ -1630,6 +1651,36 @@ mod tests {
                    /// [`inv`]\n#[cfg(verus_keep_ghost)]\npub fn kept() {}\n/// [`inv`]\n#[inline]\npub fn shown() {}\n\
                    spec fn inv() -> bool { true }\n}\n";
         assert_eq!(one(src), [9]);
+    }
+
+    #[test]
+    fn a_public_broadcast_group_doc_is_judged() {
+        // A broadcast group survives erasure as a stub whose doc rustdoc renders (its member
+        // lemmas' docs do not): the group's link to the closed spec fn is refused, the lemma's is
+        // not. A `pub(crate)` or cfg(verus_keep_ghost) group is not rendered.
+        let src = "verus! {\npub closed spec fn args_of() -> int { 0 }\n/// [`args_of`]\n\
+                   pub broadcast proof fn lemma_a()\n    ensures args_of() == 0,\n{\n}\n\
+                   /// **What [`args_of`] holds**.\n#[allow(clippy::panic)]\npub broadcast group group_a {\n    lemma_a,\n}\n\
+                   /// [`args_of`]\npub(crate) broadcast group group_b {\n    lemma_a,\n}\n\
+                   /// [`args_of`]\n#[cfg(verus_keep_ghost)]\npub broadcast group group_c {\n    lemma_a,\n}\n}\n";
+        assert_eq!(one(src), [8]);
+    }
+
+    #[test]
+    fn a_public_enum_variant_doc_is_judged() {
+        // A variant's doc renders on its public enum's page: its link to the closed spec fn is
+        // refused; the spec fn's own doc (erased) and a private enum's variant are not judged.
+        let src = "verus! {\npub enum RunnerErr {\n    /// Device.\n    Device,\n    /// Refused ([`no_row_picks`]).\n\
+                   NoDecodeNode,\n    /// [`no_row_picks`]\n    #[allow(dead_code)]\n    Tuple(u8),\n}\n\
+                   enum Hidden {\n    /// [`no_row_picks`]\n    A,\n}\n\
+                   /// Closed: [`no_row_picks`].\npub closed spec fn no_row_picks() -> bool { true }\n}\n";
+        assert_eq!(one(src), [5, 7]);
+    }
+
+    #[test]
+    fn a_variant_doc_link_to_a_plain_item_passes() {
+        let src = "pub enum E {\n    /// [`f`] and [`E::B`]\n    A,\n    B,\n}\npub fn f() {}\n";
+        assert_eq!(one(src), Vec::<u32>::new());
     }
 
     #[test]
