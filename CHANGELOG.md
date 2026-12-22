@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.57
+
+- `crate_hygiene` `forbid_identifiers.alias_sources = [globs]`: a predicate (a spec or exec function returning
+  `bool`) defined in a file the globs match (judged or not) whose body tests a forbidden name (`x is Foo`, or a path `::Foo` in a match arm, `matches!` or a
+  constructor; the name starts with a capital letter, so a module path `crate::foo` does not count) is an alias of
+  that test, and so is a predicate there whose body calls an alias (three rounds); a per-kind table of another type
+  is not. Each call of an alias in a judged file that can reach it (same crate, or imported from the alias's crate),
+  outside the alias's own file, is a finding: a test the identifier check refuses cannot return under a neutral
+  name (`spec fn latent_kind(k) { k is Mla }` called from family-free modules). Proof functions are not aliases. The
+  instance's scope becomes the workspace (findings depend on other files), so it is not cached per file.
+
 ## 0.8.56
 
 - `--allowed`: also print each finding an allow comment keeps out, at level `allow` (it never fails a run), its
