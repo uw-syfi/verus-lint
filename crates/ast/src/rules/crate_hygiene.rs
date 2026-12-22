@@ -284,7 +284,7 @@ impl Rule {
         for f in &sources {
             for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof) {
                 if let Some(why) = Self::family_test(re, Self::body(f, func)) {
-                    alias.entry(func.name.clone()).or_insert((f.path.clone(), func.line, why));
+                    alias.entry(func.name.clone()).or_insert_with(|| (f.path.clone(), func.line, why));
                 }
             }
         }
