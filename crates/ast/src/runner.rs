@@ -427,7 +427,9 @@ pub fn run(
             for d in &mut out {
                 d.rule.clone_from(&inst.id);
                 d.kind = inst.rule.id().to_string();
-                d.level = inst.level;
+                // The instance's level caps the finding's: a rule may print a line at warning level
+                // that never fails a deny instance (proof_reachable's accepted premise intros).
+                d.level = inst.level.min(d.level);
             }
             out
         })

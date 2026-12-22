@@ -35,6 +35,7 @@ pub mod no_wildcard_struct_pattern;
 pub mod pinned_uninterp_keys;
 pub mod planted_controls_reached;
 pub mod premise_hygiene;
+pub(crate) mod premise_intro;
 pub mod proof_reachable;
 pub mod public_surface;
 pub mod quarantined_syntax;
