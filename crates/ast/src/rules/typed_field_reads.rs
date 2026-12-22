@@ -36,7 +36,8 @@ use std::collections::BTreeMap;
 /// Rule id.
 pub const ID: &str = "typed_field_reads";
 /// One-line summary.
-pub const SUMMARY: &str = "each read of a chosen field of a chosen type (receiver typed in the file), for a ratchet";
+pub const SUMMARY: &str =
+    "each read of a chosen field of a chosen type (receiver typed in the file), for a ratchet";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,7 +107,11 @@ impl Rule {
         let t = &toks[e];
         if t.kind == TokKind::Ident {
             let field = e >= 1 && toks[e - 1].is_punct(".");
-            return if field { None } else { env.get(&t.text).cloned() };
+            return if field {
+                None
+            } else {
+                env.get(&t.text).cloned()
+            };
         }
         // An element: `<recv>.launches[i]` or `<recv>.launches@[i]`.
         if t.kind == TokKind::Close && t.text == "]" {
@@ -135,10 +140,20 @@ impl Rule {
             {
                 let ty: String = body[i + 1..]
                     .iter()
-                    .take_while(|n| !(n.is_punct("=") || n.is_punct(";") || n.is_punct(",") || n.is_punct("|") || n.is_punct(")")))
+                    .take_while(|n| {
+                        !(n.is_punct("=")
+                            || n.is_punct(";")
+                            || n.is_punct(",")
+                            || n.is_punct("|")
+                            || n.is_punct(")"))
+                    })
                     .map(|n| n.text.as_str())
                     .collect();
-                let after_let = i >= 2 && (body[i - 2].is_ident("let") || ["mut", "ghost", "tracked"].iter().any(|k| body[i - 2].is_ident(k)));
+                let after_let = i >= 2
+                    && (body[i - 2].is_ident("let")
+                        || ["mut", "ghost", "tracked"]
+                            .iter()
+                            .any(|k| body[i - 2].is_ident(k)));
                 let in_closure = i >= 2 && (body[i - 2].is_punct("|") || body[i - 2].is_punct(","));
                 if (after_let || in_closure)
                     && let Some(ty) = self.type_of(&ty)
@@ -157,7 +172,9 @@ impl Rule {
                     .unwrap_or(rest.len());
                 let expr = &rest[..stop];
                 if let Some(elem) = expr.windows(2).find_map(|w| {
-                    (w[0].is_punct(".") && w[1].kind == TokKind::Ident).then(|| self.p.elements.get(&w[1].text)).flatten()
+                    (w[0].is_punct(".") && w[1].kind == TokKind::Ident)
+                        .then(|| self.p.elements.get(&w[1].text))
+                        .flatten()
                 }) {
                     env.insert(name.text.clone(), elem.clone());
                 }
@@ -184,7 +201,11 @@ impl Rule {
                     .lines()
                     .skip(first as usize)
                     .take(func.end_line.saturating_sub(first) as usize)
-                    .any(|l| l.contains("//") && l.split_once("//").is_some_and(|(_, c)| c.contains(tag.as_str())));
+                    .any(|l| {
+                        l.contains("//")
+                            && l.split_once("//")
+                                .is_some_and(|(_, c)| c.contains(tag.as_str()))
+                    });
                 if tagged != self.p.tagged_only {
                     continue;
                 }
@@ -195,13 +216,20 @@ impl Rule {
                     env.insert(n.clone(), ty);
                 }
             }
-            if let Some(s) = func.impl_self.as_ref().filter(|s| self.p.fields.contains_key(*s)) {
+            if let Some(s) = func
+                .impl_self
+                .as_ref()
+                .filter(|s| self.p.fields.contains_key(*s))
+            {
                 env.insert("self".to_string(), s.clone());
             }
             self.bind(body, &mut env);
             for i in 1..body.len() {
                 let t = &body[i];
-                if t.kind != TokKind::Ident || !body[i - 1].is_punct(".") || (i >= 2 && body[i - 2].is_punct(".")) {
+                if t.kind != TokKind::Ident
+                    || !body[i - 1].is_punct(".")
+                    || (i >= 2 && body[i - 2].is_punct("."))
+                {
                     continue;
                 }
                 if i >= 2
@@ -222,7 +250,11 @@ impl AstRule for Rule {
     }
 
     fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let help = self.p.help.as_deref().unwrap_or("read it through the owner's query instead");
+        let help = self
+            .p
+            .help
+            .as_deref()
+            .unwrap_or("read it through the owner's query instead");
         for (line, col, what) in self.reads(f) {
             out.push(Diagnostic::at(&f.path, line, col, format!("reads `{what}`")).help(help));
         }
@@ -258,7 +290,10 @@ mod tests {
         // Line 2: l.uses and g.pattern (not p.parts); 6: k.parts; 7: x.uses and launches[1].parts; 9: both
         // views; 10: y.uses (not v's); 11: self.parts; 12: an untyped closure parameter is not counted.
         assert_eq!(lines, [2, 2, 6, 7, 7, 9, 9, 10, 11], "{got:#?}");
-        assert!(got.iter().any(|(_, m)| m == "reads `GroupRule.pattern`"), "{got:#?}");
+        assert!(
+            got.iter().any(|(_, m)| m == "reads `GroupRule.pattern`"),
+            "{got:#?}"
+        );
     }
 
     #[test]
@@ -266,14 +301,30 @@ mod tests {
         let src = "fn a(l: &RuleLaunch) -> usize { l.uses.len() }\n\
                    // TRACK1-DELETE(reads_of): the old read until the arm lands\n\
                    fn b(l: &RuleLaunch) -> usize { l.parts.len() }\n";
-        assert_eq!(reads(CFG, src).iter().map(|(l, _)| *l).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            reads(CFG, src).iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            [1]
+        );
         let bridges = format!("{CFG}\ntagged_only = true");
-        assert_eq!(reads(&bridges, src).iter().map(|(l, _)| *l).collect::<Vec<_>>(), [3]);
+        assert_eq!(
+            reads(&bridges, src)
+                .iter()
+                .map(|(l, _)| *l)
+                .collect::<Vec<_>>(),
+            [3]
+        );
     }
 
     #[test]
     fn a_rule_naming_no_field_is_refused() {
         assert!(check_snippet("typed_field_reads", "fields = {}", &[("a.rs", "")]).is_err());
-        assert!(check_snippet("typed_field_reads", "fields = { A = [\"x\"] }\ntagged_only = true", &[("a.rs", "")]).is_err());
+        assert!(
+            check_snippet(
+                "typed_field_reads",
+                "fields = { A = [\"x\"] }\ntagged_only = true",
+                &[("a.rs", "")]
+            )
+            .is_err()
+        );
     }
 }

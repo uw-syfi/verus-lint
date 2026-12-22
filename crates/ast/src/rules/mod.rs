@@ -12,7 +12,6 @@ pub mod doc_link_targets;
 pub mod forbid_binder_type;
 pub mod forbid_item_names;
 pub mod forbid_member_or_str;
-pub mod typed_field_reads;
 pub mod forbid_path_in_external_body_ensures;
 pub mod forbid_trusted_producer;
 pub mod forbid_type_pattern;
@@ -52,6 +51,7 @@ pub mod spec_readability;
 mod tautology;
 pub mod tcb_boundary;
 pub mod type_invariant_construction;
+pub mod typed_field_reads;
 
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
