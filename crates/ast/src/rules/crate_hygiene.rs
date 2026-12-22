@@ -31,7 +31,9 @@
 //! alias. Every call of an alias in a judged file is a finding, so a test the identifier check
 //! refuses cannot return under a neutral name. A call counts only where it can reach the alias: in
 //! the alias's crate (in a file with no function of that name), or in a file that imports it from
-//! that crate (a `use` path or glob, or a call path naming the crate). Findings then depend on other files: the instance's
+//! that crate (a `use` path or glob, or a call path naming the crate). `alias_allow = ["name", ..]` is
+//! a baseline that only shrinks: a listed predicate is not an alias (nor does it make its callers
+//! ones), and a listed name that is no longer an alias is itself a finding. Findings then depend on other files: the instance's
 //! scope is the workspace.
 //!
 //! `verified_needs_verus`: a crate whose manifest sets `[package.metadata.verus] verify = true` must
@@ -62,6 +64,8 @@ struct IdentCfg {
     help: Option<String>,
     #[serde(default)]
     alias_sources: Vec<String>,
+    #[serde(default)]
+    alias_allow: Vec<String>,
 }
 
 const fn yes() -> bool {
@@ -329,11 +333,10 @@ impl Rule {
             .filter(|f| src.is_match(&f.path))
             .collect();
         for f in &sources {
-            for func in f
-                .fns
-                .iter()
-                .filter(|x| Self::predicate(x))
-            {
+            for func in f.fns.iter().filter(|x| Self::predicate(x)) {
+                if cfg.alias_allow.contains(&func.name) {
+                    continue;
+                }
                 if let Some(why) = Self::family_test(re, Self::body(f, func)) {
                     alias
                         .entry(func.name.clone())
@@ -346,9 +349,11 @@ impl Rule {
         for _ in 0..3 {
             let mut more = Vec::new();
             for f in &sources {
-                for func in f.fns.iter().filter(|x| {
-                    Self::predicate(x) && !alias.contains_key(&x.name)
-                }) {
+                for func in f
+                    .fns
+                    .iter()
+                    .filter(|x| Self::predicate(x) && !alias.contains_key(&x.name) && !cfg.alias_allow.contains(&x.name))
+                {
                     let calls = Self::body(f, func).windows(2).find(|w| {
                         w[0].kind == TokKind::Ident
                             && w[1].kind == TokKind::Open
@@ -370,6 +375,28 @@ impl Rule {
                 break;
             }
             alias.extend(more);
+        }
+        // A listed name that tests no forbidden name (directly or through an alias) is a stale entry.
+        for name in &cfg.alias_allow {
+            let live = sources.iter().any(|f| {
+                f.fns.iter().filter(|x| Self::predicate(x) && x.name == *name).any(|x| {
+                    let body = Self::body(f, x);
+                    Self::family_test(re, body).is_some()
+                        || body.windows(2).any(|w| {
+                            w[0].kind == TokKind::Ident
+                                && w[1].kind == TokKind::Open
+                                && w[1].text == "("
+                                && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
+                                    *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
+                                })
+                        })
+                })
+            });
+            if !live {
+                out.push(Diagnostic::workspace(format!(
+                    "alias_allow lists `{name}`, which is no longer a test of a forbidden name: delete the entry"
+                )));
+            }
         }
         if alias.is_empty() {
             return;
@@ -752,6 +779,31 @@ mod tests {
                 .any(|x| x.contains("`wrapped`") && x.contains("calls `latent_kind_exec`")),
             "{m:#?}"
         );
+    }
+
+    #[test]
+    fn alias_allow_is_a_baseline_that_only_shrinks() {
+        let shared = "pub fn latent_kind(k: &OpX) -> bool { matches!(k, OpX::Mla { .. }) }\n\
+                      pub fn routed(k: &OpX) -> bool { latent_kind(k) }\n\
+                      pub fn plain(k: &OpX) -> bool { k.width() > 0 }\n";
+        let user = "fn f(k: &OpX) -> bool { latent_kind(k) || routed(k) || plain(k) }\n";
+        let cfg = "forbid_identifiers = { pattern = \"Mla([A-Z0-9_]|$)\", alias_sources = [\"a/src/mla.rs\"], \
+                   alias_allow = [\"latent_kind\", \"plain\"] }";
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("a/Cargo.toml", "[package]\nname = \"a\"\n"), ("a/src/mla.rs", shared), ("a/src/user.rs", user)],
+        )
+        .unwrap();
+        let m: Vec<_> = d
+            .iter()
+            .filter(|d| d.message.contains("forbidden name") && !d.message.starts_with("forbidden name"))
+            .map(|d| d.message.clone())
+            .collect();
+        // The listed latent_kind is no alias, so neither is routed (it reached the test only through it);
+        // plain tests nothing, so its entry is stale.
+        assert_eq!(m.len(), 1, "{m:#?}");
+        assert!(m[0].contains("alias_allow lists `plain`"), "{m:#?}");
     }
 
     #[test]
