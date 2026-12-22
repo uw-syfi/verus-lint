@@ -315,14 +315,8 @@ impl Rule {
             .iter()
             .filter(|f| src.is_match(&f.path))
             .collect();
-        let candidates = |f: &'_ ParsedFile| {
-            f.fns
-                .iter()
-                .filter(|x| x.has_body && x.mode != FnMode::Proof)
-                .collect::<Vec<_>>()
-        };
         for f in &sources {
-            for func in candidates(f) {
+            for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof) {
                 if let Some(why) = Self::family_test(re, Self::body(f, func)) {
                     alias
                         .entry(func.name.clone())
@@ -335,7 +329,7 @@ impl Rule {
         for _ in 0..3 {
             let mut more = Vec::new();
             for f in &sources {
-                for func in candidates(f).into_iter().filter(|x| !alias.contains_key(&x.name)) {
+                for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)) {
                     let calls = Self::body(f, func).windows(2).find(|w| {
                         w[0].kind == TokKind::Ident
                             && w[1].kind == TokKind::Open
