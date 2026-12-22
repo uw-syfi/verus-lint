@@ -13,6 +13,8 @@
 //! include = ["lib/**", "spec/**"]
 //! forbid_macros = ["println", "eprintln", "dbg"]
 //! forbid_identifiers = { pattern = "(?i)foo|bar", strings = true }   # identifiers and string contents
+//! # also a call, in a judged file, of a function whose body tests a forbidden name (see below):
+//! forbid_identifiers = { pattern = "Foo|Bar", alias_sources = ["shared/**"] }
 //! forbid_crate_names = "(?i)(^|[-_])tmp([-_]|$)"
 //! const_true_predicates = ["wf"]     # an exec `fn wf(..) -> bool { true }` checks nothing
 //! test_modules_gated = true          # `mod tests;` needs `#[cfg(test)]`
@@ -20,6 +22,14 @@
 //! max_rlimit = 10                    # no `#[verifier::rlimit(N)]` above N (or `infinity`)
 //! verified_needs_verus = true         # a crate with `[package.metadata.verus] verify = true` verifies something
 //! ```
+//!
+//! `forbid_identifiers.alias_sources`: a function defined in a file these globs match (any file of
+//! the workspace, judged or not) whose body tests a forbidden name (`x is Foo`, a path `E::Foo` in a
+//! match arm or `matches!`; the name starts with a capital letter, so it is a variant, not a module)
+//! is an alias of that test, whatever its own name, and so is a function there whose body calls an
+//! alias. Every call of an alias in a judged file is a finding, so a test the identifier check
+//! refuses cannot return under a neutral name. Findings then depend on other files: the instance's
+//! scope is the workspace.
 //!
 //! `verified_needs_verus`: a crate whose manifest sets `[package.metadata.verus] verify = true` must
 //! hold something Verus sees, outside test code: a `verus!` block, or an item compiled only for
@@ -47,6 +57,8 @@ struct IdentCfg {
     #[serde(default = "yes")]
     strings: bool,
     help: Option<String>,
+    #[serde(default)]
+    alias_sources: Vec<String>,
 }
 
 const fn yes() -> bool {
@@ -78,6 +90,7 @@ struct Rule {
     p: Params,
     ident: Option<regex::Regex>,
     crate_name: Option<regex::Regex>,
+    alias_sources: Option<globset::GlobSet>,
 }
 
 /// Build the rule.
@@ -96,10 +109,15 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .as_deref()
         .map(regex::Regex::new)
         .transpose()?;
+    let alias_sources = match &p.forbid_identifiers {
+        Some(c) if !c.alias_sources.is_empty() => Some(crate::workspace::globset(&c.alias_sources)?),
+        _ => None,
+    };
     Ok(Box::new(Rule {
         p,
         ident,
         crate_name,
+        alias_sources,
     }))
 }
 
@@ -136,7 +154,9 @@ impl AstRule for Rule {
 
     fn scope(&self) -> Scope {
         let p = &self.p;
-        if p.max_crate_lines.is_some()
+        if self.alias_sources.is_some() {
+            Scope::Workspace
+        } else if p.max_crate_lines.is_some()
             || p.max_crate_non_test_lines.is_some()
             || p.forbid_crate_names.is_some()
             || p.verified_needs_verus
@@ -187,6 +207,7 @@ impl AstRule for Rule {
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         self.crates(ctx, out);
+        self.aliases(ctx, out);
     }
 }
 
@@ -213,6 +234,95 @@ impl Rule {
                             t.line,
                             t.col,
                             format!("forbidden name `{}` in `{}`", m.as_str(), t.text),
+                        )
+                        .help(help),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The tokens of `func`'s body.
+    fn body<'f>(f: &'f ParsedFile, func: &crate::parse::FnInfo) -> &'f [crate::parse::Tok] {
+        let Some((start, end)) = func.body_span else {
+            return &[];
+        };
+        let a = f.tokens.partition_point(|t| (t.line, t.col) < start);
+        let b = f.tokens.partition_point(|t| (t.line, t.col) <= end);
+        &f.tokens[a..b.max(a)]
+    }
+
+    /// The first test of a forbidden name in `body`: `is Foo`, or a path segment `::Foo` (a variant
+    /// in a match arm, `matches!` or a constructor), the name starting with a capital letter.
+    fn family_test(re: &regex::Regex, body: &[crate::parse::Tok]) -> Option<String> {
+        let colon = |t: &crate::parse::Tok| matches!(t.kind, TokKind::Punct { .. }) && t.text == ":";
+        body.windows(3).find_map(|w| {
+            let (a, b) = (&w[1], &w[2]);
+            let variant = b.kind == TokKind::Ident
+                && b.text.starts_with(|c: char| c.is_ascii_uppercase())
+                && re.is_match(&b.text);
+            if !variant {
+                None
+            } else if a.kind == TokKind::Ident && a.text == "is" {
+                Some(format!("is {}", b.text))
+            } else if colon(&w[0]) && colon(a) {
+                Some(format!("::{}", b.text))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Calls of a function whose body tests a forbidden name (`alias_sources`), in judged files.
+    fn aliases(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let (Some(re), Some(src), Some(cfg)) = (&self.ident, &self.alias_sources, &self.p.forbid_identifiers) else {
+            return;
+        };
+        // Each alias: its name -> (defining file, line, why).
+        let mut alias: std::collections::BTreeMap<String, (String, u32, String)> = std::collections::BTreeMap::new();
+        let sources: Vec<&ParsedFile> = ctx.ws.files.iter().filter(|f| src.is_match(&f.path)).collect();
+        for f in &sources {
+            for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof) {
+                if let Some(why) = Self::family_test(re, Self::body(f, func)) {
+                    alias.entry(func.name.clone()).or_insert((f.path.clone(), func.line, why));
+                }
+            }
+        }
+        // A function there whose body calls an alias is one too (three rounds reach a chain of three).
+        for _ in 0..3 {
+            let mut more = Vec::new();
+            for f in &sources {
+                for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)) {
+                    let body = Self::body(f, func);
+                    if let Some(w) = body.windows(2).find(|w| {
+                        w[0].kind == TokKind::Ident && alias.contains_key(&w[0].text) && w[1].kind == TokKind::Open && w[1].text == "("
+                    }) {
+                        more.push((func.name.clone(), (f.path.clone(), func.line, format!("calls `{}`", w[0].text))));
+                    }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            alias.extend(more);
+        }
+        if alias.is_empty() {
+            return;
+        }
+        let help = cfg.help.as_deref().unwrap_or("take the value as data or a parameter instead of naming it here");
+        for f in ctx.files() {
+            for w in f.tokens.windows(2) {
+                let (t, next) = (&w[0], &w[1]);
+                if t.kind != TokKind::Ident || next.kind != TokKind::Open || next.text != "(" {
+                    continue;
+                }
+                if let Some((at, line, why)) = alias.get(&t.text).filter(|(at, _, _)| *at != f.path) {
+                    out.push(
+                        Diagnostic::at(
+                            &f.path,
+                            t.line,
+                            t.col,
+                            format!("`{}` is a test of a forbidden name ({why}, {at}:{line})", t.text),
                         )
                         .help(help),
                     );
@@ -502,6 +612,33 @@ mod tests {
         .unwrap();
         let m: Vec<_> = d.iter().map(|d| d.message.clone()).collect();
         assert_eq!(m.len(), 3, "{m:#?}"); // two files over 10, crate over 20 lines; non-test 12 is at the cap
+    }
+
+    #[test]
+    fn a_family_test_under_a_neutral_name_is_refused_where_it_is_called() {
+        let shared = "verus! {\npub open spec fn latent_kind(k: Op) -> bool { k is Mla }\n\
+                      pub fn latent_kind_exec(k: &OpX) -> bool { match k { OpX::Mla { .. } => true, _ => false } }\n\
+                      pub fn wrapped(k: &OpX) -> bool { latent_kind_exec(k) && true }\n\
+                      pub fn neutral(k: &OpX) -> bool { k.width() > 0 }\n\
+                      proof fn lemma_mla_only(k: Op) { assert(k is Mla); }\n\
+                      pub fn module_path() -> u8 { crate::mla::rows() }\n}\n";
+        let user = "verus! {\nfn f(k: &OpX, s: Op) -> bool { latent_kind(s) || wrapped(k) || neutral(k) || module_path() > 0 }\n\
+                    spec fn g(s: Op) -> bool { latent_kind_exec(s) }\nproof fn h(s: Op) { lemma_mla_only(s); }\n}\n";
+        let cfg = "forbid_identifiers = { pattern = \"(^|_)(?i:mla)(_|$)|Mla([A-Z0-9_]|$)\", alias_sources = [\"shared/**\"] }";
+        let d = check_snippet("crate_hygiene", cfg, &[("shared/src/lib.rs", shared), ("user/src/lib.rs", user)]).unwrap();
+        let mut m: Vec<_> = d
+            .iter()
+            .filter(|d| d.message.contains("is a test of a forbidden name"))
+            .map(|d| format!("{}: {}", d.file.as_deref().unwrap_or("?"), d.message))
+            .collect();
+        m.sort();
+        // latent_kind (`is Mla`), latent_kind_exec (`::Mla` in a match arm) and wrapped (calls one) are
+        // aliases; neutral, the module path `crate::mla` and the proof fn are not.
+        assert_eq!(m.len(), 3, "{m:#?}");
+        assert!(m.iter().all(|x| x.starts_with("user/src/lib.rs")), "{m:#?}");
+        assert!(m.iter().any(|x| x.contains("`latent_kind` is a test of a forbidden name (is Mla, shared/src/lib.rs:2)")), "{m:#?}");
+        assert!(m.iter().any(|x| x.contains("`latent_kind_exec`") && x.contains("::Mla")), "{m:#?}");
+        assert!(m.iter().any(|x| x.contains("`wrapped`") && x.contains("calls `latent_kind_exec`")), "{m:#?}");
     }
 
     #[test]
