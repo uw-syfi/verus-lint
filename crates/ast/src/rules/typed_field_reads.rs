@@ -205,7 +205,8 @@ impl Rule {
                 }
                 let last = (func.end_line as usize).min(lines.len());
                 let tagged = lines.get(first..last).unwrap_or(&[]).iter().any(|l| {
-                    l.split_once("//").is_some_and(|(_, c)| c.contains(tag.as_str()))
+                    l.split_once("//")
+                        .is_some_and(|(_, c)| c.contains(tag.as_str()))
                 });
                 if tagged != self.p.tagged_only {
                     continue;
@@ -301,10 +302,12 @@ mod tests {
     fn a_tagged_function_is_a_bridge() {
         let src = "fn a(l: &RuleLaunch) -> usize { l.uses.len() }\n\
                    // TRACK1-DELETE(reads_of): the old read until the arm lands\n\
-                   fn b(l: &RuleLaunch) -> usize { l.parts.len() }\n";
+                   fn b(l: &RuleLaunch) -> usize { l.parts.len() }\n\
+                   fn c(l: &RuleLaunch) -> usize { l.uses.len() }\n";
+        // c follows the bridge but carries no tag of its own.
         assert_eq!(
             reads(CFG, src).iter().map(|(l, _)| *l).collect::<Vec<_>>(),
-            [1]
+            [1, 4]
         );
         let bridges = format!("{CFG}\ntagged_only = true");
         assert_eq!(
