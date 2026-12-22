@@ -88,6 +88,9 @@ struct Params {
     verified_needs_verus: bool,
 }
 
+/// An alias of a forbidden-name test: (defining file, its crate, line, why).
+type Alias = (String, Option<usize>, u32, String);
+
 struct Rule {
     p: Params,
     ident: Option<regex::Regex>,
@@ -307,7 +310,6 @@ impl Rule {
             return;
         };
         // Each alias: its name -> (defining file, its crate, line, why).
-        type Alias = (String, Option<usize>, u32, String);
         let mut alias: std::collections::BTreeMap<String, Alias> = std::collections::BTreeMap::new();
         let sources: Vec<&ParsedFile> = ctx
             .ws
