@@ -62,6 +62,10 @@ impl Level {
 
 /// One `[ast.rules.<id>]` table.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one TOML key of the instance table"
+)]
 pub struct RuleInstanceCfg {
     /// The rule (a registered id); defaults to the instance id.
     pub kind: Option<String>,

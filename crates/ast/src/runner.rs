@@ -414,6 +414,59 @@ fn entry_line(text: &str, id: &str, entry: &str) -> u32 {
     0
 }
 
+/// The findings of one instance in a run: its own (after allow comments and the test-code
+/// policy, narrowed to what `changed` can affect), its stale `exclude` entries and allow comments
+/// on a full run, each with the instance's id, rule and capped level.
+fn instance_findings(
+    ws: &Workspace,
+    index: &HashMap<&str, usize>,
+    inst: &Instance,
+    changed: Option<&BTreeSet<String>>,
+    changed_crates: &BTreeSet<usize>,
+    keep_file: &(dyn Fn(&str) -> bool + Sync),
+    file_cache: Option<&[FileFindings]>,
+) -> Vec<Diagnostic> {
+    let mut used = HashSet::new();
+    let mut out = findings(
+        ws,
+        index,
+        inst,
+        &inst.in_scope,
+        keep_file,
+        file_cache,
+        Some(&mut used),
+    );
+    out.retain(|d| {
+        let file = d
+            .file
+            .as_deref()
+            .and_then(|p| index.get(p).map(|&i| &ws.files[i]));
+        match (inst.rule.scope(), changed) {
+            (_, None) | (Scope::Workspace, _) => true,
+            (Scope::File, Some(_)) => d.file.as_deref().is_none_or(keep_file),
+            (Scope::Crate, Some(_)) => {
+                file.is_none_or(|f| f.crate_index.is_some_and(|c| changed_crates.contains(&c)))
+            }
+        }
+    });
+    if changed.is_none()
+        && let Some(u) = &inst.unused_exclude
+    {
+        out.extend(unused_excludes(ws, index, inst, u, file_cache));
+    }
+    if changed.is_none() && inst.report_unused_allow {
+        out.extend(unused_allows(ws, inst, &used));
+    }
+    for d in &mut out {
+        d.rule.clone_from(&inst.id);
+        d.kind = inst.rule.id().to_string();
+        // The instance's level caps the finding's: a rule may print a line at warning level
+        // that never fails a deny instance (proof_reachable's accepted premise intros).
+        d.level = inst.level.min(d.level);
+    }
+    out
+}
+
 /// Run every enabled instance of `cfg` over `ws`.
 ///
 /// # Errors
@@ -467,44 +520,15 @@ pub fn run(
     let mut diags: Vec<Diagnostic> = insts
         .par_iter()
         .flat_map(|inst| {
-            let mut used = HashSet::new();
-            let mut out = findings(
+            instance_findings(
                 ws,
                 &index,
                 inst,
-                &inst.in_scope,
+                changed.as_ref(),
+                &changed_crates,
                 &keep_file,
                 file_cache,
-                Some(&mut used),
-            );
-            out.retain(|d| {
-                let file = d
-                    .file
-                    .as_deref()
-                    .and_then(|p| index.get(p).map(|&i| &ws.files[i]));
-                match (inst.rule.scope(), &changed) {
-                    (_, None) | (Scope::Workspace, _) => true,
-                    (Scope::File, Some(_)) => d.file.as_deref().is_none_or(keep_file),
-                    (Scope::Crate, Some(_)) => file
-                        .is_none_or(|f| f.crate_index.is_some_and(|c| changed_crates.contains(&c))),
-                }
-            });
-            if changed.is_none()
-                && let Some(u) = &inst.unused_exclude
-            {
-                out.extend(unused_excludes(ws, &index, inst, u, file_cache));
-            }
-            if changed.is_none() && inst.report_unused_allow {
-                out.extend(unused_allows(ws, inst, &used));
-            }
-            for d in &mut out {
-                d.rule.clone_from(&inst.id);
-                d.kind = inst.rule.id().to_string();
-                // The instance's level caps the finding's: a rule may print a line at warning level
-                // that never fails a deny instance (proof_reachable's accepted premise intros).
-                d.level = inst.level.min(d.level);
-            }
-            out
+            )
         })
         .collect();
     // A file the parser rejects hides its facts from every rule: always an error.
