@@ -295,7 +295,8 @@ impl Rule {
         let lib = ctx.ws.crates[home].name.replace('-', "_");
         let from_home = |p: &str| p == lib || p.starts_with(&format!("{lib}::"));
         f.use_paths.iter().any(|u| {
-            from_home(&u.path) && (u.path.ends_with(&format!("::{name}")) || u.path.ends_with("::*"))
+            from_home(&u.path)
+                && (u.path.ends_with(&format!("::{name}")) || u.path.ends_with("::*"))
         }) || f
             .expr_paths
             .iter()
@@ -310,7 +311,8 @@ impl Rule {
             return;
         };
         // Each alias: its name -> (defining file, its crate, line, why).
-        let mut alias: std::collections::BTreeMap<String, Alias> = std::collections::BTreeMap::new();
+        let mut alias: std::collections::BTreeMap<String, Alias> =
+            std::collections::BTreeMap::new();
         let sources: Vec<&ParsedFile> = ctx
             .ws
             .files
@@ -318,7 +320,11 @@ impl Rule {
             .filter(|f| src.is_match(&f.path))
             .collect();
         for f in &sources {
-            for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof) {
+            for func in f
+                .fns
+                .iter()
+                .filter(|x| x.has_body && x.mode != FnMode::Proof)
+            {
                 if let Some(why) = Self::family_test(re, Self::body(f, func)) {
                     alias
                         .entry(func.name.clone())
@@ -331,7 +337,9 @@ impl Rule {
         for _ in 0..3 {
             let mut more = Vec::new();
             for f in &sources {
-                for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)) {
+                for func in f.fns.iter().filter(|x| {
+                    x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)
+                }) {
                     let calls = Self::body(f, func).windows(2).find(|w| {
                         w[0].kind == TokKind::Ident
                             && w[1].kind == TokKind::Open
@@ -342,7 +350,10 @@ impl Rule {
                     });
                     if let Some(w) = calls {
                         let why = format!("calls `{}`", w[0].text);
-                        more.push((func.name.clone(), (f.path.clone(), f.crate_index, func.line, why)));
+                        more.push((
+                            func.name.clone(),
+                            (f.path.clone(), f.crate_index, func.line, why),
+                        ));
                     }
                 }
             }
@@ -706,10 +717,18 @@ mod tests {
         // latent_kind (`is Mla`), latent_kind_exec (`::Mla` in a match arm) and wrapped (calls one) are
         // aliases; neutral, the module path `crate::mla` and the proof fn are not.
         assert_eq!(m.len(), 4, "{m:#?}");
-        assert_eq!(m.iter().filter(|x| x.starts_with("shared/src/user.rs")).count(), 3, "{m:#?}");
+        assert_eq!(
+            m.iter()
+                .filter(|x| x.starts_with("shared/src/user.rs"))
+                .count(),
+            3,
+            "{m:#?}"
+        );
         assert!(
             m.iter().any(|x| x.starts_with("user2/src/lib.rs")
-                && x.contains("`latent_kind` is a test of a forbidden name (is Mla, shared/src/mla.rs:2)")),
+                && x.contains(
+                    "`latent_kind` is a test of a forbidden name (is Mla, shared/src/mla.rs:2)"
+                )),
             "{m:#?}"
         );
         assert!(
