@@ -282,3 +282,91 @@ fn unused_exclude_is_off_by_default_and_on_changed_runs() {
         Vec::<String>::new()
     );
 }
+
+/// A workspace where `lib/a` prints under an allow comment with a reason, prints under a bare one,
+/// and carries an allow comment over a line that no longer prints; `lib/t`'s test file carries one
+/// too. The instance honors allow comments; `report` sets `report_unused_allow`.
+fn unused_allow_run(
+    report: bool,
+    overridable: bool,
+    changed: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "Cargo.toml", "[workspace]\nmembers = [\"lib/*\"]\n");
+    write(
+        r,
+        "lib/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        r,
+        "lib/a/src/lib.rs",
+        "fn kept() {\n    // verus-lint: allow(no-print): the demo prints\n    println!(\"x\");\n}\n\
+         fn bare() {\n    // verus-lint: allow(no-print)\n    println!(\"y\");\n}\n\
+         fn stale() {\n    // verus-lint: allow(no-print): it printed once\n    let _ = 1;\n}\n\
+         fn other() {\n    // verus-lint: allow(another-rule): not ours\n    let _ = 2;\n}\n\
+         const S: &str = \"verus-lint: allow(no-print): a string, not a comment\";\nmod tests;\n",
+    );
+    write(
+        r,
+        "lib/a/src/tests.rs",
+        "// verus-lint: allow(no-print): test code is not judged\nfn t() {}\n",
+    );
+    write(
+        r,
+        "verus-lint.toml",
+        &format!(
+            "[ast.rules.no-print]\nkind = \"crate_hygiene\"\nforbid_macros = [\"println\"]\n\
+             overridable = {overridable}\nreport_unused_allow = {report}\n"
+        ),
+    );
+    let cfg = AstConfig::load(&r.join("verus-lint.toml")).map_err(|e| format!("{e:#}"))?;
+    let ws = Workspace::load(r, &cfg.test_files, &cfg.skip_dirs).unwrap();
+    let opts = RunOptions {
+        rules: vec![],
+        changed,
+        ..RunOptions::default()
+    };
+    let rep =
+        run(&ws, &cfg, &RuleRegistry::with_builtins(), &opts).map_err(|e| format!("{e:#}"))?;
+    Ok(rep.diagnostics.iter().map(Diagnostic::render).collect())
+}
+
+#[test]
+fn unused_allow_comments_are_reported() {
+    // The used comment passes; the bare one leaves its finding (and is not stale twice); the
+    // stale one is a finding; another rule's comment, a string and test code are not ours.
+    let d = unused_allow_run(true, true, None).unwrap();
+    assert_eq!(d.len(), 2, "{d:#?}");
+    assert!(
+        d[0].starts_with("error[no-print]: lib/a/src/lib.rs:7:"),
+        "{d:#?}"
+    );
+    assert!(
+        d[0].contains("(the allow comment above gives no reason)"),
+        "{d:#?}"
+    );
+    assert!(
+        d[1].starts_with(
+            "error[no-print]: lib/a/src/lib.rs:10:1: allow comment for `no-print` keeps out no finding"
+        ),
+        "{d:#?}"
+    );
+}
+
+#[test]
+fn unused_allow_is_off_by_default_on_changed_runs_and_needs_overridable() {
+    let d = unused_allow_run(false, true, None).unwrap();
+    assert!(d.len() == 1 && d[0].contains("gives no reason"), "{d:#?}");
+    let d = unused_allow_run(true, true, Some(vec!["lib/a/src/lib.rs".into()])).unwrap();
+    assert!(
+        d.iter().all(|l| !l.contains("keeps out no finding")),
+        "{d:#?}"
+    );
+    let e = unused_allow_run(true, false, None).unwrap_err();
+    assert!(
+        e.contains("`report_unused_allow` needs `overridable`"),
+        "{e}"
+    );
+}

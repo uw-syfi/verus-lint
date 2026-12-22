@@ -12,6 +12,7 @@
 //! tests = false                        # also judge test code (default false)
 //! overridable = false                  # honor `// verus-lint: allow(<id>): <reason>` (default false)
 //! report_unused_exclude = false        # report each `exclude` entry that keeps out no finding (default false)
+//! report_unused_allow = false          # report each allow comment that keeps out no finding (needs overridable)
 //! # any other key is the rule's own parameter
 //! ```
 //!
@@ -86,6 +87,12 @@ pub struct RuleInstanceCfg {
     /// see only some files. Default: off.
     #[serde(default)]
     pub report_unused_exclude: bool,
+    /// Report each allow comment naming the instance (or its rule) that keeps out no finding, so
+    /// a baseline kept as comments beside the code only shrinks, as an `exclude` list does with
+    /// `report_unused_exclude`. Needs `overridable`. A comment with no reason counts as used: the
+    /// finding it fails to keep out already names it. Skipped on `--changed` runs. Default: off.
+    #[serde(default)]
+    pub report_unused_allow: bool,
     /// The file this table came from, set by [`AstConfig::load`] when the config has an
     /// `include`; `None` otherwise. Errors about the instance name it.
     #[serde(skip)]

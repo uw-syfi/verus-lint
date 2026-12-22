@@ -36,6 +36,7 @@ Rule instances live in the `[ast]` section of `verus-lint.toml`. An instance nam
 | `tests` | Also judge test code (files matching `[ast] test_files`, and `#[cfg(test)]` items); default false |
 | `overridable` | Honor `// verus-lint: allow(<instance id or rule>): <reason>` on the finding's line or in the comment and attribute lines just above it; a missing reason keeps the finding; default false |
 | `report_unused_exclude` | Report each `exclude` entry that keeps out no finding, so an allowlist can only shrink: the instance also runs with `exclude` ignored, and an entry is used when a finding (after allow comments and the test-code policy) lands in a file it matches; a glob is used when it keeps out a finding in at least one file. The finding names the entry's line in the config file and has the instance's level. Skipped on `--changed` runs; default false |
+| `report_unused_allow` | Report each allow comment naming the instance (or its rule) that keeps out no finding, so a baseline kept as comments beside the code can only shrink, as `report_unused_exclude` does for an `exclude` list. A comment with no reason counts as used (its finding stays and says so); a `verus-lint:` text outside a `//` comment is not one; test code counts only with `tests`. Needs `overridable`. Skipped on `--changed` runs; default false |
 | any other key | The rule's own parameter (unknown keys are errors) |
 
 `[ast] test_files` (default `["**/tests/**", "**/tests.rs", "**/test.rs"]`) and `skip_dirs`

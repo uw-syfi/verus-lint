@@ -9,7 +9,7 @@ use crate::workspace::{Workspace, WorkspaceCtx, globset};
 use anyhow::{Result, anyhow};
 use globset::GlobSet;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -68,6 +68,8 @@ pub struct Instance {
     pub in_scope: Vec<bool>,
     /// Honors allow comments.
     pub overridable: bool,
+    /// Reports allow comments that keep out no finding (`report_unused_allow`).
+    pub report_unused_allow: bool,
     /// Set when the instance reports `exclude` entries that keep out no finding.
     pub unused_exclude: Option<UnusedExclude>,
 }
@@ -84,27 +86,36 @@ pub struct UnusedExclude {
     pub file: Option<PathBuf>,
 }
 
-/// The allow comment covering `line` of `f` for instance `id` or rule `kind`: `Some(reason)`,
-/// where the reason may be empty. The comment sits on the line itself or in the run of
-/// comment and attribute lines just above it.
-fn allow_comment(f: &crate::parse::ParsedFile, line: u32, id: &str, kind: &str) -> Option<String> {
-    let parse = |text: &str| -> Option<String> {
-        let at = text.find("verus-lint:")?;
-        let rest = text[at + "verus-lint:".len()..]
-            .trim_start()
-            .strip_prefix("allow(")?;
-        let (names, reason) = rest.split_once(')')?;
-        names
-            .split(',')
-            .any(|n| n.trim() == id || n.trim() == kind)
-            .then(|| {
-                reason
-                    .trim_start_matches([':', ' ', '-'])
-                    .trim()
-                    .to_string()
-            })
-    };
-    if let Some(r) = parse(f.line_text(line)) {
+/// The reason of the allow comment in line `text` that names instance `id` or rule `kind`
+/// (`// verus-lint: allow(<names>): <reason>`), possibly empty; `None` when the line has none.
+fn allow_in(text: &str, id: &str, kind: &str) -> Option<String> {
+    let at = text.find("verus-lint:")?;
+    let rest = text[at + "verus-lint:".len()..]
+        .trim_start()
+        .strip_prefix("allow(")?;
+    let (names, reason) = rest.split_once(')')?;
+    names
+        .split(',')
+        .any(|n| n.trim() == id || n.trim() == kind)
+        .then(|| {
+            reason
+                .trim_start_matches([':', ' ', '-'])
+                .trim()
+                .to_string()
+        })
+}
+
+/// The allow comment covering `line` of `f` for instance `id` or rule `kind`: `Some((its line,
+/// reason))`, where the reason may be empty. The comment sits on the line itself or in the run
+/// of comment and attribute lines just above it.
+fn allow_comment(
+    f: &crate::parse::ParsedFile,
+    line: u32,
+    id: &str,
+    kind: &str,
+) -> Option<(u32, String)> {
+    let parse = |l: u32, text: &str| allow_in(text, id, kind).map(|r| (l, r));
+    if let Some(r) = parse(line, f.line_text(line)) {
         return Some(r);
     }
     let mut l = line;
@@ -114,7 +125,7 @@ fn allow_comment(f: &crate::parse::ParsedFile, line: u32, id: &str, kind: &str) 
         if !(t.starts_with("//") || t.starts_with("#[")) {
             break;
         }
-        if let Some(r) = parse(t) {
+        if let Some(r) = parse(l, t) {
             return Some(r);
         }
     }
@@ -146,6 +157,12 @@ pub fn instances(
             )
         })?;
         let rule = factory(&icfg.params).map_err(|e| anyhow!("{}: {e}", icfg.location(id)))?;
+        if icfg.report_unused_allow && !icfg.overridable {
+            return Err(anyhow!(
+                "{}: `report_unused_allow` needs `overridable` (no allow comment is honored without it)",
+                icfg.location(id)
+            ));
+        }
         let level = icfg.level.unwrap_or_else(|| rule.default_level());
         if level == Level::Allow || !(only.is_empty() || only.iter().any(|o| o == id || o == &kind))
         {
@@ -176,6 +193,7 @@ pub fn instances(
             tests: icfg.tests,
             in_scope,
             overridable: icfg.overridable,
+            report_unused_allow: icfg.report_unused_allow,
             unused_exclude,
         });
     }
@@ -208,7 +226,8 @@ fn normalize(root: &std::path::Path, p: &str) -> String {
 
 /// The findings of `inst` over the files `in_scope` selects, after allow comments and the
 /// test-code policy (not yet filtered by `--changed`, except that file-scope rules skip files
-/// `keep_file` rejects).
+/// `keep_file` rejects). Each allow comment that covers a finding is added to `used` (file index,
+/// line) when given.
 fn findings(
     ws: &Workspace,
     index: &HashMap<&str, usize>,
@@ -216,6 +235,7 @@ fn findings(
     in_scope: &[bool],
     keep_file: &(dyn Fn(&str) -> bool + Sync),
     cache: Option<&[FileFindings]>,
+    mut used: Option<&mut HashSet<(usize, u32)>>,
 ) -> Vec<Diagnostic> {
     let ctx = WorkspaceCtx { ws, in_scope };
     // A file-scope rule's findings in a file depend on that file alone (and on the instance's
@@ -244,15 +264,16 @@ fn findings(
     inst.rule.check_workspace(&ctx, &mut out);
     let kind = inst.rule.id();
     out.retain_mut(|d| {
-        let file = d
-            .file
-            .as_deref()
-            .and_then(|p| index.get(p).map(|&i| &ws.files[i]));
+        let at = d.file.as_deref().and_then(|p| index.get(p).copied());
+        let file = at.map(|i| &ws.files[i]);
         if inst.overridable
             && let Some(f) = file
             && d.line > 0
-            && let Some(reason) = allow_comment(f, d.line, &inst.id, kind)
+            && let Some((line, reason)) = allow_comment(f, d.line, &inst.id, kind)
         {
+            if let (Some(u), Some(i)) = (used.as_deref_mut(), at) {
+                u.insert((i, line));
+            }
             if !reason.is_empty() {
                 return false;
             }
@@ -281,6 +302,7 @@ fn unused_excludes(
         &u.scope_without_exclude,
         &|_: &str| true,
         cache,
+        None,
     ) {
         if let Some(p) = d.file.as_deref()
             && index.get(p).is_some_and(|&i| !inst.in_scope[i])
@@ -317,6 +339,45 @@ fn unused_excludes(
             d.help("delete the entry: the files it names are clean (report_unused_exclude)")
         })
         .collect()
+}
+
+/// One finding per allow comment naming `inst` (its id or rule) in its scope that covered no
+/// finding (`used`, from [`findings`]): the baseline it kept is gone, so the comment goes too. A
+/// comment in test code counts only when the instance judges test code.
+fn unused_allows(ws: &Workspace, inst: &Instance, used: &HashSet<(usize, u32)>) -> Vec<Diagnostic> {
+    let kind = inst.rule.id();
+    let mut out = Vec::new();
+    for (i, f) in ws
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| inst.in_scope[*i])
+    {
+        for line in 1..=f.lines {
+            let text = f.line_text(line);
+            let is_comment = text
+                .find("verus-lint:")
+                .is_some_and(|at| text[..at].contains("//"));
+            if is_comment
+                && allow_in(text, &inst.id, kind).is_some()
+                && (inst.tests || !f.is_test_line(line))
+                && !used.contains(&(i, line))
+            {
+                out.push(
+                    Diagnostic::at(
+                        &f.path,
+                        line,
+                        0,
+                        format!("allow comment for `{}` keeps out no finding", inst.id),
+                    )
+                    .help(
+                        "delete the comment: the finding it kept out is gone (report_unused_allow)",
+                    ),
+                );
+            }
+        }
+    }
+    out
 }
 
 /// `p` relative to the workspace `root` when it lies inside it, else as given.
@@ -406,7 +467,16 @@ pub fn run(
     let mut diags: Vec<Diagnostic> = insts
         .par_iter()
         .flat_map(|inst| {
-            let mut out = findings(ws, &index, inst, &inst.in_scope, &keep_file, file_cache);
+            let mut used = HashSet::new();
+            let mut out = findings(
+                ws,
+                &index,
+                inst,
+                &inst.in_scope,
+                &keep_file,
+                file_cache,
+                Some(&mut used),
+            );
             out.retain(|d| {
                 let file = d
                     .file
@@ -423,6 +493,9 @@ pub fn run(
                 && let Some(u) = &inst.unused_exclude
             {
                 out.extend(unused_excludes(ws, &index, inst, u, file_cache));
+            }
+            if changed.is_none() && inst.report_unused_allow {
+                out.extend(unused_allows(ws, inst, &used));
             }
             for d in &mut out {
                 d.rule.clone_from(&inst.id);

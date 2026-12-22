@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.55
+
+- `report_unused_allow = true` (any instance; needs `overridable`): an allow comment naming the instance or its
+  rule that keeps out no finding is itself a finding, so a baseline kept as `// verus-lint: allow(<id>): <reason>`
+  comments beside the code only shrinks, as `report_unused_exclude` does for an `exclude` list. Skipped on
+  `--changed` runs.
+
 ## 0.8.54
 
 - `proof_reachable`: `premise_intros = true` (needs `witnesses`) derives the premise-intro category instead of
