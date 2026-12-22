@@ -316,6 +316,39 @@ impl Rule {
             .any(|e| from_home(&e.path) && e.path.ends_with(&format!("::{name}")))
     }
 
+    /// Each `alias_allow` entry that tests no forbidden name (directly or through an alias): stale.
+    fn stale_allow(
+        ctx: &WorkspaceCtx<'_>,
+        re: &regex::Regex,
+        cfg: &IdentCfg,
+        sources: &[&ParsedFile],
+        alias: &std::collections::BTreeMap<String, Alias>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        // A listed name that tests no forbidden name (directly or through an alias) is a stale entry.
+        for name in &cfg.alias_allow {
+            let live = sources.iter().any(|f| {
+                f.fns.iter().filter(|x| Self::predicate(x) && x.name == *name).any(|x| {
+                    let body = Self::body(f, x);
+                    Self::family_test(re, body).is_some()
+                        || body.windows(2).any(|w| {
+                            w[0].kind == TokKind::Ident
+                                && w[1].kind == TokKind::Open
+                                && w[1].text == "("
+                                && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
+                                    *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
+                                })
+                        })
+                })
+            });
+            if !live {
+                out.push(Diagnostic::workspace(format!(
+                    "alias_allow lists `{name}`, which is no longer a test of a forbidden name: delete the entry"
+                )));
+            }
+        }
+    }
+
     /// Calls of a function whose body tests a forbidden name (`alias_sources`), in judged files.
     fn aliases(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let (Some(re), Some(src), Some(cfg)) =
@@ -376,28 +409,7 @@ impl Rule {
             }
             alias.extend(more);
         }
-        // A listed name that tests no forbidden name (directly or through an alias) is a stale entry.
-        for name in &cfg.alias_allow {
-            let live = sources.iter().any(|f| {
-                f.fns.iter().filter(|x| Self::predicate(x) && x.name == *name).any(|x| {
-                    let body = Self::body(f, x);
-                    Self::family_test(re, body).is_some()
-                        || body.windows(2).any(|w| {
-                            w[0].kind == TokKind::Ident
-                                && w[1].kind == TokKind::Open
-                                && w[1].text == "("
-                                && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
-                                    *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
-                                })
-                        })
-                })
-            });
-            if !live {
-                out.push(Diagnostic::workspace(format!(
-                    "alias_allow lists `{name}`, which is no longer a test of a forbidden name: delete the entry"
-                )));
-            }
-        }
+        Self::stale_allow(ctx, re, cfg, &sources, &alias, out);
         if alias.is_empty() {
             return;
         }
