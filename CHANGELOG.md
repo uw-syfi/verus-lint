@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.58
+
+- New rule kind `typed_field_reads`: one finding per read of a chosen field of a chosen type (`fields = { RuleLaunch
+  = ["uses"] }`), for a ratchet over the count. The receiver's type must be stated in the file (a parameter, `let` or
+  closure type, `self` in the type's impl, or an element of a listed collection field, `elements = { launches =
+  "RuleLaunch" }`; a view `x@` is its receiver); a read the file does not type is not counted, so the count is a floor
+  and never a false alarm on a same-named field of another type. `tagged = "TRACK1-DELETE"` splits the reads of a
+  function carrying that comment tag (`tagged_only = true` counts only those), so bridges get their own budget.
+
 ## 0.8.57
 
 - `crate_hygiene` `forbid_identifiers.alias_sources = [globs]`: a predicate (a spec or exec function returning
