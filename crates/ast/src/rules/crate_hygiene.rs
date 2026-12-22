@@ -110,7 +110,9 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .map(regex::Regex::new)
         .transpose()?;
     let alias_sources = match &p.forbid_identifiers {
-        Some(c) if !c.alias_sources.is_empty() => Some(crate::workspace::globset(&c.alias_sources)?),
+        Some(c) if !c.alias_sources.is_empty() => {
+            Some(crate::workspace::globset(&c.alias_sources)?)
+        }
         _ => None,
     };
     Ok(Box::new(Rule {
@@ -255,7 +257,8 @@ impl Rule {
     /// The first test of a forbidden name in `body`: `is Foo`, or a path segment `::Foo` (a variant
     /// in a match arm, `matches!` or a constructor), the name starting with a capital letter.
     fn family_test(re: &regex::Regex, body: &[crate::parse::Tok]) -> Option<String> {
-        let colon = |t: &crate::parse::Tok| matches!(t.kind, TokKind::Punct { .. }) && t.text == ":";
+        let colon =
+            |t: &crate::parse::Tok| matches!(t.kind, TokKind::Punct { .. }) && t.text == ":";
         body.windows(3).find_map(|w| {
             let (a, b) = (&w[1], &w[2]);
             let variant = b.kind == TokKind::Ident
@@ -275,16 +278,30 @@ impl Rule {
 
     /// Calls of a function whose body tests a forbidden name (`alias_sources`), in judged files.
     fn aliases(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        let (Some(re), Some(src), Some(cfg)) = (&self.ident, &self.alias_sources, &self.p.forbid_identifiers) else {
+        let (Some(re), Some(src), Some(cfg)) =
+            (&self.ident, &self.alias_sources, &self.p.forbid_identifiers)
+        else {
             return;
         };
         // Each alias: its name -> (defining file, line, why).
-        let mut alias: std::collections::BTreeMap<String, (String, u32, String)> = std::collections::BTreeMap::new();
-        let sources: Vec<&ParsedFile> = ctx.ws.files.iter().filter(|f| src.is_match(&f.path)).collect();
+        let mut alias: std::collections::BTreeMap<String, (String, u32, String)> =
+            std::collections::BTreeMap::new();
+        let sources: Vec<&ParsedFile> = ctx
+            .ws
+            .files
+            .iter()
+            .filter(|f| src.is_match(&f.path))
+            .collect();
         for f in &sources {
-            for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof) {
+            for func in f
+                .fns
+                .iter()
+                .filter(|x| x.has_body && x.mode != FnMode::Proof)
+            {
                 if let Some(why) = Self::family_test(re, Self::body(f, func)) {
-                    alias.entry(func.name.clone()).or_insert_with(|| (f.path.clone(), func.line, why));
+                    alias
+                        .entry(func.name.clone())
+                        .or_insert_with(|| (f.path.clone(), func.line, why));
                 }
             }
         }
@@ -292,12 +309,20 @@ impl Rule {
         for _ in 0..3 {
             let mut more = Vec::new();
             for f in &sources {
-                for func in f.fns.iter().filter(|x| x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)) {
+                for func in f.fns.iter().filter(|x| {
+                    x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)
+                }) {
                     let body = Self::body(f, func);
                     if let Some(w) = body.windows(2).find(|w| {
-                        w[0].kind == TokKind::Ident && alias.contains_key(&w[0].text) && w[1].kind == TokKind::Open && w[1].text == "("
+                        w[0].kind == TokKind::Ident
+                            && alias.contains_key(&w[0].text)
+                            && w[1].kind == TokKind::Open
+                            && w[1].text == "("
                     }) {
-                        more.push((func.name.clone(), (f.path.clone(), func.line, format!("calls `{}`", w[0].text))));
+                        more.push((
+                            func.name.clone(),
+                            (f.path.clone(), func.line, format!("calls `{}`", w[0].text)),
+                        ));
                     }
                 }
             }
@@ -309,20 +334,27 @@ impl Rule {
         if alias.is_empty() {
             return;
         }
-        let help = cfg.help.as_deref().unwrap_or("take the value as data or a parameter instead of naming it here");
+        let help = cfg
+            .help
+            .as_deref()
+            .unwrap_or("take the value as data or a parameter instead of naming it here");
         for f in ctx.files() {
             for w in f.tokens.windows(2) {
                 let (t, next) = (&w[0], &w[1]);
                 if t.kind != TokKind::Ident || next.kind != TokKind::Open || next.text != "(" {
                     continue;
                 }
-                if let Some((at, line, why)) = alias.get(&t.text).filter(|(at, _, _)| *at != f.path) {
+                if let Some((at, line, why)) = alias.get(&t.text).filter(|(at, _, _)| *at != f.path)
+                {
                     out.push(
                         Diagnostic::at(
                             &f.path,
                             t.line,
                             t.col,
-                            format!("`{}` is a test of a forbidden name ({why}, {at}:{line})", t.text),
+                            format!(
+                                "`{}` is a test of a forbidden name ({why}, {at}:{line})",
+                                t.text
+                            ),
                         )
                         .help(help),
                     );
@@ -625,7 +657,12 @@ mod tests {
         let user = "verus! {\nfn f(k: &OpX, s: Op) -> bool { latent_kind(s) || wrapped(k) || neutral(k) || module_path() > 0 }\n\
                     spec fn g(s: Op) -> bool { latent_kind_exec(s) }\nproof fn h(s: Op) { lemma_mla_only(s); }\n}\n";
         let cfg = "forbid_identifiers = { pattern = \"(^|_)(?i:mla)(_|$)|Mla([A-Z0-9_]|$)\", alias_sources = [\"shared/**\"] }";
-        let d = check_snippet("crate_hygiene", cfg, &[("shared/src/lib.rs", shared), ("user/src/lib.rs", user)]).unwrap();
+        let d = check_snippet(
+            "crate_hygiene",
+            cfg,
+            &[("shared/src/lib.rs", shared), ("user/src/lib.rs", user)],
+        )
+        .unwrap();
         let mut m: Vec<_> = d
             .iter()
             .filter(|d| d.message.contains("is a test of a forbidden name"))
@@ -636,9 +673,22 @@ mod tests {
         // aliases; neutral, the module path `crate::mla` and the proof fn are not.
         assert_eq!(m.len(), 3, "{m:#?}");
         assert!(m.iter().all(|x| x.starts_with("user/src/lib.rs")), "{m:#?}");
-        assert!(m.iter().any(|x| x.contains("`latent_kind` is a test of a forbidden name (is Mla, shared/src/lib.rs:2)")), "{m:#?}");
-        assert!(m.iter().any(|x| x.contains("`latent_kind_exec`") && x.contains("::Mla")), "{m:#?}");
-        assert!(m.iter().any(|x| x.contains("`wrapped`") && x.contains("calls `latent_kind_exec`")), "{m:#?}");
+        assert!(
+            m.iter().any(|x| x.contains(
+                "`latent_kind` is a test of a forbidden name (is Mla, shared/src/lib.rs:2)"
+            )),
+            "{m:#?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("`latent_kind_exec`") && x.contains("::Mla")),
+            "{m:#?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("`wrapped`") && x.contains("calls `latent_kind_exec`")),
+            "{m:#?}"
+        );
     }
 
     #[test]
