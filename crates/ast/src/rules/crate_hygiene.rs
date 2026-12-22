@@ -23,10 +23,11 @@
 //! verified_needs_verus = true         # a crate with `[package.metadata.verus] verify = true` verifies something
 //! ```
 //!
-//! `forbid_identifiers.alias_sources`: a function defined in a file these globs match (any file of
-//! the workspace, judged or not) whose body tests a forbidden name (`x is Foo`, a path `E::Foo` in a
+//! `forbid_identifiers.alias_sources`: a predicate (a spec or exec function returning `bool`) defined
+//! in a file these globs match (any file of the workspace, judged or not) whose body tests a forbidden
+//! name (`x is Foo`, a path `E::Foo` in a
 //! match arm or `matches!`; the name starts with a capital letter, so it is a variant, not a module)
-//! is an alias of that test, whatever its own name, and so is a function there whose body calls an
+//! is an alias of that test, whatever its own name, and so is a predicate there whose body calls an
 //! alias. Every call of an alias in a judged file is a finding, so a test the identifier check
 //! refuses cannot return under a neutral name. A call counts only where it can reach the alias: in
 //! the alias's crate (in a file with no function of that name), or in a file that imports it from
@@ -281,6 +282,14 @@ impl Rule {
         })
     }
 
+    /// A function an alias can be: a spec or exec predicate (it returns `bool`, `(r: bool)`) with a
+    /// body. A function of another type that dispatches on every kind (a per-kind table) is not a
+    /// test of one family.
+    fn predicate(x: &crate::parse::FnInfo) -> bool {
+        let out = x.output.trim_start_matches('(').trim_end_matches(')');
+        x.has_body && x.mode != FnMode::Proof && out.rsplit(':').next() == Some("bool")
+    }
+
     /// Does a call of `name` in `f` reach the function of that name in crate `home` (its index)? Only a
     /// call the file can resolve to it counts, so a function of the same name elsewhere is not taken
     /// for it: `f` is in `home` and defines no function of that name itself, or `f` imports it from
@@ -323,7 +332,7 @@ impl Rule {
             for func in f
                 .fns
                 .iter()
-                .filter(|x| x.has_body && x.mode != FnMode::Proof)
+                .filter(|x| Self::predicate(x))
             {
                 if let Some(why) = Self::family_test(re, Self::body(f, func)) {
                     alias
@@ -338,7 +347,7 @@ impl Rule {
             let mut more = Vec::new();
             for f in &sources {
                 for func in f.fns.iter().filter(|x| {
-                    x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)
+                    Self::predicate(x) && !alias.contains_key(&x.name)
                 }) {
                     let calls = Self::body(f, func).windows(2).find(|w| {
                         w[0].kind == TokKind::Ident
@@ -686,8 +695,9 @@ mod tests {
                       pub fn wrapped(k: &OpX) -> bool { latent_kind_exec(k) && true }\n\
                       pub fn neutral(k: &OpX) -> bool { k.width() > 0 }\n\
                       proof fn lemma_mla_only(k: Op) { assert(k is Mla); }\n\
-                      pub fn module_path() -> u8 { crate::mla::rows() }\n}\n";
-        let user = "verus! {\nfn f(k: &OpX, s: Op) -> bool { latent_kind(s) || wrapped(k) || neutral(k) || module_path() > 0 }\n\
+                      pub fn module_path() -> u8 { crate::mla::rows() }\n\
+                      pub fn parts(k: &OpX) -> u8 { match k { OpX::Mla { .. } => 3, _ => 1 } }\n}\n";
+        let user = "verus! {\nfn f(k: &OpX, s: Op) -> bool { latent_kind(s) || wrapped(k) || neutral(k) || module_path() > 0 || parts(k) > 0 }\n\
                     spec fn g(s: Op) -> bool { latent_kind_exec(s) }\nproof fn h(s: Op) { lemma_mla_only(s); }\n}\n";
         let cfg = "forbid_identifiers = { pattern = \"(^|_)(?i:mla)(_|$)|Mla([A-Z0-9_]|$)\", alias_sources = [\"shared/src/mla.rs\"] }";
         // `user2` imports the alias from `shared`; `other` calls a function of the same name it cannot
@@ -715,7 +725,8 @@ mod tests {
             .collect();
         m.sort();
         // latent_kind (`is Mla`), latent_kind_exec (`::Mla` in a match arm) and wrapped (calls one) are
-        // aliases; neutral, the module path `crate::mla` and the proof fn are not.
+        // aliases; neutral, the module path `crate::mla`, the proof fn and the per-kind table `parts` (not a
+        // predicate) are not.
         assert_eq!(m.len(), 4, "{m:#?}");
         assert_eq!(
             m.iter()
