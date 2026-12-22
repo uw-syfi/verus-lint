@@ -13,8 +13,8 @@
 //! A read whose receiver the file does not state (a method's return, an untyped closure
 //! parameter) is not counted: the count is a floor of the reads, never a false alarm.
 //!
-//! `tagged`: a read whose enclosing function carries a comment with this tag (`TRACK1-DELETE`) is
-//! a bridge. `tagged_only = false` (the default) skips bridges; `true` counts only bridges, so two
+//! `tagged`: a read whose enclosing function carries a comment with this tag (`TRACK1-DELETE`), in
+//! its body or in the comment and attribute lines right above it, is a bridge. `tagged_only = false` (the default) skips bridges; `true` counts only bridges, so two
 //! instances give the reads and the bridges separate budgets.
 //!
 //! ```toml
@@ -194,18 +194,19 @@ impl Rule {
             let b = toks.partition_point(|t| (t.line, t.col) <= end).max(a);
             let body = &toks[a..b];
             if let Some(tag) = &self.p.tagged {
-                // The function's lines and the three above it (0-based indexes).
-                let first = func.line.saturating_sub(1).saturating_sub(3);
-                let tagged = f
-                    .source
-                    .lines()
-                    .skip(first as usize)
-                    .take(func.end_line.saturating_sub(first) as usize)
-                    .any(|l| {
-                        l.contains("//")
-                            && l.split_once("//")
-                                .is_some_and(|(_, c)| c.contains(tag.as_str()))
-                    });
+                // The function's own lines and the comment and attribute lines right above it.
+                let lines: Vec<&str> = f.source.lines().collect();
+                let mut first = func.line.saturating_sub(1) as usize;
+                while first > 0 && {
+                    let l = lines.get(first - 1).map_or("", |l| l.trim_start());
+                    l.starts_with("//") || l.starts_with("#[")
+                } {
+                    first -= 1;
+                }
+                let last = (func.end_line as usize).min(lines.len());
+                let tagged = lines.get(first..last).unwrap_or(&[]).iter().any(|l| {
+                    l.split_once("//").is_some_and(|(_, c)| c.contains(tag.as_str()))
+                });
                 if tagged != self.p.tagged_only {
                     continue;
                 }
