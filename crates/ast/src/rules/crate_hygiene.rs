@@ -28,7 +28,9 @@
 //! match arm or `matches!`; the name starts with a capital letter, so it is a variant, not a module)
 //! is an alias of that test, whatever its own name, and so is a function there whose body calls an
 //! alias. Every call of an alias in a judged file is a finding, so a test the identifier check
-//! refuses cannot return under a neutral name. Findings then depend on other files: the instance's
+//! refuses cannot return under a neutral name. A call counts only where it can reach the alias: in
+//! the alias's crate (in a file with no function of that name), or in a file that imports it from
+//! that crate (a `use` path or glob, or a call path naming the crate). Findings then depend on other files: the instance's
 //! scope is the workspace.
 //!
 //! `verified_needs_verus`: a crate whose manifest sets `[package.metadata.verus] verify = true` must
@@ -276,6 +278,27 @@ impl Rule {
         })
     }
 
+    /// Does a call of `name` in `f` reach the function of that name in crate `home` (its index)? Only a
+    /// call the file can resolve to it counts, so a function of the same name elsewhere is not taken
+    /// for it: `f` is in `home` and defines no function of that name itself, or `f` imports it from
+    /// `home` (a `use` path, a glob of one of `home`'s modules, or a call path naming `home`).
+    fn reaches(ctx: &WorkspaceCtx<'_>, f: &ParsedFile, name: &str, home: Option<usize>) -> bool {
+        let Some(home) = home else {
+            return false;
+        };
+        if f.crate_index == Some(home) {
+            return !f.fns.iter().any(|x| x.name == name);
+        }
+        let lib = ctx.ws.crates[home].name.replace('-', "_");
+        let from_home = |p: &str| p == lib || p.starts_with(&format!("{lib}::"));
+        f.use_paths.iter().any(|u| {
+            from_home(&u.path) && (u.path.ends_with(&format!("::{name}")) || u.path.ends_with("::*"))
+        }) || f
+            .expr_paths
+            .iter()
+            .any(|e| from_home(&e.path) && e.path.ends_with(&format!("::{name}")))
+    }
+
     /// Calls of a function whose body tests a forbidden name (`alias_sources`), in judged files.
     fn aliases(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let (Some(re), Some(src), Some(cfg)) =
@@ -283,46 +306,47 @@ impl Rule {
         else {
             return;
         };
-        // Each alias: its name -> (defining file, line, why).
-        let mut alias: std::collections::BTreeMap<String, (String, u32, String)> =
-            std::collections::BTreeMap::new();
+        // Each alias: its name -> (defining file, its crate, line, why).
+        type Alias = (String, Option<usize>, u32, String);
+        let mut alias: std::collections::BTreeMap<String, Alias> = std::collections::BTreeMap::new();
         let sources: Vec<&ParsedFile> = ctx
             .ws
             .files
             .iter()
             .filter(|f| src.is_match(&f.path))
             .collect();
-        for f in &sources {
-            for func in f
-                .fns
+        let candidates = |f: &'_ ParsedFile| {
+            f.fns
                 .iter()
                 .filter(|x| x.has_body && x.mode != FnMode::Proof)
-            {
+                .collect::<Vec<_>>()
+        };
+        for f in &sources {
+            for func in candidates(f) {
                 if let Some(why) = Self::family_test(re, Self::body(f, func)) {
                     alias
                         .entry(func.name.clone())
-                        .or_insert_with(|| (f.path.clone(), func.line, why));
+                        .or_insert_with(|| (f.path.clone(), f.crate_index, func.line, why));
                 }
             }
         }
-        // A function there whose body calls an alias is one too (three rounds reach a chain of three).
+        // A function there whose body calls an alias it reaches is one too (three rounds reach a
+        // chain of three).
         for _ in 0..3 {
             let mut more = Vec::new();
             for f in &sources {
-                for func in f.fns.iter().filter(|x| {
-                    x.has_body && x.mode != FnMode::Proof && !alias.contains_key(&x.name)
-                }) {
-                    let body = Self::body(f, func);
-                    if let Some(w) = body.windows(2).find(|w| {
+                for func in candidates(f).into_iter().filter(|x| !alias.contains_key(&x.name)) {
+                    let calls = Self::body(f, func).windows(2).find(|w| {
                         w[0].kind == TokKind::Ident
-                            && alias.contains_key(&w[0].text)
                             && w[1].kind == TokKind::Open
                             && w[1].text == "("
-                    }) {
-                        more.push((
-                            func.name.clone(),
-                            (f.path.clone(), func.line, format!("calls `{}`", w[0].text)),
-                        ));
+                            && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
+                                *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
+                            })
+                    });
+                    if let Some(w) = calls {
+                        let why = format!("calls `{}`", w[0].text);
+                        more.push((func.name.clone(), (f.path.clone(), f.crate_index, func.line, why)));
                     }
                 }
             }
@@ -344,8 +368,10 @@ impl Rule {
                 if t.kind != TokKind::Ident || next.kind != TokKind::Open || next.text != "(" {
                     continue;
                 }
-                if let Some((at, line, why)) = alias.get(&t.text).filter(|(at, _, _)| *at != f.path)
-                {
+                let Some((at, home, line, why)) = alias.get(&t.text) else {
+                    continue;
+                };
+                if *at != f.path && Self::reaches(ctx, f, &t.text, *home) {
                     out.push(
                         Diagnostic::at(
                             &f.path,
@@ -656,11 +682,23 @@ mod tests {
                       pub fn module_path() -> u8 { crate::mla::rows() }\n}\n";
         let user = "verus! {\nfn f(k: &OpX, s: Op) -> bool { latent_kind(s) || wrapped(k) || neutral(k) || module_path() > 0 }\n\
                     spec fn g(s: Op) -> bool { latent_kind_exec(s) }\nproof fn h(s: Op) { lemma_mla_only(s); }\n}\n";
-        let cfg = "forbid_identifiers = { pattern = \"(^|_)(?i:mla)(_|$)|Mla([A-Z0-9_]|$)\", alias_sources = [\"shared/**\"] }";
+        let cfg = "forbid_identifiers = { pattern = \"(^|_)(?i:mla)(_|$)|Mla([A-Z0-9_]|$)\", alias_sources = [\"shared/src/mla.rs\"] }";
+        // `user2` imports the alias from `shared`; `other` calls a function of the same name it cannot
+        // reach (no import), which is not taken for it.
+        let user2 = "use shared::latent_kind;\nfn u(s: Op) -> bool { latent_kind(s) }\n";
+        let other = "fn latent_kind(s: u8) -> bool { s > 0 }\nfn o() -> bool { latent_kind(1) }\n";
         let d = check_snippet(
             "crate_hygiene",
             cfg,
-            &[("shared/src/lib.rs", shared), ("user/src/lib.rs", user)],
+            &[
+                ("shared/Cargo.toml", "[package]\nname = \"shared\"\n"),
+                ("shared/src/mla.rs", shared),
+                ("shared/src/user.rs", user),
+                ("user2/Cargo.toml", "[package]\nname = \"user2\"\n"),
+                ("user2/src/lib.rs", user2),
+                ("other/Cargo.toml", "[package]\nname = \"other\"\n"),
+                ("other/src/lib.rs", other),
+            ],
         )
         .unwrap();
         let mut m: Vec<_> = d
@@ -671,12 +709,11 @@ mod tests {
         m.sort();
         // latent_kind (`is Mla`), latent_kind_exec (`::Mla` in a match arm) and wrapped (calls one) are
         // aliases; neutral, the module path `crate::mla` and the proof fn are not.
-        assert_eq!(m.len(), 3, "{m:#?}");
-        assert!(m.iter().all(|x| x.starts_with("user/src/lib.rs")), "{m:#?}");
+        assert_eq!(m.len(), 4, "{m:#?}");
+        assert_eq!(m.iter().filter(|x| x.starts_with("shared/src/user.rs")).count(), 3, "{m:#?}");
         assert!(
-            m.iter().any(|x| x.contains(
-                "`latent_kind` is a test of a forbidden name (is Mla, shared/src/lib.rs:2)"
-            )),
+            m.iter().any(|x| x.starts_with("user2/src/lib.rs")
+                && x.contains("`latent_kind` is a test of a forbidden name (is Mla, shared/src/mla.rs:2)")),
             "{m:#?}"
         );
         assert!(
