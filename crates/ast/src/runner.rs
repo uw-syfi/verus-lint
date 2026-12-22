@@ -24,6 +24,19 @@ pub struct RunOptions {
     /// Read and store the findings of file-scope rule instances per file here
     /// ([`ParseCache::findings_key`]); findings are the same with or without it.
     pub cache: Option<Arc<ParseCache>>,
+    /// Also report each finding an allow comment keeps out, at level `allow` (it never fails a
+    /// run), its message naming the comment's line and reason: the baseline an `overridable`
+    /// instance keeps beside the code, listed (a gate compares it across revisions).
+    pub allowed: bool,
+}
+
+/// A finding an allow comment covered: its file (index in the workspace), the comment's line,
+/// the comment's reason (empty: the finding stays) and the finding.
+struct Kept {
+    file: usize,
+    line: u32,
+    reason: String,
+    finding: Diagnostic,
 }
 
 /// One file's cached file-scope findings: those read from the cache, and those computed in
@@ -226,8 +239,7 @@ fn normalize(root: &std::path::Path, p: &str) -> String {
 
 /// The findings of `inst` over the files `in_scope` selects, after allow comments and the
 /// test-code policy (not yet filtered by `--changed`, except that file-scope rules skip files
-/// `keep_file` rejects). Each allow comment that covers a finding is added to `used` (file index,
-/// line) when given.
+/// `keep_file` rejects). Each finding an allow comment covers is added to `kept` when given.
 fn findings(
     ws: &Workspace,
     index: &HashMap<&str, usize>,
@@ -235,7 +247,7 @@ fn findings(
     in_scope: &[bool],
     keep_file: &(dyn Fn(&str) -> bool + Sync),
     cache: Option<&[FileFindings]>,
-    mut used: Option<&mut HashSet<(usize, u32)>>,
+    mut kept: Option<&mut Vec<Kept>>,
 ) -> Vec<Diagnostic> {
     let ctx = WorkspaceCtx { ws, in_scope };
     // A file-scope rule's findings in a file depend on that file alone (and on the instance's
@@ -271,8 +283,13 @@ fn findings(
             && d.line > 0
             && let Some((line, reason)) = allow_comment(f, d.line, &inst.id, kind)
         {
-            if let (Some(u), Some(i)) = (used.as_deref_mut(), at) {
-                u.insert((i, line));
+            if let (Some(k), Some(i)) = (kept.as_deref_mut(), at) {
+                k.push(Kept {
+                    file: i,
+                    line,
+                    reason: reason.clone(),
+                    finding: d.clone(),
+                });
             }
             if !reason.is_empty() {
                 return false;
@@ -421,12 +438,12 @@ fn instance_findings(
     ws: &Workspace,
     index: &HashMap<&str, usize>,
     inst: &Instance,
-    changed: Option<&BTreeSet<String>>,
-    changed_crates: &BTreeSet<usize>,
+    changed: Option<(&BTreeSet<String>, &BTreeSet<usize>)>,
     keep_file: &(dyn Fn(&str) -> bool + Sync),
     file_cache: Option<&[FileFindings]>,
+    allowed: bool,
 ) -> Vec<Diagnostic> {
-    let mut used = HashSet::new();
+    let mut kept = Vec::new();
     let mut out = findings(
         ws,
         index,
@@ -434,7 +451,7 @@ fn instance_findings(
         &inst.in_scope,
         keep_file,
         file_cache,
-        Some(&mut used),
+        Some(&mut kept),
     );
     out.retain(|d| {
         let file = d
@@ -444,8 +461,8 @@ fn instance_findings(
         match (inst.rule.scope(), changed) {
             (_, None) | (Scope::Workspace, _) => true,
             (Scope::File, Some(_)) => d.file.as_deref().is_none_or(keep_file),
-            (Scope::Crate, Some(_)) => {
-                file.is_none_or(|f| f.crate_index.is_some_and(|c| changed_crates.contains(&c)))
+            (Scope::Crate, Some((_, crates))) => {
+                file.is_none_or(|f| f.crate_index.is_some_and(|c| crates.contains(&c)))
             }
         }
     });
@@ -455,7 +472,20 @@ fn instance_findings(
         out.extend(unused_excludes(ws, index, inst, u, file_cache));
     }
     if changed.is_none() && inst.report_unused_allow {
+        let used: HashSet<(usize, u32)> = kept.iter().map(|k| (k.file, k.line)).collect();
         out.extend(unused_allows(ws, inst, &used));
+    }
+    if allowed {
+        out.extend(kept.into_iter().filter(|k| !k.reason.is_empty()).map(|k| {
+            let mut d = k.finding;
+            d.level = Level::Allow;
+            let _ = write!(
+                d.message,
+                " (kept out by the allow comment on line {}: {})",
+                k.line, k.reason
+            );
+            d
+        }));
     }
     for d in &mut out {
         d.rule.clone_from(&inst.id);
@@ -524,10 +554,10 @@ pub fn run(
                 ws,
                 &index,
                 inst,
-                changed.as_ref(),
-                &changed_crates,
+                changed.as_ref().map(|c| (c, &changed_crates)),
                 &keep_file,
                 file_cache,
+                opts.allowed,
             )
         })
         .collect();

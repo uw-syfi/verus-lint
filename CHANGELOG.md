@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.56
+
+- `--allowed`: also print each finding an allow comment keeps out, at level `allow` (it never fails a run), its
+  message ending `(kept out by the allow comment on line N: <reason>)`. A gate can then compare an `overridable`
+  instance's baseline (its allow comments) across two revisions from the tool's own output, without reading the
+  source itself.
+
 ## 0.8.55
 
 - `report_unused_allow = true` (any instance; needs `overridable`): an allow comment naming the instance or its
