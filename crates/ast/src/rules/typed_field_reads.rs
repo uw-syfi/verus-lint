@@ -177,11 +177,13 @@ impl Rule {
             let b = toks.partition_point(|t| (t.line, t.col) <= end).max(a);
             let body = &toks[a..b];
             if let Some(tag) = &self.p.tagged {
+                // The function's lines and the three above it (0-based indexes).
+                let first = func.line.saturating_sub(1).saturating_sub(3);
                 let tagged = f
                     .source
                     .lines()
-                    .skip(func.line.saturating_sub(4) as usize)
-                    .take((func.end_line + 1).saturating_sub(func.line.saturating_sub(4)) as usize)
+                    .skip(first as usize)
+                    .take(func.end_line.saturating_sub(first) as usize)
                     .any(|l| l.contains("//") && l.split_once("//").is_some_and(|(_, c)| c.contains(tag.as_str())));
                 if tagged != self.p.tagged_only {
                     continue;
