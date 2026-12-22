@@ -12,6 +12,7 @@ pub mod doc_link_targets;
 pub mod forbid_binder_type;
 pub mod forbid_item_names;
 pub mod forbid_member_or_str;
+pub mod typed_field_reads;
 pub mod forbid_path_in_external_body_ensures;
 pub mod forbid_trusted_producer;
 pub mod forbid_type_pattern;
@@ -253,6 +254,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             forbid_member_or_str::ID,
             forbid_member_or_str::SUMMARY,
             forbid_member_or_str::factory,
+        ),
+        (
+            typed_field_reads::ID,
+            typed_field_reads::SUMMARY,
+            typed_field_reads::factory,
         ),
         (
             heavy_open_spec::ID,
