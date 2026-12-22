@@ -328,18 +328,21 @@ impl Rule {
         // A listed name that tests no forbidden name (directly or through an alias) is a stale entry.
         for name in &cfg.alias_allow {
             let live = sources.iter().any(|f| {
-                f.fns.iter().filter(|x| Self::predicate(x) && x.name == *name).any(|x| {
-                    let body = Self::body(f, x);
-                    Self::family_test(re, body).is_some()
-                        || body.windows(2).any(|w| {
-                            w[0].kind == TokKind::Ident
-                                && w[1].kind == TokKind::Open
-                                && w[1].text == "("
-                                && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
-                                    *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
-                                })
-                        })
-                })
+                f.fns
+                    .iter()
+                    .filter(|x| Self::predicate(x) && x.name == *name)
+                    .any(|x| {
+                        let body = Self::body(f, x);
+                        Self::family_test(re, body).is_some()
+                            || body.windows(2).any(|w| {
+                                w[0].kind == TokKind::Ident
+                                    && w[1].kind == TokKind::Open
+                                    && w[1].text == "("
+                                    && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
+                                        *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
+                                    })
+                            })
+                    })
             });
             if !live {
                 out.push(Diagnostic::workspace(format!(
@@ -382,11 +385,11 @@ impl Rule {
         for _ in 0..3 {
             let mut more = Vec::new();
             for f in &sources {
-                for func in f
-                    .fns
-                    .iter()
-                    .filter(|x| Self::predicate(x) && !alias.contains_key(&x.name) && !cfg.alias_allow.contains(&x.name))
-                {
+                for func in f.fns.iter().filter(|x| {
+                    Self::predicate(x)
+                        && !alias.contains_key(&x.name)
+                        && !cfg.alias_allow.contains(&x.name)
+                }) {
                     let calls = Self::body(f, func).windows(2).find(|w| {
                         w[0].kind == TokKind::Ident
                             && w[1].kind == TokKind::Open
@@ -804,12 +807,18 @@ mod tests {
         let d = check_snippet(
             "crate_hygiene",
             cfg,
-            &[("a/Cargo.toml", "[package]\nname = \"a\"\n"), ("a/src/mla.rs", shared), ("a/src/user.rs", user)],
+            &[
+                ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+                ("a/src/mla.rs", shared),
+                ("a/src/user.rs", user),
+            ],
         )
         .unwrap();
         let m: Vec<_> = d
             .iter()
-            .filter(|d| d.message.contains("forbidden name") && !d.message.starts_with("forbidden name"))
+            .filter(|d| {
+                d.message.contains("forbidden name") && !d.message.starts_with("forbidden name")
+            })
             .map(|d| d.message.clone())
             .collect();
         // The listed latent_kind is no alias, so neither is routed (it reached the test only through it);
