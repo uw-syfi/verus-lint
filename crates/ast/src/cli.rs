@@ -52,6 +52,10 @@ pub struct AstArgs {
     /// each distinct file once. Findings are the same with or without it.
     #[arg(long, value_name = "DIR")]
     pub parse_cache: Option<PathBuf>,
+    /// Also print each finding an allow comment keeps out, at level `allow` (never failing the
+    /// run), with the comment's line and reason: an `overridable` instance's baseline, listed.
+    #[arg(long)]
+    pub allowed: bool,
 }
 
 #[derive(Parser)]
@@ -144,6 +148,7 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
             rules: a.rules.clone(),
             changed: a.changed.clone(),
             cache: cache.clone(),
+            allowed: a.allowed,
         },
     )?;
     match a.format {

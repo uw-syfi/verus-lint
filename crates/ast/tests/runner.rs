@@ -290,6 +290,7 @@ fn unused_allow_run(
     report: bool,
     overridable: bool,
     changed: Option<Vec<String>>,
+    allowed: bool,
 ) -> Result<Vec<String>, String> {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
@@ -326,6 +327,7 @@ fn unused_allow_run(
     let opts = RunOptions {
         rules: vec![],
         changed,
+        allowed,
         ..RunOptions::default()
     };
     let rep =
@@ -337,7 +339,7 @@ fn unused_allow_run(
 fn unused_allow_comments_are_reported() {
     // The used comment passes; the bare one leaves its finding (and is not stale twice); the
     // stale one is a finding; another rule's comment, a string and test code are not ours.
-    let d = unused_allow_run(true, true, None).unwrap();
+    let d = unused_allow_run(true, true, None, false).unwrap();
     assert_eq!(d.len(), 2, "{d:#?}");
     assert!(
         d[0].starts_with("error[no-print]: lib/a/src/lib.rs:7:"),
@@ -357,16 +359,30 @@ fn unused_allow_comments_are_reported() {
 
 #[test]
 fn unused_allow_is_off_by_default_on_changed_runs_and_needs_overridable() {
-    let d = unused_allow_run(false, true, None).unwrap();
+    let d = unused_allow_run(false, true, None, false).unwrap();
     assert!(d.len() == 1 && d[0].contains("gives no reason"), "{d:#?}");
-    let d = unused_allow_run(true, true, Some(vec!["lib/a/src/lib.rs".into()])).unwrap();
+    let d = unused_allow_run(true, true, Some(vec!["lib/a/src/lib.rs".into()]), false).unwrap();
     assert!(
         d.iter().all(|l| !l.contains("keeps out no finding")),
         "{d:#?}"
     );
-    let e = unused_allow_run(true, false, None).unwrap_err();
+    let e = unused_allow_run(true, false, None, false).unwrap_err();
     assert!(
         e.contains("`report_unused_allow` needs `overridable`"),
         "{e}"
+    );
+}
+
+#[test]
+fn allowed_lists_the_findings_allow_comments_keep_out() {
+    // With --allowed the kept finding prints at level allow, naming its comment; the bare one is
+    // still a plain finding, and nothing else changes.
+    let d = unused_allow_run(true, true, None, true).unwrap();
+    assert_eq!(d.len(), 3, "{d:#?}");
+    assert!(
+        d.iter()
+            .any(|l| l.starts_with("allow[no-print]: lib/a/src/lib.rs:3:")
+                && l.contains("(kept out by the allow comment on line 2: the demo prints)")),
+        "{d:#?}"
     );
 }

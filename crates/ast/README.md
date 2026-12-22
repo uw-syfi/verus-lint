@@ -16,6 +16,7 @@ verus-lint-ast --config verus-lint.toml         # every rule instance in [ast.ru
 verus-lint-ast --rule no-exec-in-spec           # one instance (or every instance of a rule id)
 verus-lint-ast --changed spec/a/src/lib.rs      # only findings these files can affect
 verus-lint-ast --parse-cache DIR               # reuse parses and file-scope findings across runs
+verus-lint-ast --allowed                        # also the findings allow comments keep out, at level allow
 verus-lint-ast --list-rules                     # registered rules and configured instances
 ```
 
