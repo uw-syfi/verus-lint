@@ -18,6 +18,16 @@
 //!   every included crate (and nothing else); the `loc` caps still bound the code, and a cap
 //!   finding prints the per-crate counts.
 //!
+//! With `unsafe_traits = true` (beside `forbid = ["unsafe"]`), two uses of `unsafe` that hold no
+//! unsafe operation are judged by what they are, not by the token:
+//!
+//! * an `unsafe trait` declaration is accepted anywhere if its body holds no other `unsafe`
+//!   token (no unsafe fn, no unsafe block): the keyword only marks who may implement it;
+//! * an `unsafe impl` of a trait some file of the workspace declares that way is accepted only
+//!   in a crate Verus verifies (`[package.metadata.verus] verify = true`), so a plain-Rust crate
+//!   (say one with `forbid(unsafe_code)`) cannot implement it. Every other `unsafe impl`
+//!   (`Send`, `Sync`, a trait declared outside the workspace) stays refused.
+//!
 //! A ledger path (`ledger.file`, `require_tag.ledger`) names a file or a directory. In a directory
 //! ledger each `.md` file holds one row, named by its path relative to the directory without
 //! `.md`: a tag's row exists when its file does, and a body row filed under another row's name is
@@ -48,7 +58,7 @@
 
 use crate::diag::Diagnostic;
 use crate::ledger::{Ledger, backticked, count};
-use crate::parse::{FnInfo, ParsedFile, Tok};
+use crate::parse::{FnInfo, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -274,10 +284,15 @@ struct Params {
     require_tag: Option<TagCfg>,
     loc: Option<LocCfg>,
     ledger: Option<LedgerCfg>,
+    /// Judge `unsafe trait` declarations and `unsafe impl`s of them by what they hold (module docs).
+    #[serde(default)]
+    unsafe_traits: bool,
 }
 
 struct Rule {
     p: Params,
+    /// The traits the workspace declares `unsafe trait` with no unsafe item, built once.
+    declared: std::sync::OnceLock<std::collections::BTreeSet<String>>,
     forbid: Vec<Pattern>,
     tagged: Vec<Pattern>,
     tag: Option<regex::Regex>,
@@ -339,13 +354,106 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .and_then(|l| l.totals.as_ref())
         .map(|t| template(t, &["lines", "non_test"]))
         .transpose()?;
+    if p.unsafe_traits && !p.forbid.iter().any(|f| f == "unsafe") {
+        return Err(anyhow!(
+            "rule `{ID}`: `unsafe_traits` needs `forbid = [\"unsafe\"]`"
+        ));
+    }
     Ok(Box::new(Rule {
         p,
+        declared: std::sync::OnceLock::new(),
         forbid,
         tagged,
         tag,
         totals,
     }))
+}
+
+/// Index of the token closing the group opened at `open` (`toks.len()` when unclosed).
+fn group_end(toks: &[Tok], open: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().skip(open) {
+        match t.kind {
+            TokKind::Open => depth += 1,
+            TokKind::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
+/// For `unsafe` at `i` followed by `trait Name ... { body }`: the name, and whether the body
+/// holds no other `unsafe` token.
+fn unsafe_trait_decl(toks: &[Tok], i: usize) -> Option<(String, bool)> {
+    if !toks.get(i + 1)?.is_ident("trait") {
+        return None;
+    }
+    let name = toks
+        .get(i + 2)
+        .filter(|t| t.kind == TokKind::Ident)?
+        .text
+        .clone();
+    let open =
+        (i + 3..toks.len()).find(|&j| toks[j].kind == TokKind::Open && toks[j].text == "{")?;
+    let end = group_end(toks, open);
+    let clean = !toks[open..end].iter().any(|t| t.is_ident("unsafe"));
+    Some((name, clean))
+}
+
+/// For `unsafe` at `i` followed by `impl [<..>] Path for ..`: the trait's last path segment.
+fn unsafe_impl_trait(toks: &[Tok], i: usize) -> Option<String> {
+    if !toks.get(i + 1)?.is_ident("impl") {
+        return None;
+    }
+    let mut j = i + 2;
+    let mut angle = 0i32;
+    let mut last = None;
+    while j < toks.len() {
+        let t = &toks[j];
+        match t.kind {
+            TokKind::Punct { .. } if t.text == "<" => angle += 1,
+            TokKind::Punct { .. } if t.text == ">" => angle -= 1,
+            TokKind::Ident if angle == 0 && t.is_ident("for") => return last,
+            TokKind::Ident if angle == 0 => last = Some(t.text.clone()),
+            TokKind::Open if t.text == "{" => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+impl Rule {
+    /// `unsafe` at token `i` of `f` is an accepted `unsafe trait` declaration or an accepted
+    /// `unsafe impl` of one (module docs).
+    fn accepted_unsafe(&self, f: &ParsedFile, i: usize, ctx: &WorkspaceCtx<'_>) -> bool {
+        if let Some((_, clean)) = unsafe_trait_decl(&f.tokens, i) {
+            return clean;
+        }
+        let Some(name) = unsafe_impl_trait(&f.tokens, i) else {
+            return false;
+        };
+        let declared = self.declared.get_or_init(|| {
+            ctx.ws
+                .files
+                .iter()
+                .flat_map(|g| {
+                    (0..g.tokens.len())
+                        .filter(|&k| g.tokens[k].is_ident("unsafe"))
+                        .filter_map(|k| unsafe_trait_decl(&g.tokens, k))
+                        .filter(|(_, clean)| *clean)
+                        .map(|(n, _)| n)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        });
+        declared.contains(&name) && ctx.crate_of(f).is_some_and(|c| c.verified)
+    }
 }
 
 impl AstRule for Rule {
@@ -354,7 +462,11 @@ impl AstRule for Rule {
     }
 
     fn scope(&self) -> Scope {
-        if self.p.loc.is_some() || self.p.ledger.is_some() || self.p.require_tag.is_some() {
+        if self.p.loc.is_some()
+            || self.p.ledger.is_some()
+            || self.p.require_tag.is_some()
+            || self.p.unsafe_traits
+        {
             Scope::Workspace
         } else {
             Scope::File
@@ -371,6 +483,9 @@ impl AstRule for Rule {
         for pat in &self.forbid {
             for i in pat.find_in(f, aliases) {
                 let t = &f.tokens[i];
+                if self.p.unsafe_traits && pat.text == "unsafe" && self.accepted_unsafe(f, i, ctx) {
+                    continue;
+                }
                 out.push(
                     Diagnostic::at(&f.path, t.line, t.col, format!("`{}` {reason}", pat.text))
                         .help("trusted constructs live only in the allowlisted trusted crates; prove it instead, or move it there and inventory it"),
@@ -770,6 +885,76 @@ mod tests {
         .unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(d[0].file.as_deref(), Some("engine/src/lib.rs"));
+    }
+
+    const VERIFIED: &str = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n";
+    const PLAIN: &str = "[package]\nname = \"p\"\n";
+    const TRAITS: &str = "forbid = [\"unsafe\"]\nexclude = [\"tcb/**\"]\nunsafe_traits = true";
+
+    fn traits_findings(files: &[(&str, &str)]) -> Vec<String> {
+        check_snippet("tcb_boundary", TRAITS, files)
+            .unwrap()
+            .into_iter()
+            .map(|d| format!("{}:{}", d.file.unwrap_or_default(), d.line))
+            .collect()
+    }
+
+    #[test]
+    fn unsafe_trait_declaration_holding_nothing_unsafe_passes_anywhere() {
+        let decl = "pub unsafe trait VerifiedPolicy {\n    fn sound(&self) -> bool;\n}\n";
+        let d = traits_findings(&[("e/Cargo.toml", PLAIN), ("e/src/lib.rs", decl)]);
+        assert!(d.is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn unsafe_trait_declaration_with_an_unsafe_item_is_refused() {
+        let decl = "pub unsafe trait Raw {\n    unsafe fn poke(&self);\n}\n";
+        let d = traits_findings(&[("e/Cargo.toml", PLAIN), ("e/src/lib.rs", decl)]);
+        assert_eq!(d, ["e/src/lib.rs:1", "e/src/lib.rs:2"]);
+    }
+
+    #[test]
+    fn unsafe_impl_of_a_declared_trait_only_in_a_verified_crate() {
+        let decl = (
+            "e/src/lib.rs",
+            "pub unsafe trait VerifiedPolicy {\n    fn sound(&self) -> bool;\n}\n",
+        );
+        let imp = "struct R;\nunsafe impl<'a> e::VerifiedPolicy for R {\n    fn sound(&self) -> bool { true }\n}\n";
+        // a verified crate implements it: accepted
+        let d = traits_findings(&[
+            ("e/Cargo.toml", PLAIN),
+            decl,
+            ("v/Cargo.toml", VERIFIED),
+            ("v/src/lib.rs", imp),
+        ]);
+        assert!(d.is_empty(), "{d:?}");
+        // a plain-Rust crate implements it: refused
+        let d = traits_findings(&[
+            ("e/Cargo.toml", PLAIN),
+            decl,
+            ("p/Cargo.toml", PLAIN),
+            ("p/src/lib.rs", imp),
+        ]);
+        assert_eq!(d, ["p/src/lib.rs:2"]);
+    }
+
+    #[test]
+    fn unsafe_impl_send_and_unsafe_blocks_stay_refused_in_a_verified_crate() {
+        let src = "struct R;\nunsafe impl Send for R {}\nunsafe impl Sync for R {}\nfn f() { unsafe { g() } }\n";
+        let d = traits_findings(&[("v/Cargo.toml", VERIFIED), ("v/src/lib.rs", src)]);
+        assert_eq!(d, ["v/src/lib.rs:2", "v/src/lib.rs:3", "v/src/lib.rs:4"]);
+    }
+
+    #[test]
+    fn unsafe_traits_needs_forbid_unsafe() {
+        assert!(
+            check_snippet(
+                "tcb_boundary",
+                "forbid = [\"assume(\"]\nunsafe_traits = true",
+                &[("a/src/lib.rs", "")]
+            )
+            .is_err()
+        );
     }
 
     #[test]

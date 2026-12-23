@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.64
+
+- `tcb_boundary` gains `unsafe_traits = true` (beside `forbid = ["unsafe"]`): an `unsafe trait` declaration whose body
+  holds no other `unsafe` is accepted anywhere (the keyword only says who may implement it), and an `unsafe impl` of a
+  trait the workspace declares that way is accepted only in a crate Verus verifies. Every other `unsafe impl`
+  (`Send`, `Sync`, a trait declared elsewhere) and every unsafe block and fn stay refused. Without `forbid =
+  ["unsafe"]` the option is a config error.
+
 ## 0.8.63
 
 - `quarantined_syntax`: `modes` limits `patterns` to functions of the listed modes, so `choose` can be refused in
