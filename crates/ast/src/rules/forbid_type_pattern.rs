@@ -19,6 +19,15 @@
 //!   `static` (default: all).
 //! * `nested`: also match types nested inside the written type (default true). With `false` only
 //!   the whole written type is compared: `u32` then matches `x: u32` but not `x: Vec<u32>`.
+//! * `trait_signatures`: a type a trait method's declaration writes is part of that trait's
+//!   contract, so its implementers cannot avoid it. With `true`, a matching parameter or return
+//!   type is accepted in a method declared in a `trait` body, and in an impl of that trait's method
+//!   of the same name whose declaration (in any file of the workspace) has a matching type in the
+//!   same position kind (parameter or return). A free function, an inherent method, an impl of a
+//!   trait that does not write the type, a field, alias, const or static stays judged (default false).
+//! * `accept`: types that match a pattern but are accepted wherever they are written, each one
+//!   exact type (`Seq<Seq<Tensor>>`, an interface's own type); a type with an accepted one nested
+//!   inside a refused shape (`Seq<Seq<Seq<Tensor>>>`) is still found (default none).
 //! * `help`: what to use instead.
 //!
 //! ```toml
@@ -61,8 +70,16 @@ const fn yes() -> bool {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent on/off config keys, read once"
+)]
 struct Params {
     patterns: Vec<String>,
+    /// Types that match a pattern but are accepted wherever they are written (one exact type each,
+    /// `_` allowed as in `patterns`): a matching node that is one of these is not a finding.
+    #[serde(default)]
+    accept: Vec<String>,
     #[serde(default = "yes")]
     public_only: bool,
     #[serde(default = "yes")]
@@ -72,13 +89,21 @@ struct Params {
     positions: Option<Vec<String>>,
     #[serde(default = "yes")]
     nested: bool,
+    #[serde(default)]
+    trait_signatures: bool,
     help: Option<String>,
 }
+
+/// A trait method position whose declaration writes pattern `.3`: (trait, method, kind, pattern).
+type DeclKey = (String, String, SiteKind, usize);
 
 struct Rule {
     p: Params,
     pats: Vec<String>,
+    accepts: Vec<String>,
     positions: Vec<SiteKind>,
+    /// With `trait_signatures`: the declared positions of the workspace, built once.
+    declared: std::sync::OnceLock<std::collections::BTreeSet<DeclKey>>,
 }
 
 const POSITIONS: [(&str, SiteKind); 6] = [
@@ -117,7 +142,18 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
             })
             .collect::<Result<_>>()?,
     };
-    Ok(Box::new(Rule { p, pats, positions }))
+    let accepts = p
+        .accept
+        .iter()
+        .map(|s| s.split_whitespace().collect())
+        .collect();
+    Ok(Box::new(Rule {
+        p,
+        pats,
+        accepts,
+        positions,
+        declared: std::sync::OnceLock::new(),
+    }))
 }
 
 /// Does `name` match name pattern `pat` (exact, or `*` at either end standing for any prefix or suffix)?
@@ -179,12 +215,64 @@ const fn match_at(t: &[u8], mut i: usize, p: &[u8]) -> Option<usize> {
     Some(i)
 }
 
+impl Rule {
+    /// The nodes of `site` the rule compares.
+    fn nodes<'s>(&self, site: &'s TypeSite) -> &'s [String] {
+        if self.p.nested {
+            &site.nodes[..]
+        } else {
+            &site.nodes[..site.nodes.len().min(1)]
+        }
+    }
+
+    /// With `trait_signatures`: `site` writes pattern `k` as part of a trait method's contract.
+    fn trait_contract(&self, site: &TypeSite, k: usize, ctx: &WorkspaceCtx<'_>) -> bool {
+        let Some(tr) = &site.of_trait else {
+            return false;
+        };
+        if site.in_trait_decl {
+            return true;
+        }
+        let declared = self.declared.get_or_init(|| {
+            ctx.ws
+                .files
+                .iter()
+                .flat_map(|f| &f.type_sites)
+                .filter(|d| d.in_trait_decl)
+                .flat_map(|d| {
+                    self.pats
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, pat)| self.nodes(d).iter().any(|n| type_matches(n, pat)))
+                        .map(|(j, _)| {
+                            (
+                                d.of_trait.clone().unwrap_or_default(),
+                                d.owner.clone(),
+                                d.kind,
+                                j,
+                            )
+                        })
+                })
+                .collect()
+        });
+        declared.contains(&(tr.clone(), site.owner.clone(), site.kind, k))
+    }
+}
+
 impl AstRule for Rule {
     fn id(&self) -> &'static str {
         ID
     }
 
-    fn check_file(&self, f: &ParsedFile, _: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+    fn scope(&self) -> crate::registry::Scope {
+        if self.p.trait_signatures {
+            crate::registry::Scope::Workspace
+        } else {
+            crate::registry::Scope::File
+        }
+    }
+
+    fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let help = self
             .p
             .help
@@ -203,13 +291,12 @@ impl AstRule for Rule {
             if !judged {
                 continue;
             }
-            let nodes = if self.p.nested {
-                &site.nodes[..]
-            } else {
-                &site.nodes[..site.nodes.len().min(1)]
-            };
-            for (pat, shown) in self.pats.iter().zip(&self.p.patterns) {
-                if nodes.iter().any(|n| type_matches(n, pat)) {
+            let nodes = self.nodes(site);
+            for (k, (pat, shown)) in self.pats.iter().zip(&self.p.patterns).enumerate() {
+                if nodes.iter().any(|n| {
+                    type_matches(n, pat) && !self.accepts.iter().any(|a| type_matches(n, a))
+                }) && !(self.p.trait_signatures && self.trait_contract(site, k, ctx))
+                {
                     let msg = format!("`{shown}` in {}", what(site));
                     out.push(Diagnostic::at(&f.path, site.line, site.col, msg).help(help));
                 }
@@ -243,6 +330,79 @@ mod tests {
 
     fn nodes(ty: &str) -> Vec<String> {
         type_nodes(&verus_syn::parse_str(ty).unwrap())
+    }
+
+    const NESTED: &str =
+        "patterns = [\"Seq<Seq<_>>\"]\npublic_only = false\ntrait_signatures = true";
+
+    fn lines(files: &[(&str, &str)]) -> Vec<String> {
+        check_snippet("forbid_type_pattern", NESTED, files)
+            .unwrap()
+            .into_iter()
+            .map(|d| format!("{}:{}", d.file.unwrap_or_default(), d.line))
+            .collect()
+    }
+
+    /// A trait's own signature writes the nested type: the declaration and an impl of the same
+    /// method in another file pass; a helper in the impl's crate, an inherent method, an impl of
+    /// another trait's method and a field stay refused.
+    #[test]
+    fn trait_signatures_accept_only_the_trait_contract() {
+        let decl = "verus! {\npub trait OpSpec {\n    spec fn exact(inputs: Seq<Seq<int>>) -> Seq<int>;\n}\n}\n";
+        let imp = "verus! {\nstruct Dense;\nimpl OpSpec for Dense {\n    spec fn exact(inputs: Seq<Seq<int>>) -> Seq<int> { inputs[0] }\n}\n\
+                   spec fn helper(xs: Seq<Seq<int>>) -> int { 0 }\n\
+                   impl Dense {\n    spec fn own(xs: Seq<Seq<int>>) -> int { 0 }\n}\n\
+                   trait Other {\n    spec fn g(x: int) -> int;\n}\n\
+                   impl Other for Dense {\n    spec fn g(x: int) -> int { 0 }\n}\n\
+                   impl OpSpec for Seq<int> {\n    spec fn exact(inputs: Seq<Seq<int>>) -> Seq<int> { inputs[0] }\n}\n\
+                   struct Rows {\n    rows: Seq<Seq<int>>,\n}\n}\n";
+        let d = lines(&[("core/src/lib.rs", decl), ("ops/src/lib.rs", imp)]);
+        // helper (line 6), the inherent method (line 8) and the field (line 20) are refused
+        assert_eq!(
+            d,
+            ["ops/src/lib.rs:6", "ops/src/lib.rs:8", "ops/src/lib.rs:20"],
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn an_accepted_type_passes_anywhere_and_others_stay_found() {
+        let cfg =
+            "patterns = [\"Seq<Seq<_>>\"]\npublic_only = false\naccept = [\"Seq<Seq<Tensor>>\"]";
+        let src = "verus! {\nspec fn a(x: Seq<Seq<Tensor>>) -> int { 0 }\nspec fn b(x: Seq<Seq<u32>>) -> int { 0 }\n\
+                   spec fn c(x: Seq<Seq<Seq<Tensor>>>) -> int { 0 }\nspec fn d(x: Ghost<Seq<Seq<Tensor>>>) -> int { 0 }\n}\n";
+        let d: Vec<u32> = check_snippet("forbid_type_pattern", cfg, &[("a/src/lib.rs", src)])
+            .unwrap()
+            .into_iter()
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(
+            d,
+            [3, 4],
+            "b (Seq<Seq<u32>>) and c (a refused shape around the accepted one) are found"
+        );
+    }
+
+    #[test]
+    fn an_impl_of_a_method_whose_declaration_lacks_the_type_is_refused() {
+        let decl = "verus! {\npub trait Codec {\n    spec fn decode(b: Seq<int>) -> int;\n}\n}\n";
+        let imp = "verus! {\nstruct C;\nimpl Codec for C {\n    spec fn decode(b: Seq<Seq<int>>) -> int { 0 }\n}\n}\n";
+        assert_eq!(
+            lines(&[("core/src/lib.rs", decl), ("f/src/lib.rs", imp)]),
+            ["f/src/lib.rs:4"]
+        );
+    }
+
+    #[test]
+    fn without_trait_signatures_the_declaration_and_impl_are_refused() {
+        let src = "verus! {\npub trait OpSpec {\n    spec fn exact(i: Seq<Seq<int>>) -> int;\n}\nstruct D;\nimpl OpSpec for D {\n    spec fn exact(i: Seq<Seq<int>>) -> int { 0 }\n}\n}\n";
+        let d = check_snippet(
+            "forbid_type_pattern",
+            "patterns = [\"Seq<Seq<_>>\"]\npublic_only = false",
+            &[("a/src/lib.rs", src)],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 2, "{d:#?}");
     }
 
     /// Ported from coral's `no-scalar-id-alias` check: a `pub type` alias whose name says it is
