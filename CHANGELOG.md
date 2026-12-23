@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.73
+
+- `type_invariant_construction`: `guarded_fields = true` also judges, for constructions only, every struct declared
+  inside `verus!` with a ghost field (`ghost`/`tracked`, or `Ghost<..>`/`Tracked<..>`) or a field that is not `pub`,
+  and no type invariant: a struct expression, `Self { .. }` or tuple-struct call outside `verus!` or in an unchecked
+  function is a finding. A name its crate declares twice is not guarded. Parser: `TypeDef::in_verus`,
+  `StructField::ghost`.
+
 ## 0.8.72
 
 - New rule `plain_beside_trusted`: in a crate where some function is `external_body` (any spelling, `cfg_attr`

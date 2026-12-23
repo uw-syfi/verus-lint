@@ -508,6 +508,8 @@ pub struct TypeDef {
     pub type_params: Option<Vec<String>>,
     /// For a `type` alias: the target type, tokens joined without spaces.
     pub target: Option<String>,
+    /// Declared inside a `verus!` body.
+    pub in_verus: bool,
     /// Line of the name.
     pub line: u32,
     /// Column.
@@ -528,6 +530,9 @@ pub struct StructField {
     pub public: bool,
     /// The field is declared with a restricted visibility (`pub(crate)`, `pub(super)`, `pub(in ..)`).
     pub restricted: bool,
+    /// A ghost field: declared `ghost` or `tracked`, or of type `Ghost<..>` or `Tracked<..>` (by the last segment of
+    /// its path).
+    pub ghost: bool,
     /// Line of the name, or of the type for a positional field.
     pub line: u32,
     /// Column.
@@ -2209,6 +2214,23 @@ fn type_params(g: &verus_syn::Generics) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Is `f` a ghost field: declared `ghost` or `tracked`, or of type `Ghost<..>` or `Tracked<..>`?
+fn ghost_field(f: &verus_syn::Field) -> bool {
+    let typed = match &f.ty {
+        verus_syn::Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Ghost" || s.ident == "Tracked"),
+        _ => false,
+    };
+    typed
+        || matches!(
+            f.mode,
+            verus_syn::DataMode::Ghost(_) | verus_syn::DataMode::Tracked(_)
+        )
+}
+
 /// Every field of a struct ([`TypeDef::fields`]).
 fn struct_fields(fields: &verus_syn::Fields) -> Vec<StructField> {
     fields
@@ -2224,6 +2246,7 @@ fn struct_fields(fields: &verus_syn::Fields) -> Vec<StructField> {
                 tree: type_tree(&f.ty),
                 public: is_pub(&f.vis),
                 restricted: matches!(f.vis, verus_syn::Visibility::Restricted(_)),
+                ghost: ghost_field(f),
                 line,
                 col,
             }
@@ -2927,6 +2950,7 @@ impl<'ast> Visit<'ast> for Collector {
             repr: repr_idents(&i.attrs),
             type_params: type_params(&i.generics),
             target: None,
+            in_verus: self.in_verus,
             line,
             col,
         });
@@ -3093,6 +3117,7 @@ impl<'ast> Visit<'ast> for Collector {
             repr: repr_idents(&i.attrs),
             type_params: type_params(&i.generics),
             target: None,
+            in_verus: self.in_verus,
             line,
             col,
         });
@@ -3129,6 +3154,7 @@ impl<'ast> Visit<'ast> for Collector {
             repr: Vec::new(),
             type_params: type_params(&i.generics),
             target: Some(compact(quote_tokens(&i.ty))),
+            in_verus: self.in_verus,
             line,
             col,
         });
