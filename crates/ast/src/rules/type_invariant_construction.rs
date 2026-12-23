@@ -361,11 +361,11 @@ impl<'a> FileCtx<'a, '_> {
     }
 
     /// The guard of type `ty` of this crate when it is judged only for constructions ([`Inv::guard`]).
-    fn guard(&self, ty: &str) -> Option<&str> {
+    fn guard(&self, ty: &str) -> Option<String> {
         self.idx
             .invs
             .get(&(self.f.crate_index, ty))
-            .and_then(|t| t.guard.as_deref())
+            .and_then(|t| t.guard.clone())
     }
 
     /// The enum with a type invariant whose variant `name` (or a name it stands for) was imported here.
