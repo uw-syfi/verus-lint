@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.66
+
+- `ghost_trait_impl` gains `verus_traits = true`: every trait a verified crate declares inside `verus!` is indexed,
+  whatever it holds, so an impl of one must be inside `verus!` in a verified crate (verified code may rely on the
+  trait's promises, and an impl Verus does not compile is not checked against them). An impl whose trait came through
+  a renaming import (`use t::Port as P; impl P for X`) is now judged as an impl of the original; a rename of a
+  `core::`, `std::` or `alloc::` path names no workspace trait.
+
 ## 0.8.65
 
 - `forbid_type_pattern` gains `trait_signatures = true`: a type a trait method's declaration writes is part of the
