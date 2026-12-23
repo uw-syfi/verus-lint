@@ -65,9 +65,9 @@
 //! judged trait.
 //!
 //! With `verus_traits`, the forms that would let an impl name a judged trait by another name are
-//! refused rather than resolved: a renaming import of a trait declared inside `verus!` (`use` or
-//! `pub use`, any module, any crate), and a second trait anywhere in the workspace with the name of
-//! one. So every impl names such a trait by its one name, and the name match is exact. Methods or impls gated on `cfg(verus_keep_ghost)` are a
+//! refused rather than resolved: a renaming import of a trait declared inside `verus!`, or of
+//! anything to such a trait's name (`use` or `pub use`, any module, any crate), and a second trait
+//! anywhere in the workspace with the name of one. So every impl names such a trait by its one name, and the name match is exact. Methods or impls gated on `cfg(verus_keep_ghost)` are a
 //! Verus-only shape a project refuses with its own `cfg` rule.
 //!
 //! ```toml
@@ -504,20 +504,20 @@ fn confusing_forms(
     };
     for f in ctx.files() {
         for r in f.use_renames.iter().filter(|r| !f.is_test_line(r.line)) {
-            if judged(&r.name)
+            let renames_judged = judged(&r.name)
                 && !r
                     .path
                     .first()
-                    .is_some_and(|p| matches!(p.as_str(), "core" | "std" | "alloc"))
-            {
+                    .is_some_and(|p| matches!(p.as_str(), "core" | "std" | "alloc"));
+            if renames_judged || judged(&r.rename) {
                 out.push(
                     Diagnostic::at(
                         &f.path,
                         r.line,
                         r.col,
                         format!(
-                            "`{}` is imported as `{}`: an impl through another name is not matched to a trait \
-                             declared inside `verus!`",
+                            "`{}` is imported as `{}`: a renaming import of, or to the name of, a trait declared \
+                             inside `verus!` lets an impl name it by another name",
                             r.name, r.rename
                         ),
                     )
@@ -1084,7 +1084,7 @@ mod tests {
     #[test]
     fn verus_traits_refuse_renames_and_duplicate_names() {
         let v = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n[dependencies]\nt = { path = \"../t\" }\n";
-        let src = "mod m {\n    pub use t::Plain as Other;\n}\nuse core::marker::Send as Plain2;\npub trait Plain {\n    fn x(&self);\n}\npub trait CfgGhost {}\n";
+        let src = "mod m {\n    pub use t::Plain as Other;\n}\nuse core::marker::Send as Plain2;\npub trait Plain {\n    fn x(&self);\n}\npub trait CfgGhost {}\nmod n {\n    use core::marker::Send as Dev;\n}\n";
         let files = [
             TRAIT_CRATE,
             TRAIT_SRC,
@@ -1096,12 +1096,13 @@ mod tests {
             .iter()
             .map(|d| (d.file.clone().unwrap(), d.line))
             .collect();
-        // the rename in `m` (v:2), and both declarations of `Plain` (t:7 and v:5); not the core rename,
+        // the rename in `m` (v:2), core's Send renamed to the judged name `Dev` (v:10), and both declarations of `Plain` (t:7 and v:5); not the core rename,
         // not the second `CfgGhost` (declared outside `verus!`).
         assert_eq!(
             got,
             [
                 ("v/src/lib.rs".to_string(), 2),
+                ("v/src/lib.rs".to_string(), 10),
                 ("t/src/lib.rs".to_string(), 7),
                 ("v/src/lib.rs".to_string(), 5)
             ],
