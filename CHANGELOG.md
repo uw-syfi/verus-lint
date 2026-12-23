@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.73
+
+- New rule `exec_proof_readability` (default level `warn`): in an exec function's body inside `verus!`, a `proof { }`
+  block over `max_proof_lines` (10) code lines, an `assert .. by` with a braced proof body, and more than
+  `max_reveals` (2) `reveal`/`reveal_with_fuel` calls are findings. `allow = [{ file, item, count }]` is a
+  downward-only per-function baseline.
+
 ## 0.8.72
 
 - New rule `plain_beside_trusted`: in a crate where some function is `external_body` (any spelling, `cfg_attr`
