@@ -186,6 +186,7 @@ impl Rule {
     fn reads(&self, f: &ParsedFile) -> Vec<(u32, u32, String)> {
         let mut out = Vec::new();
         let toks = &f.tokens;
+        let lines: Vec<&str> = if self.p.tagged.is_some() { f.source.lines().collect() } else { Vec::new() };
         for func in f.fns.iter().filter(|x| x.has_body) {
             let Some((start, end)) = func.body_span else {
                 continue;
@@ -195,7 +196,6 @@ impl Rule {
             let body = &toks[a..b];
             if let Some(tag) = &self.p.tagged {
                 // The function's own lines and the comment and attribute lines right above it.
-                let lines: Vec<&str> = f.source.lines().collect();
                 let mut first = func.line.saturating_sub(1) as usize;
                 while first > 0 && {
                     let l = lines.get(first - 1).map_or("", |l| l.trim_start());
