@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.61
+
+- `crate_hygiene` gains `forbid_item_names = { pattern, help }`: the names a file gives things (its own file stem, its
+  `mod` declarations, its `struct`, `enum`, `type` and `trait` definitions) may not match `pattern`. Function names,
+  fields, locals and uses are not judged, so `fn new` stays free. For names that carry an era or a role the code no
+  longer has (`legacy_store`, `NewEngine`, `plan_bridge.rs`).
+
 ## 0.8.60
 
 - New rule kind `wall_clock_asserts`: an `assert!` may not bound a time read from the wall clock (`t.elapsed() < d`, or a
