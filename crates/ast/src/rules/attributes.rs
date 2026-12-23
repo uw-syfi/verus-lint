@@ -163,6 +163,13 @@ fn decorates_public(toks: &[Tok], i: usize) -> bool {
         || (t.is_ident("unsafe") && toks.get(j + 1).is_some_and(|n| n.is_ident("impl")))
 }
 
+/// The attribute at `(line, col)` decorates a public item or an `impl` block. A doc attribute
+/// (`#[doc(hidden)]`) is not in the token list, so the first token after its start is read instead.
+fn on_public(f: &ParsedFile, line: u32, col: u32) -> bool {
+    let i = f.tokens.partition_point(|t| (t.line, t.col) < (line, col));
+    i < f.tokens.len() && decorates_public(&f.tokens, i)
+}
+
 fn is_root(f: &ParsedFile, ctx: &WorkspaceCtx<'_>) -> bool {
     ctx.crate_of(f).is_some_and(|c| {
         let dir = if c.dir.is_empty() {
@@ -207,23 +214,8 @@ impl AstRule for Rule {
                 }
             }
         }
-        let at: std::collections::HashMap<(u32, u32), usize> = if self.p.public_only {
-            f.tokens
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.text == "#")
-                .map(|(i, t)| ((t.line, t.col), i))
-                .collect()
-        } else {
-            std::collections::HashMap::new()
-        };
         for a in &f.attrs {
-            if self.p.public_only
-                && (a.inner
-                    || !at
-                        .get(&(a.line, a.col))
-                        .is_some_and(|&i| decorates_public(&f.tokens, i)))
-            {
+            if self.p.public_only && (a.inner || !on_public(f, a.line, a.col)) {
                 continue;
             }
             let direct = std::iter::once((a.path.as_str(), a.arg_idents.as_slice()));
