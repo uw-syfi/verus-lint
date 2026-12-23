@@ -25,6 +25,9 @@
 //!   of the same name whose declaration (in any file of the workspace) has a matching type in the
 //!   same position kind (parameter or return). A free function, an inherent method, an impl of a
 //!   trait that does not write the type, a field, alias, const or static stays judged (default false).
+//! * `accept`: types that match a pattern but are accepted wherever they are written, each one
+//!   exact type (`Seq<Seq<Tensor>>`, an interface's own type); a type with an accepted one nested
+//!   inside a refused shape (`Seq<Seq<Seq<Tensor>>>`) is still found (default none).
 //! * `help`: what to use instead.
 //!
 //! ```toml
@@ -67,8 +70,16 @@ const fn yes() -> bool {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent on/off config keys, read once"
+)]
 struct Params {
     patterns: Vec<String>,
+    /// Types that match a pattern but are accepted wherever they are written (one exact type each,
+    /// `_` allowed as in `patterns`): a matching node that is one of these is not a finding.
+    #[serde(default)]
+    accept: Vec<String>,
     #[serde(default = "yes")]
     public_only: bool,
     #[serde(default = "yes")]
@@ -89,6 +100,7 @@ type DeclKey = (String, String, SiteKind, usize);
 struct Rule {
     p: Params,
     pats: Vec<String>,
+    accepts: Vec<String>,
     positions: Vec<SiteKind>,
     /// With `trait_signatures`: the declared positions of the workspace, built once.
     declared: std::sync::OnceLock<std::collections::BTreeSet<DeclKey>>,
@@ -130,9 +142,15 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
             })
             .collect::<Result<_>>()?,
     };
+    let accepts = p
+        .accept
+        .iter()
+        .map(|s| s.split_whitespace().collect())
+        .collect();
     Ok(Box::new(Rule {
         p,
         pats,
+        accepts,
         positions,
         declared: std::sync::OnceLock::new(),
     }))
@@ -275,8 +293,9 @@ impl AstRule for Rule {
             }
             let nodes = self.nodes(site);
             for (k, (pat, shown)) in self.pats.iter().zip(&self.p.patterns).enumerate() {
-                if nodes.iter().any(|n| type_matches(n, pat))
-                    && !(self.p.trait_signatures && self.trait_contract(site, k, ctx))
+                if nodes.iter().any(|n| {
+                    type_matches(n, pat) && !self.accepts.iter().any(|a| type_matches(n, a))
+                }) && !(self.p.trait_signatures && self.trait_contract(site, k, ctx))
                 {
                     let msg = format!("`{shown}` in {}", what(site));
                     out.push(Diagnostic::at(&f.path, site.line, site.col, msg).help(help));
@@ -343,6 +362,24 @@ mod tests {
             d,
             ["ops/src/lib.rs:6", "ops/src/lib.rs:8", "ops/src/lib.rs:20"],
             "{d:?}"
+        );
+    }
+
+    #[test]
+    fn an_accepted_type_passes_anywhere_and_others_stay_found() {
+        let cfg =
+            "patterns = [\"Seq<Seq<_>>\"]\npublic_only = false\naccept = [\"Seq<Seq<Tensor>>\"]";
+        let src = "verus! {\nspec fn a(x: Seq<Seq<Tensor>>) -> int { 0 }\nspec fn b(x: Seq<Seq<u32>>) -> int { 0 }\n\
+                   spec fn c(x: Seq<Seq<Seq<Tensor>>>) -> int { 0 }\nspec fn d(x: Ghost<Seq<Seq<Tensor>>>) -> int { 0 }\n}\n";
+        let d: Vec<u32> = check_snippet("forbid_type_pattern", cfg, &[("a/src/lib.rs", src)])
+            .unwrap()
+            .into_iter()
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(
+            d,
+            [3, 4],
+            "b (Seq<Seq<u32>>) and c (a refused shape around the accepted one) are found"
         );
     }
 

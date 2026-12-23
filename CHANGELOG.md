@@ -7,6 +7,8 @@
   method whose declaration (any file of the workspace) writes a matching type in the same position kind. A free
   function, an inherent method, an impl of a method whose declaration lacks the type, and fields, aliases, consts and
   statics stay judged. `TypeSite` records the trait a method declares or implements (`of_trait`, `in_trait_decl`).
+- `forbid_type_pattern` gains `accept`: exact types that match a pattern but are accepted wherever they are written (an
+  interface's own type, `Seq<Seq<Tensor>>`); a refused shape around one (`Seq<Seq<Seq<Tensor>>>`) is still found.
 
 ## 0.8.64
 
