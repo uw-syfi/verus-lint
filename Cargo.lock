@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "verus-lint-ast"
-version = "0.8.64"
+version = "0.8.65"
 dependencies = [
  "anyhow",
  "clap",
