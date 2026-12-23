@@ -111,6 +111,7 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `forbid_use_path` | file | `paths` (`std::net`) neither imported nor named inline |
 | `forbid_member_or_str` | file | `members` (`.name`) and `strings` (`"name"`, not a map key) outside the instance's files; `pending` files pass until they read none |
 | `typed_field_reads` | file | Each read of `fields` (per type) whose receiver the file types (parameter, `let`, closure, `self`, an `elements` collection's element); `tagged` splits a tagged function's reads off |
+| `allow_reason_items` | workspace | An allow comment for one of `rules` whose reason names an identifier matching `names` (`hole_*`) that no function defines |
 | `require_main_call` | file | The entry point (`function`, default `main`) calls one of `calls` (`run_server`) |
 | `no_module_broadcast_use` | file | No `broadcast use` item at module scope (directly in a `verus!` block or a `mod` body): it puts the lemmas in every query of the module; inside a function body, `proof { }` or `assert .. by { }` it passes. No parameters; files kept on purpose go in `exclude` |
 | `no_cfg_on_ghost_stmt` | file | No `cfg`/`cfg_attr` attribute on a `proof { }` block, `let ghost` or `let tracked` (Verus ignores it; attributes on items and exec `let` are allowed) |
