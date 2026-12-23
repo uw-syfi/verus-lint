@@ -51,11 +51,12 @@ pub mod spec_readability;
 mod tautology;
 pub mod tcb_boundary;
 pub mod type_invariant_construction;
+pub mod typed_field_reads;
 
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 45] = [
+    let all: [(&'static str, &'static str, crate::Factory); 46] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -253,6 +254,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             forbid_member_or_str::ID,
             forbid_member_or_str::SUMMARY,
             forbid_member_or_str::factory,
+        ),
+        (
+            typed_field_reads::ID,
+            typed_field_reads::SUMMARY,
+            typed_field_reads::factory,
         ),
         (
             heavy_open_spec::ID,
