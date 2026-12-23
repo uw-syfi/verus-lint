@@ -64,8 +64,10 @@
 //! without `verify = true`. A trait written as a macro variable (`impl $tr for ..`) counts as a
 //! judged trait.
 //!
-//! Known limits: traits are matched by name among the crates the impl's crate reaches, so two such
-//! traits of one name can be confused; with `verus_traits` that errs toward refusing. Methods or impls gated on `cfg(verus_keep_ghost)` are a
+//! With `verus_traits`, the forms that would let an impl name a judged trait by another name are
+//! refused rather than resolved: a renaming import of a trait declared inside `verus!` (`use` or
+//! `pub use`, any module, any crate), and a second trait anywhere in the workspace with the name of
+//! one. So every impl names such a trait by its one name, and the name match is exact. Methods or impls gated on `cfg(verus_keep_ghost)` are a
 //! Verus-only shape a project refuses with its own `cfg` rule.
 //!
 //! ```toml
@@ -480,6 +482,84 @@ impl AstRule for Rule {
             report_allows(&f.path, &allows, &used, out);
         }
         macro_impls(ctx, &index, &verified, &reach, out);
+        if self.0.verus_traits {
+            confusing_forms(ctx, &index, out);
+        }
+    }
+}
+
+/// With `verus_traits`, the forms that would let an impl name a judged trait by another name are
+/// refused instead of resolved: a renaming import (`use .. as ..` or `pub use .. as ..`) whose
+/// original is a trait declared inside `verus!`, and a second trait anywhere in the workspace with
+/// the name of one.
+fn confusing_forms(
+    ctx: &WorkspaceCtx<'_>,
+    index: &BTreeMap<&str, Vec<Indexed<'_>>>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let judged = |n: &str| {
+        index
+            .get(n)
+            .is_some_and(|ts| ts.iter().any(|t| t.verus_decl))
+    };
+    for f in ctx.files() {
+        for r in f.use_renames.iter().filter(|r| !f.is_test_line(r.line)) {
+            if judged(&r.name)
+                && !r
+                    .path
+                    .first()
+                    .is_some_and(|p| matches!(p.as_str(), "core" | "std" | "alloc"))
+            {
+                out.push(
+                    Diagnostic::at(
+                        &f.path,
+                        r.line,
+                        r.col,
+                        format!(
+                            "`{}` is imported as `{}`: an impl through another name is not matched to a trait \
+                             declared inside `verus!`",
+                            r.name, r.rename
+                        ),
+                    )
+                    .help("import the trait under its own name"),
+                );
+            }
+        }
+    }
+    let mut decls: BTreeMap<&str, Vec<(&str, u32, u32)>> = BTreeMap::new();
+    for f in &ctx.ws.files {
+        for t in f.traits.iter().filter(|t| !f.is_test_line(t.line)) {
+            decls
+                .entry(&t.name)
+                .or_default()
+                .push((&f.path, t.line, t.col));
+        }
+    }
+    for (name, at) in decls.iter().filter(|(n, at)| at.len() > 1 && judged(n)) {
+        for &(path, line, col) in at {
+            if !ctx.files().any(|f| f.path == path) {
+                continue;
+            }
+            let others: Vec<String> = at
+                .iter()
+                .filter(|o| o.0 != path || o.1 != line)
+                .map(|o| format!("{}:{}", o.0, o.1))
+                .collect();
+            out.push(
+                Diagnostic::at(
+                    path,
+                    line,
+                    col,
+                    format!(
+                        "trait `{name}` is declared {} times in the workspace (also {}); one of them is declared \
+                         inside `verus!`, and impls are matched to it by name",
+                        at.len(),
+                        others.join(", ")
+                    ),
+                )
+                .help("give the traits distinct names"),
+            );
+        }
     }
 }
 
@@ -997,6 +1077,36 @@ mod tests {
         };
         assert_eq!(run(&outside), [3], "the impl line in the macro body");
         assert_eq!(run(&inside), Vec::<u32>::new());
+    }
+
+    /// `verus_traits` refuses a rename of a judged trait (any module, `pub use` too) and a second
+    /// trait of its name; a rename of a `core::` trait and a second name of an unjudged trait pass.
+    #[test]
+    fn verus_traits_refuse_renames_and_duplicate_names() {
+        let v = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n[dependencies]\nt = { path = \"../t\" }\n";
+        let src = "mod m {\n    pub use t::Plain as Other;\n}\nuse core::marker::Send as Plain2;\npub trait Plain {\n    fn x(&self);\n}\npub trait CfgGhost {}\n";
+        let files = [
+            TRAIT_CRATE,
+            TRAIT_SRC,
+            ("v/Cargo.toml", v),
+            ("v/src/lib.rs", src),
+        ];
+        let d = check_snippet("ghost_trait_impl", "verus_traits = true", &files).unwrap();
+        let got: Vec<(String, u32)> = d
+            .iter()
+            .map(|d| (d.file.clone().unwrap(), d.line))
+            .collect();
+        // the rename in `m` (v:2), and both declarations of `Plain` (t:7 and v:5); not the core rename,
+        // not the second `CfgGhost` (declared outside `verus!`).
+        assert_eq!(
+            got,
+            [
+                ("v/src/lib.rs".to_string(), 2),
+                ("t/src/lib.rs".to_string(), 7),
+                ("v/src/lib.rs".to_string(), 5)
+            ],
+            "{d:#?}"
+        );
     }
 
     #[test]

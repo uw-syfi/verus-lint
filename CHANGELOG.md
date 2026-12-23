@@ -2,6 +2,13 @@
 
 ## 0.8.68
 
+- `ghost_trait_impl` with `verus_traits`: the forms that would let an impl name a trait declared inside `verus!` by
+  another name are refused instead of resolved: a renaming import of such a trait (`use` or `pub use`, any module,
+  any crate; a `core::`/`std::`/`alloc::` rename is not such a trait), and a second trait anywhere in the workspace
+  with its name (every declaration of that name is reported).
+
+## 0.8.68
+
 - New rule kind `asserted_causes`: a check that returns a refusal has each of its causes (a `&'static str` const, a
   function returning one, a string literal in exec code) named by a test of its crate, and test code asserts the whole
   refusal: no `.is_err()`, no negated `.is_ok()` (direct or through a `bool` helper), no pattern of the refusal type that
