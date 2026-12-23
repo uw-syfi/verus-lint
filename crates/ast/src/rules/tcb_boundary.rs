@@ -742,13 +742,23 @@ fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<Stri
 }
 
 /// The type a type specification at `t` specifies: `T` when the item `name` that follows is
-/// `struct name(T);` and `#[verifier::external_type_specification]` sits between `t` and it.
+/// `struct name(T);` and `#[verifier::external_type_specification]` is one of its attributes (in the
+/// attribute and comment lines around `t`, down to the item).
 fn specified(f: &ParsedFile, t: &Tok, name: &str) -> Option<String> {
     let d = f
         .types
         .iter()
         .find(|d| d.name == name && d.line >= t.line)?;
-    let marked = (t.line..=d.line).any(|l| f.line_text(l).contains("external_type_specification"));
+    // The item's attribute block: up from the match over attribute and comment lines, down to the item.
+    let mut from = t.line;
+    while from > 1 {
+        let above = f.line_text(from - 1).trim_start();
+        if !(above.starts_with("#[") || above.starts_with("//")) {
+            break;
+        }
+        from -= 1;
+    }
+    let marked = (from..=d.line).any(|l| f.line_text(l).contains("external_type_specification"));
     marked.then(|| d.single_field.clone()).flatten()
 }
 
