@@ -583,7 +583,9 @@ pub struct FieldInfo {
 }
 
 /// What a [`TypeSite`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SiteKind {
     /// A function parameter (`owner` is the function).
     Param,
@@ -620,6 +622,13 @@ pub struct TypeSite {
     pub col: u32,
     /// The written type and every type nested in it, tokens joined without spaces: see [`type_nodes`].
     pub nodes: Vec<String>,
+    /// For a parameter or return type: the trait whose method this is, declared in a `trait` body
+    /// or implemented by an enclosing `impl Trait for ..` (its last identifier).
+    #[serde(default)]
+    pub of_trait: Option<String>,
+    /// The site is in a method declared in a `trait` body (not in an impl of it).
+    #[serde(default)]
+    pub in_trait_decl: bool,
 }
 
 /// The type `ty` and every type written inside it, each as tokens joined without spaces.
@@ -2342,6 +2351,8 @@ struct Collector {
     /// Enclosing `impl` (self type, trait).
     impl_ctx: Option<(Option<String>, Option<String>)>,
     in_trait: bool,
+    /// The name of the enclosing `trait` (with `in_trait`).
+    trait_decl_name: Option<String>,
     /// The enclosing trait is declared `pub`: its items are as visible as it is.
     trait_pub: bool,
     /// Enclosing function.
@@ -2368,6 +2379,14 @@ impl Collector {
         (line, col): (u32, u32),
         ty: &verus_syn::Type,
     ) {
+        let method = matches!(kind, SiteKind::Param | SiteKind::Return);
+        let of_trait = if !method {
+            None
+        } else if self.in_trait {
+            self.trait_decl_name.clone()
+        } else {
+            self.impl_ctx.as_ref().and_then(|c| c.1.clone())
+        };
         self.out.type_sites.push(TypeSite {
             kind,
             owner,
@@ -2377,6 +2396,8 @@ impl Collector {
             line,
             col,
             nodes: type_nodes(ty),
+            of_trait,
+            in_trait_decl: method && self.in_trait,
         });
     }
 
@@ -2848,12 +2869,14 @@ impl<'ast> Visit<'ast> for Collector {
         });
         let saved = self.impl_ctx.take();
         let saved_trait = std::mem::replace(&mut self.in_trait, true);
+        let saved_name = self.trait_decl_name.replace(i.ident.to_string());
         let saved_pub = std::mem::replace(&mut self.trait_pub, is_pub(&i.vis));
         self.generics.push(generic_bounds(&i.generics));
         visit::visit_item_trait(self, i);
         self.generics.pop();
         self.impl_ctx = saved;
         self.in_trait = saved_trait;
+        self.trait_decl_name = saved_name;
         self.trait_pub = saved_pub;
     }
 

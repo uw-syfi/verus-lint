@@ -1,11 +1,28 @@
 # Changelog
 
-## 0.8.65
+## 0.8.67
 
 - New rule kind `asserted_causes`: a check that returns a refusal has each of its causes (a `&'static str` const, a
   function returning one, a string literal in exec code) named by a test of its crate, and test code asserts the whole
   refusal: no `.is_err()`, no negated `.is_ok()` (direct or through a `bool` helper), no pattern of the refusal type that
   leaves out one of `fields`.
+## 0.8.66
+
+- `ghost_trait_impl` gains `verus_traits = true`: every trait a verified crate declares inside `verus!` is indexed,
+  whatever it holds, so an impl of one must be inside `verus!` in a verified crate (verified code may rely on the
+  trait's promises, and an impl Verus does not compile is not checked against them). An impl whose trait came through
+  a renaming import (`use t::Port as P; impl P for X`) is now judged as an impl of the original; a rename of a
+  `core::`, `std::` or `alloc::` path names no workspace trait.
+
+## 0.8.65
+
+- `forbid_type_pattern` gains `trait_signatures = true`: a type a trait method's declaration writes is part of the
+  trait's contract, so a matching parameter or return type is accepted in that declaration and in an impl of the same
+  method whose declaration (any file of the workspace) writes a matching type in the same position kind. A free
+  function, an inherent method, an impl of a method whose declaration lacks the type, and fields, aliases, consts and
+  statics stay judged. `TypeSite` records the trait a method declares or implements (`of_trait`, `in_trait_decl`).
+- `forbid_type_pattern` gains `accept`: exact types that match a pattern but are accepted wherever they are written (an
+  interface's own type, `Seq<Seq<Tensor>>`); a refused shape around one (`Seq<Seq<Seq<Tensor>>>`) is still found.
 
 ## 0.8.64
 
