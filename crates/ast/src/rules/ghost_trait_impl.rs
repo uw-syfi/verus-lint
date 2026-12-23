@@ -796,11 +796,7 @@ mod tests {
             "{d:#?}"
         );
         // Without the option `Plain` has nothing an impl must define, so nothing is refused.
-        assert!(
-            check_snippet("ghost_trait_impl", "", &files)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(check_snippet("ghost_trait_impl", "", &files).unwrap(), []);
         // In an unverified crate even an impl written inside `verus!` is refused.
         let u = unverified_crate("v");
         let files = [
