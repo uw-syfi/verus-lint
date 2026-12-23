@@ -40,8 +40,8 @@
 //! `forbid_item_names`: the names a file gives things, matched against `pattern`: the file's own name
 //! (its stem, `old_bridge` for `src/old_bridge.rs`), every `mod` it declares, and every `struct`,
 //! `enum`, `type` alias and `trait` it defines. Function names, fields, locals and uses are not
-//! judged (`fn new` stays free). Write the pattern for the name's shape: a snake_case word is
-//! `(^|_)word(_|$)`, a CamelCase word `Word([A-Z0-9]|$)`. `help` replaces the default advice.
+//! judged (`fn new` stays free). Write the pattern for the name's shape: a `snake_case` word is
+//! `(^|_)word(_|$)`, a `CamelCase` word `Word([A-Z0-9]|$)`. `help` replaces the default advice.
 //!
 //! `verified_needs_verus`: a crate whose manifest sets `[package.metadata.verus] verify = true` must
 //! hold something Verus sees, outside test code: a `verus!` block, or an item compiled only for
