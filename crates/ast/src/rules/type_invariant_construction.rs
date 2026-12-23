@@ -227,7 +227,8 @@ fn guard_of(t: &TypeDef) -> Option<String> {
     if t.kind != TypeKind::Struct || !t.in_verus {
         return None;
     }
-    let shown = |i: usize, x: &crate::parse::StructField| x.name.clone().unwrap_or_else(|| i.to_string());
+    let shown =
+        |i: usize, x: &crate::parse::StructField| x.name.clone().unwrap_or_else(|| i.to_string());
     let fields = || t.fields.iter().enumerate();
     fields()
         .find(|(_, x)| x.ghost)
@@ -360,7 +361,7 @@ impl<'a> FileCtx<'a, '_> {
     }
 
     /// The guard of type `ty` of this crate when it is judged only for constructions ([`Inv::guard`]).
-    fn guard(&self, ty: &str) -> Option<&'a str> {
+    fn guard(&self, ty: &str) -> Option<&str> {
         self.idx
             .invs
             .get(&(self.f.crate_index, ty))
@@ -637,7 +638,12 @@ impl Rule {
             let func = enclosing(f, (line, col));
             if let Some(ty) = cx.built(path, func) {
                 let (what, help) = cx.guard(ty).map_or_else(
-                    || (format!("`{ty}` has a type invariant and is built"), BUILT_HELP),
+                    || {
+                        (
+                            format!("`{ty}` has a type invariant and is built"),
+                            BUILT_HELP,
+                        )
+                    },
                     |g| {
                         (
                             format!("`{ty}` is declared inside `verus!` with {g} and is built"),
@@ -1428,17 +1434,27 @@ mod tests {
         let m = run_with("guarded_fields = true", &[(FILE, &src)]);
         assert_eq!(m.len(), 3, "{m:#?}");
         assert!(
-            m[0].contains("`Sealed` is declared inside `verus!` with a ghost field `g` and is built in `a`"),
+            m[0].contains(
+                "`Sealed` is declared inside `verus!` with a ghost field `g` and is built in `a`"
+            ),
             "{m:?}"
         );
-        assert!(m[1].contains("`Tok` is declared inside `verus!` with a ghost field `t`"), "{m:?}");
         assert!(
-            m[2].contains("`Keyed` is declared inside `verus!` with a field `key` that is not `pub`")
-                && m[2].contains("Keyed::c"),
+            m[1].contains("`Tok` is declared inside `verus!` with a ghost field `t`"),
+            "{m:?}"
+        );
+        assert!(
+            m[2].contains(
+                "`Keyed` is declared inside `verus!` with a field `key` that is not `pub`"
+            ) && m[2].contains("Keyed::c"),
             "{m:?}"
         );
         // The field write `self.key = 2` and the all-`pub` `Open` are not findings.
-        assert!(!m.iter().any(|x| x.contains("Open") || x.contains("assigned")), "{m:?}");
+        assert!(
+            !m.iter()
+                .any(|x| x.contains("Open") || x.contains("assigned")),
+            "{m:?}"
+        );
     }
 
     #[test]

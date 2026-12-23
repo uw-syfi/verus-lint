@@ -8,7 +8,11 @@
 //!   lines above it (a trusted mint documents which trust premise it rests on). With `items`
 //!   (a list of column names), the item the match belongs to must also be listed in the cited
 //!   row: a backticked span of one of those columns names it, so a tag alone
-//!   cannot trust a new function; the row's reviewed text must name it.
+//!   cannot trust a new function; the row's reviewed text must name it. A type specification
+//!   (`#[verifier::external_type_specification] struct ExT(T);`) is also listed by `T`. With
+//!   `unique_in` (a column naming files, `"File"`), the item must be listed in exactly one row:
+//!   no other row whose `unique_in` cell names the match's file may list it too, so each trusted
+//!   item rests on one premise.
 //! * `loc`: caps on the lines of all included files together (non-test and total). By default
 //!   every line counts. With `count = "code"`, a line counts only if it holds something besides
 //!   whitespace and comments (`//`, `///`, `//!` and `/* */`, nested or not), so documenting
@@ -86,6 +90,10 @@ struct TagCfg {
     /// belongs to must be listed in one of them.
     #[serde(default)]
     items: Vec<String>,
+    /// A column whose backticked spans name files (`"File"`). When set (with `items`), no row but
+    /// the cited one whose cell in this column names the match's file may list its item.
+    #[serde(default)]
+    unique_in: Option<String>,
 }
 
 const fn default_window() -> u32 {
@@ -733,6 +741,17 @@ fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<Stri
     }
 }
 
+/// The type a type specification at `t` specifies: `T` when the item `name` that follows is
+/// `struct name(T);` and `#[verifier::external_type_specification]` sits between `t` and it.
+fn specified(f: &ParsedFile, t: &Tok, name: &str) -> Option<String> {
+    let d = f
+        .types
+        .iter()
+        .find(|d| d.name == name && d.line >= t.line)?;
+    let marked = (t.line..=d.line).any(|l| f.line_text(l).contains("external_type_specification"));
+    marked.then(|| d.single_field.clone()).flatten()
+}
+
 /// A backticked span reduced to the path it names: generics, an argument list and a leading
 /// `&` dropped (`run<E: G>` and `run()` are `run`).
 fn span_path(span: &str) -> &str {
@@ -842,8 +861,47 @@ fn unlisted(
             .help("cite a row that lists the items it trusts, or add the column (a reviewed trust change)"),
         );
     };
-    if cells.iter().any(|c| listed(c, &name, &owners)) {
-        return None;
+    let alt = owners.is_empty().then(|| specified(f, t, &name)).flatten();
+    let lists = |c: &str| {
+        listed(c, &name, &owners) || alt.as_deref().is_some_and(|a| listed(c, a, &owners))
+    };
+    if cells.iter().any(|c| lists(c)) {
+        let col = cfg.unique_in.as_deref()?;
+        let others: Vec<String> = l
+            .rows_with(&[col])
+            .into_iter()
+            .filter(|r| {
+                let name = if l.dir {
+                    r.file.row.clone()
+                } else {
+                    r.cells
+                        .first()
+                        .and_then(|c| backticked(c).into_iter().next())
+                };
+                name.as_deref() != Some(row)
+                    && backticked(r.cell(col))
+                        .iter()
+                        .any(|p| span_path(p) == f.path)
+                    && cfg.items.iter().any(|c| lists(r.cell(c)))
+            })
+            .map(|r| r.at())
+            .collect();
+        if others.is_empty() {
+            return None;
+        }
+        return Some(
+            Diagnostic::at(
+                &f.path,
+                t.line,
+                t.col,
+                format!(
+                    "`{what}` of `{item}` tagged with row `{row}`, but {} also list(s) `{item}` for {}",
+                    others.join(", "),
+                    f.path
+                ),
+            )
+            .help("each trusted item rests on one row: drop it from all rows but one (a reviewed trust change)"),
+        );
     }
     let spell = owners
         .iter()
@@ -1434,5 +1492,98 @@ mod tests {
         let d = run(&tagged_fn("alloc", "", "grab", ""));
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("T.md does not list `grab`"), "{d:#?}");
+    }
+
+    const UNIQUE_CFG: &str = "tests = true\nrequire_tag = { patterns = [\"external_body\"], tag = \"Trust row `{row}`\", window = 3, ledger = \"T.d\", items = [\"Items\"], unique_in = \"File\" }";
+
+    #[test]
+    fn unique_in_refuses_an_item_two_rows_list() {
+        let src = format!(
+            "{}{}",
+            tagged_fn("alloc", "", "mint", ""),
+            tagged_fn("free", "", "drop_it", "")
+        );
+        let alloc =
+            "| Row | File | Items |\n| --- | --- | --- |\n| `alloc` | `a/src/lib.rs` | `mint` |\n";
+        let free = "| Row | File | Items |\n| --- | --- | --- |\n| `free` | `a/src/lib.rs` | `drop_it` |\n";
+        let ok = check_snippet(
+            "tcb_boundary",
+            UNIQUE_CFG,
+            &[
+                ("T.d/alloc.md", alloc),
+                ("T.d/free.md", free),
+                ("a/src/lib.rs", &src),
+            ],
+        )
+        .unwrap();
+        assert!(ok.is_empty(), "{ok:#?}");
+        // Planted negative control: row `free` lists `mint` too, for the same file.
+        let both = "| Row | File | Items |\n| --- | --- | --- |\n| `free` | `a/src/lib.rs` | `drop_it`, `mint` |\n";
+        let d = check_snippet(
+            "tcb_boundary",
+            UNIQUE_CFG,
+            &[
+                ("T.d/alloc.md", alloc),
+                ("T.d/free.md", both),
+                ("a/src/lib.rs", &src),
+            ],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("`mint` tagged with row `alloc`, but T.d/free.md:3 also list(s) `mint`"),
+            "{d:#?}"
+        );
+        // A row about another file may list a function of the same name.
+        let elsewhere = "| Row | File | Items |\n| --- | --- | --- |\n| `free` | `b/src/lib.rs` | `drop_it`, `mint` |\n";
+        let d = check_snippet(
+            "tcb_boundary",
+            UNIQUE_CFG,
+            &[
+                ("T.d/alloc.md", alloc),
+                ("T.d/free.md", free),
+                ("T.d/other.md", &elsewhere.replace("`free`", "`other`")),
+                ("a/src/lib.rs", &src),
+            ],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // Without `unique_in`, two rows may list it.
+        let plain = UNIQUE_CFG.replace(", unique_in = \"File\"", "");
+        let d = check_snippet(
+            "tcb_boundary",
+            &plain,
+            &[
+                ("T.d/alloc.md", alloc),
+                ("T.d/free.md", both),
+                ("a/src/lib.rs", &src),
+            ],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn a_type_specification_is_listed_by_the_type_it_specifies() {
+        let src = "verus! {\n// Trust row `dev`\n#[verifier::external_type_specification]\n#[verifier::external_body]\npub struct ExDevice(Device);\n}\n";
+        let row = "| Row | File | Items |\n| --- | --- | --- |\n| `dev` | `a/src/lib.rs` | the type specification of `Device` |\n";
+        let d = check_snippet(
+            "tcb_boundary",
+            UNIQUE_CFG,
+            &[("T.d/dev.md", row), ("a/src/lib.rs", src)],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+        // Planted negative control: without the type specification attribute, `Device` does not list `ExDevice`.
+        let plain = src.replace("#[verifier::external_type_specification]\n", "");
+        let d = check_snippet(
+            "tcb_boundary",
+            UNIQUE_CFG,
+            &[("T.d/dev.md", row), ("a/src/lib.rs", &plain)],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("`ExDevice`"), "{d:#?}");
     }
 }

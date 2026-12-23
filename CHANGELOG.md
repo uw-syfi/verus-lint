@@ -7,6 +7,9 @@
   and no type invariant: a struct expression, `Self { .. }` or tuple-struct call outside `verus!` or in an unchecked
   function is a finding. A name its crate declares twice is not guarded. Parser: `TypeDef::in_verus`,
   `StructField::ghost`.
+- `tcb_boundary` `require_tag`: `unique_in = "File"` (beside `items`) refuses an item that a row other than the cited
+  one also lists, when that row's `File` cell names the same file: each trusted item rests on exactly one row. A type
+  specification (`#[verifier::external_type_specification] struct ExT(T);`) is also listed by `T`.
 
 ## 0.8.72
 
