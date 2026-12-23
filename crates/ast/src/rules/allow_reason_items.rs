@@ -104,18 +104,21 @@ impl Rule {
     }
 
     fn check(&self, f: &ParsedFile, defined: &HashSet<&str>, out: &mut Vec<Diagnostic>) {
-        for line in 1..=f.lines {
-            let Some(reason) = reason_in(f.line_text(line), &self.rules) else {
+        if !f.source.contains("verus-lint:") {
+            return;
+        }
+        // The lines once: `line_text` scans the file for each.
+        let lines: Vec<&str> = f.source.lines().collect();
+        for ((i, text), line) in lines.iter().enumerate().zip(1u32..) {
+            let Some(reason) = reason_in(text, &self.rules) else {
                 continue;
             };
             if f.is_test_line(line) {
                 continue;
             }
             let mut names: BTreeSet<&str> = self.named(reason).collect();
-            let mut l = line + 1;
-            while l <= f.lines && goes_on(f.line_text(l)) {
-                names.extend(self.named(f.line_text(l)));
-                l += 1;
+            for more in lines[i + 1..].iter().take_while(|t| goes_on(t)) {
+                names.extend(self.named(more));
             }
             for n in names.into_iter().filter(|n| !defined.contains(n)) {
                 out.push(
@@ -163,7 +166,7 @@ mod tests {
     fn found(files: &[(&str, &str)]) -> Vec<(String, u32, String)> {
         let d = check_snippet("allow_reason_items", CFG, files).unwrap();
         d.iter()
-            .map(|d| (d.file.clone(), d.line, d.message.clone()))
+            .map(|d| (d.file.clone().unwrap_or_default(), d.line, d.message.clone()))
             .collect()
     }
 
@@ -193,7 +196,8 @@ mod tests {
                    // hole_comment\nfn c() { let s = \"verus-lint: allow(reach): hole_text\"; }\n\
                    // verus-lint: allow(reach): fine\n// verus-lint: allow(other): hole_next\nfn d() {}\n\
                    #[cfg(test)]\nmod t {\n    // verus-lint: allow(reach): hole_test\n    fn e() {}\n}\n";
-        assert_eq!(found(&[("a/src/lib.rs", src)]), []);
+        let got = found(&[("a/src/lib.rs", src)]);
+        assert!(got.is_empty(), "{got:#?}");
     }
 
     #[test]
