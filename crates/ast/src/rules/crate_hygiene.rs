@@ -16,6 +16,7 @@
 //! # also a call, in a judged file, of a function whose body tests a forbidden name (see below):
 //! forbid_identifiers = { pattern = "Foo|Bar", alias_sources = ["shared/**"] }
 //! forbid_crate_names = "(?i)(^|[-_])tmp([-_]|$)"
+//! forbid_item_names = { pattern = "(?i)(^|_)legacy(_|$)" }   # file, module, type and trait names
 //! const_true_predicates = ["wf"]     # an exec `fn wf(..) -> bool { true }` checks nothing
 //! test_modules_gated = true          # `mod tests;` needs `#[cfg(test)]`
 //! forbid_verus = true                # no `verus!` and no `proof fn` (a data-only layer)
@@ -35,6 +36,12 @@
 //! a baseline that only shrinks: a listed predicate is not an alias (nor does it make its callers
 //! ones), and a listed name that is no longer an alias is itself a finding. Findings then depend on other files: the instance's
 //! scope is the workspace.
+//!
+//! `forbid_item_names`: the names a file gives things, matched against `pattern`: the file's own name
+//! (its stem, `old_bridge` for `src/old_bridge.rs`), every `mod` it declares, and every `struct`,
+//! `enum`, `type` alias and `trait` it defines. Function names, fields, locals and uses are not
+//! judged (`fn new` stays free). Write the pattern for the name's shape: a snake_case word is
+//! `(^|_)word(_|$)`, a CamelCase word `Word([A-Z0-9]|$)`. `help` replaces the default advice.
 //!
 //! `verified_needs_verus`: a crate whose manifest sets `[package.metadata.verus] verify = true` must
 //! hold something Verus sees, outside test code: a `verus!` block, or an item compiled only for
@@ -68,6 +75,13 @@ struct IdentCfg {
     alias_allow: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamesCfg {
+    pattern: String,
+    help: Option<String>,
+}
+
 const fn yes() -> bool {
     true
 }
@@ -82,6 +96,7 @@ struct Params {
     forbid_macros: Vec<String>,
     forbid_identifiers: Option<IdentCfg>,
     forbid_crate_names: Option<String>,
+    forbid_item_names: Option<NamesCfg>,
     #[serde(default)]
     const_true_predicates: Vec<String>,
     #[serde(default)]
@@ -100,6 +115,7 @@ struct Rule {
     p: Params,
     ident: Option<regex::Regex>,
     crate_name: Option<regex::Regex>,
+    item_name: Option<regex::Regex>,
     alias_sources: Option<globset::GlobSet>,
 }
 
@@ -119,6 +135,11 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         .as_deref()
         .map(regex::Regex::new)
         .transpose()?;
+    let item_name = p
+        .forbid_item_names
+        .as_ref()
+        .map(|c| regex::Regex::new(&c.pattern))
+        .transpose()?;
     let alias_sources = match &p.forbid_identifiers {
         Some(c) if !c.alias_sources.is_empty() => {
             Some(crate::workspace::globset(&c.alias_sources)?)
@@ -129,6 +150,7 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         p,
         ident,
         crate_name,
+        item_name,
         alias_sources,
     }))
 }
@@ -211,6 +233,7 @@ impl AstRule for Rule {
             );
         }
         self.identifiers(f, out);
+        self.item_names(f, out);
         self.wf_const(f, out);
         self.test_gate(f, ctx, out);
         self.verus(f, out);
@@ -224,6 +247,57 @@ impl AstRule for Rule {
 }
 
 impl Rule {
+    /// `forbid_item_names`: the file's stem, its `mod` declarations, and its type and trait definitions.
+    fn item_names(&self, f: &ParsedFile, out: &mut Vec<Diagnostic>) {
+        let Some(re) = &self.item_name else { return };
+        let help = self
+            .p
+            .forbid_item_names
+            .as_ref()
+            .and_then(|c| c.help.as_deref())
+            .unwrap_or("name it for the permanent role it plays");
+        let stem = f
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&f.path)
+            .trim_end_matches(".rs");
+        let mut found: Vec<(u32, u32, &str, &str)> = Vec::new();
+        if re.is_match(stem) {
+            found.push((0, 0, "file", stem));
+        }
+        found.extend(
+            f.mods
+                .iter()
+                .filter(|m| re.is_match(&m.name))
+                .map(|m| (m.line, m.col, "module", m.name.as_str())),
+        );
+        found.extend(
+            f.types
+                .iter()
+                .filter(|t| re.is_match(&t.name))
+                .map(|t| (t.line, t.col, t.kind.keyword(), t.name.as_str())),
+        );
+        found.extend(
+            f.traits
+                .iter()
+                .filter(|t| re.is_match(&t.name))
+                .map(|t| (t.line, t.col, "trait", t.name.as_str())),
+        );
+        for (line, col, what, name) in found {
+            let m = re.find(name).map_or(name, |m| m.as_str());
+            out.push(
+                Diagnostic::at(
+                    &f.path,
+                    line,
+                    col,
+                    format!("forbidden name `{m}` in {what} `{name}`"),
+                )
+                .help(help),
+            );
+        }
+    }
+
     fn identifiers(&self, f: &ParsedFile, out: &mut Vec<Diagnostic>) {
         if let (Some(re), Some(cfg)) = (&self.ident, &self.p.forbid_identifiers) {
             let help = cfg
@@ -622,6 +696,82 @@ mod tests {
     use crate::check_snippet;
 
     const VERIFIED: &str = "[package]\nname = \"a\"\n[package.metadata.verus]\nverify = true\n";
+
+    const ERA: &str = "forbid_item_names = { pattern = '(^|_)(?i:legacy|new)(_|$)|(Legacy|New)([A-Z0-9]|$)|(bridge|adapter|compat)$' }";
+
+    #[test]
+    fn forbidden_item_names_cover_files_modules_types_and_traits() {
+        let src = "pub mod legacy_store;\nmod new_engine;\npub struct LegacyPlan;\npub enum NewMode { A }\n\
+                   pub type LegacyId = u8;\npub trait NewBackend {}\n";
+        let d = check_snippet(
+            "crate_hygiene",
+            ERA,
+            &[
+                ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+                ("a/src/lib.rs", src),
+            ],
+        )
+        .unwrap();
+        let got: Vec<&str> = d.iter().map(|x| x.message.as_str()).collect();
+        assert_eq!(got.len(), 6, "{got:#?}");
+        for (what, name) in [
+            ("module", "legacy_store"),
+            ("module", "new_engine"),
+            ("struct", "LegacyPlan"),
+            ("enum", "NewMode"),
+            ("type", "LegacyId"),
+            ("trait", "NewBackend"),
+        ] {
+            assert!(
+                got.iter()
+                    .any(|m| m.contains(&format!("in {what} `{name}`"))),
+                "{what} {name}: {got:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_named_for_a_bridge_is_refused_and_functions_stay_free() {
+        let d = check_snippet(
+            "crate_hygiene",
+            ERA,
+            &[
+                ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+                ("a/src/lib.rs", "mod plan_bridge;\n"),
+                (
+                    "a/src/plan_bridge.rs",
+                    "pub fn new() -> u8 { 0 }\npub fn legacy_count(newest: u8) -> u8 { newest }\n",
+                ),
+            ],
+        )
+        .unwrap();
+        let got: Vec<&str> = d.iter().map(|x| x.message.as_str()).collect();
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(
+            got.iter().any(|m| m.contains("in module `plan_bridge`")),
+            "{got:#?}"
+        );
+        assert!(
+            got.iter().any(|m| m.contains("in file `plan_bridge`")),
+            "{got:#?}"
+        );
+    }
+
+    #[test]
+    fn a_word_inside_another_word_passes() {
+        let src =
+            "pub struct Newton;\npub mod renewal;\npub trait Bridging {}\npub enum Newest { A }\n";
+        let d = check_snippet(
+            "crate_hygiene",
+            ERA,
+            &[
+                ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+                ("a/src/lib.rs", src),
+            ],
+        )
+        .unwrap();
+        assert!(d.is_empty(), "{d:#?}");
+    }
 
     #[test]
     fn a_verified_crate_verus_never_sees_is_refused() {
