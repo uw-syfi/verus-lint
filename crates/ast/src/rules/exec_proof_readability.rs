@@ -437,7 +437,8 @@ mod tests {
             format!("allow = [{{ file = \"a/src/lib.rs\", item = \"T::f\", count = {n} }}]")
         };
         // Exactly the count: kept out.
-        assert!(check_with(&entry(2), src).is_empty());
+        let d = check_with(&entry(2), src);
+        assert!(d.is_empty(), "{d:#?}");
         // One more than the entry allows: every site is a finding, naming the count.
         let d = check_with(&entry(1), src);
         assert_eq!(d.len(), 2, "{d:#?}");
