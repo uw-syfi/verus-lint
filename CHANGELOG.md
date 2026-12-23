@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.60
+
+- New rule kind `typed_rest_patterns`: a pattern of a listed type (`types = ["Launch", "ArgBinding"]`) names every
+  field, wherever it stands (`match`, `let`, `if let`, a parameter, `matches!`, Verus's `matches`). A field added to the
+  record later then does not compile until each check reads it or names it `field: _`. `variant_tests = true` allows a
+  pattern that binds nothing (`T::V { .. }`).
+
 ## 0.8.59
 
 - New rule kind `allow_reason_items`: the reason of an allow comment for one of `rules` may not name an identifier
