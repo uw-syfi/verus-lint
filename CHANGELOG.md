@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.71
+
+- `asserted_causes`: `together = true` judges all crates of the instance as one, for a library cut into crates whose tests
+  go through the top one: a test of any of them names a cause, and a variant's fields come from the crate that declares it.
+
 ## 0.8.70
 
 - `planted_controls_reached`: a method call `.f` no longer reaches an inherent method `f` (`impl Type { fn f }`)
