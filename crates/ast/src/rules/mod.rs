@@ -4,6 +4,7 @@
 use crate::registry::RuleRegistry;
 
 pub mod allow_reason_items;
+pub mod asserted_causes;
 pub mod attributes;
 pub mod capability_hygiene;
 pub mod crate_hygiene;
@@ -58,7 +59,7 @@ pub mod wall_clock_asserts;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 48] = [
+    let all: [(&'static str, &'static str, crate::Factory); 49] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -266,6 +267,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             typed_field_reads::ID,
             typed_field_reads::SUMMARY,
             typed_field_reads::factory,
+        ),
+        (
+            asserted_causes::ID,
+            asserted_causes::SUMMARY,
+            asserted_causes::factory,
         ),
         (
             wall_clock_asserts::ID,

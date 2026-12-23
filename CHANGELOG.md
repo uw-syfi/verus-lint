@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.65
+
+- New rule kind `asserted_causes`: a check that returns a refusal has each of its causes (a `&'static str` const, a
+  function returning one, a string literal in exec code) named by a test of its crate, and test code asserts the whole
+  refusal: no `.is_err()`, no negated `.is_ok()` (direct or through a `bool` helper), no pattern of the refusal type that
+  leaves out one of `fields`.
+
 ## 0.8.64
 
 - `tcb_boundary` gains `unsafe_traits = true` (beside `forbid = ["unsafe"]`): an `unsafe trait` declaration whose body
