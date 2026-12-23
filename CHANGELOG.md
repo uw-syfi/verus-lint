@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.68
+
+- New rule kind `asserted_causes`: a check that returns a refusal has each of its causes (a `&'static str` const, a
+  function returning one, a string literal in exec code) named by a test of its crate, and test code asserts the whole
+  refusal: no `.is_err()`, no negated `.is_ok()` (direct or through a `bool` helper), no pattern of the refusal type that
+  leaves out one of `fields`.
+
 ## 0.8.67
 
 - `ghost_trait_impl`: an impl of a judged trait written in a `macro_rules!` body is refused when any use of the macro
