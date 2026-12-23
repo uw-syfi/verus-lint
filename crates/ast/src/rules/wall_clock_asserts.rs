@@ -212,7 +212,7 @@ mod tests {
     fn an_upper_bound_on_elapsed_time_is_found() {
         let src = "fn a() {\n\
                    let t = Instant::now();\n\
-                   assert!(t.elapsed() < Duration::from_secs(1), \"late {:?}\", t.elapsed());\n\
+                   assert!(t.elapsed() < Duration::from_secs(1), \"late\", t.elapsed());\n\
                    assert!(t.elapsed().as_secs_f64() <= 25.0);\n\
                    assert!(ok && s.t0.elapsed() < LIMIT);\n\
                    assert!(LIMIT > t.elapsed());\n\
@@ -230,7 +230,7 @@ mod tests {
                    assert!(t.elapsed() >= Duration::from_millis(300));\n\
                    assert!(FLOOR < t.elapsed());\n\
                    while t.elapsed() < LIMIT { step(); }\n\
-                   assert!(count < 3, \"after {:?}\", t.elapsed());\n\
+                   assert!(count < 3, \"after\", t.elapsed());\n\
                    let n = run(|| t.elapsed());\n\
                    assert!(n < 3);\n\
                    assert!(row.took < 3);\n\
