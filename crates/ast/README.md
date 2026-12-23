@@ -111,7 +111,7 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `forbid_use_path` | file | `paths` (`std::net`) neither imported nor named inline |
 | `forbid_member_or_str` | file | `members` (`.name`) and `strings` (`"name"`, not a map key) outside the instance's files; `pending` files pass until they read none |
 | `typed_field_reads` | file | Each read of `fields` (per type) whose receiver the file types (parameter, `let`, closure, `self`, an `elements` collection's element); `tagged` splits a tagged function's reads off |
-| `asserted_causes` | crate | Each cause a check refuses with (`&'static str` const, function or literal in exec code) is named by a test of the crate, and test code asserts the whole refusal (`refusals`, `fields`): no `.is_err()`, no negated `.is_ok()`; set `tests = true` on the instance |
+| `asserted_causes` | crate | Each cause a check refuses with (`&'static str` const, function or literal in exec code) is named by a test of the crate, and test code asserts the whole refusal (`refusals`, `fields`): no `.is_err()`, no negated `.is_ok()`; `together = true` judges all crates of the instance as one; set `tests = true` on the instance |
 | `wall_clock_asserts` | file | An `assert!` that bounds an elapsed time from above (`t.elapsed() < d`); set `tests = true` on the instance |
 | `allow_reason_items` | workspace | An allow comment for one of `rules` whose reason names an identifier matching `names` (`hole_*`) that no function defines |
 | `plain_beside_trusted` | workspace | In a crate with an `external_body` function, every file with plain code (outside `verus!`, or `verifier::external`) is counted (`counted` globs, less `uncounted`) |

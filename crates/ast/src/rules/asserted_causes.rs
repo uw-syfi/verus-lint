@@ -20,6 +20,9 @@
 //! * `fields`: the fields a pattern of one of its variants with named fields must read (`["rule", "cause"]`), of those
 //!   the variant declares. A pattern inside `!matches!(..)` says what did not happen and may read less.
 //! * `not_causes`: variants whose value is no cause (`["NotYetChecked"]`): `_` passes in them.
+//! * `together`: `true` judges all crates of the instance as one: a cause may be named by a test of any of them, and a
+//!   variant's fields are read from the crate that declares it. For a library cut into crates whose tests go through the
+//!   top one.
 //! * `help`: the help line.
 //!
 //! Set `tests = true` on the instance: half 2 judges test code. A cause named by a test that asserts something
@@ -79,6 +82,8 @@ struct Params {
     fields: Vec<String>,
     #[serde(default)]
     not_causes: Vec<String>,
+    #[serde(default)]
+    together: bool,
     help: Option<String>,
 }
 
@@ -504,15 +509,22 @@ impl AstRule for Rule {
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        for c in ctx.crates() {
+        // One crate at a time, or all of them at once.
+        let size = if self.0.together {
+            ctx.crates().len().max(1)
+        } else {
+            1
+        };
+        for group in ctx.crates().chunks(size) {
+            let files = || group.iter().flat_map(|c| ctx.crate_files(c));
             let (mut all, mut uses) = (Vec::new(), Uses::default());
             let mut declared = VariantFields::new();
-            for s in ctx.crate_files(c).flat_map(|f| &f.type_sites) {
+            for s in files().flat_map(|f| &f.type_sites) {
                 if let (SiteKind::Field, Some(name)) = (s.kind, &s.name) {
                     declared.entry(&s.owner).or_default().insert(name);
                 }
             }
-            for f in ctx.crate_files(c) {
+            for f in files() {
                 causes(f, &mut all);
                 uses.read(f);
                 self.weak_asserts(f, &declared, out);
@@ -562,6 +574,37 @@ mod tests {
             got,
             [(2, "no test names the cause `NO_CONTRACT`".to_string())]
         );
+    }
+
+    #[test]
+    fn crates_judged_together_share_their_tests_and_their_variants() {
+        let part = format!("{NO_CONTRACT}\npub enum Refusal {{ Rows {{ rows: u64 }} }}");
+        let test = "#[test]\nfn t() { is(NO_CONTRACT); assert!(matches!(c(), Err(Refusal::Rows { rows: 1 }))); }";
+        let run = |more: &str, test: &str| -> Vec<(String, u32)> {
+            check_snippet(
+                "asserted_causes",
+                &format!("{CFG}{more}"),
+                &[
+                    ("a/src/lib.rs", part.as_str()),
+                    ("b/src/lib.rs", ""),
+                    ("b/tests/t.rs", test),
+                ],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.file.unwrap_or_default(), d.line))
+            .collect()
+        };
+        assert_eq!(run("together = true\n", test), []);
+        // Each crate alone: `a` has no test, and `b` does not know the variant's fields.
+        let alone = [
+            ("a/src/lib.rs".to_string(), 2),
+            ("b/tests/t.rs".to_string(), 2),
+        ];
+        assert_eq!(run("", test), alone);
+        // Together, a cause that no test names is still found.
+        let none = "#[test]\nfn t() {}";
+        assert_eq!(run("together = true\n", none), alone[..1]);
     }
 
     #[test]

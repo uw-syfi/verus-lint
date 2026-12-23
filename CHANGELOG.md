@@ -1,10 +1,15 @@
 # Changelog
 
-## 0.8.71
+## 0.8.72
 
 - New rule `plain_beside_trusted`: in a crate where some function is `external_body` (any spelling, `cfg_attr`
   included), each judged file that holds plain code (a function with a body outside `verus!`, or one marked
   `verifier::external` inside it) must be counted: match `counted` and not be in `uncounted`. Test code is not judged.
+
+## 0.8.71
+
+- `asserted_causes`: `together = true` judges all crates of the instance as one, for a library cut into crates whose tests
+  go through the top one: a test of any of them names a cause, and a variant's fields come from the crate that declares it.
 
 ## 0.8.70
 
