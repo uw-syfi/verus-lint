@@ -166,7 +166,13 @@ mod tests {
     fn found(files: &[(&str, &str)]) -> Vec<(String, u32, String)> {
         let d = check_snippet("allow_reason_items", CFG, files).unwrap();
         d.iter()
-            .map(|d| (d.file.clone().unwrap_or_default(), d.line, d.message.clone()))
+            .map(|d| {
+                (
+                    d.file.clone().unwrap_or_default(),
+                    d.line,
+                    d.message.clone(),
+                )
+            })
             .collect()
     }
 
