@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.63
+
+- `quarantined_syntax`: `modes` limits `patterns` to functions of the listed modes, so `choose` can be refused in
+  spec and exec functions and allowed in proof functions. Code outside every function is always judged. The
+  default is unchanged.
+
 ## 0.8.62
 
 - `attributes` gains `public_only = true`: `forbid` then judges only the attributes on a `pub` item (a `pub` field
