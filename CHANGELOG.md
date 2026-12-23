@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.70
+
+- `planted_controls_reached`: a method call `.f` no longer reaches an inherent method `f` (`impl Type { fn f }`)
+  of a crate the caller's crate does not depend on (directly or through other crates); a trait's method `f` is still
+  reached from any crate. A `.admit()` in one crate no longer marks another crate's unrelated `Emit::admit` as run.
+
 ## 0.8.69
 
 - `ghost_trait_impl` with `verus_traits`: a renaming import written in a `macro_rules!` body (`use $p as X;`) is

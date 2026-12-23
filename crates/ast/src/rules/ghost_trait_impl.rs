@@ -200,7 +200,7 @@ enum Defect<'a> {
 }
 
 /// Per crate: verified, and the crates it reaches through its dependencies (itself included).
-fn crate_graph(ctx: &WorkspaceCtx<'_>) -> (Vec<bool>, Vec<BTreeSet<usize>>) {
+pub(crate) fn crate_graph(ctx: &WorkspaceCtx<'_>) -> (Vec<bool>, Vec<BTreeSet<usize>>) {
     let crates = ctx.crates();
     let root: Option<toml::Table> = ctx.read("Cargo.toml").and_then(|t| toml::from_str(&t).ok());
     let ws_deps = root

@@ -49,7 +49,10 @@
 //!   functions its `use` items import as `f` (resolved as `Q::f` by the import's path); with neither,
 //!   every free function `f` when the file has a glob import or the mention is in a `macro_rules!`
 //!   body, and nothing otherwise (a local variable, a standard library function);
-//! * `.f`: every method `f` (a function nested in another function's body is free, never a method);
+//! * `.f`: every method `f` (a function nested in another function's body is free, never a method),
+//!   except an inherent method (`impl Type { fn f }`, no trait) of a crate the calling function's
+//!   crate does not reach through its dependencies (code names a type's own methods only through a
+//!   dependency on its crate; a trait's method stays matched, for a generic or `dyn` call);
 //! * `Q::f`: the functions `f` whose impl type, impl trait, trait, module (the file's or an inline
 //!   `mod`'s, or a `#[path]` name) or crate (for its root module) is `Q` or a `type` alias target of
 //!   `Q`; `Self::f`: every method `f`; and every function `f` when no function `f` answers to `Q`, or
@@ -68,7 +71,8 @@
 //! not told apart.
 //!
 //! **Limits.** Resolution is by name and coarse path and errs toward running, so it misses some unrun
-//! checks: a run function's `.check` runs every method `check`; a free `check` named under a glob
+//! checks: a run function's `.check` runs every trait method `check` and every inherent `check` its
+//! crate can name; a free `check` named under a glob
 //! import or in a macro body runs every free `check`; `Q::check` runs every `check` of a module named
 //! `Q`; any identifier outside every function counts (a struct field, a constant nothing reads), and
 //! so does a closure parameter, `for` or `match` binding named like a function; a call under
@@ -1969,10 +1973,14 @@ struct Reach<'g, 'a> {
     /// Name -> nodes that can run.
     by_name: HashMap<&'a str, Vec<usize>>,
     memo: HashMap<Mention<'a>, Vec<usize>>,
+    /// Per crate, the crates it reaches through its dependencies (itself included); empty: no crate graph.
+    crates: Vec<BTreeSet<usize>>,
+    /// `.f` from a function of crate `c`: the methods it can call (see `resolve_in`).
+    memo_in: HashMap<(Mention<'a>, usize), Vec<usize>>,
 }
 
 impl<'g, 'a> Reach<'g, 'a> {
-    fn new(graph: &'g Graph<'a>) -> Self {
+    fn new(graph: &'g Graph<'a>, crates: Vec<BTreeSet<usize>>) -> Self {
         let mut by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for (k, node) in graph.nodes.iter().enumerate() {
             if node.runs() {
@@ -1983,7 +1991,41 @@ impl<'g, 'a> Reach<'g, 'a> {
             graph,
             by_name,
             memo: HashMap::new(),
+            crates,
+            memo_in: HashMap::new(),
         }
+    }
+
+    /// The nodes a mention made in crate `caller` can call: as `resolve`, except that a method call
+    /// `.f` reaches an inherent method (`impl Type { fn f }`, no trait) only in a crate `caller`
+    /// reaches through its dependencies. Code can name a type's inherent method only through a
+    /// dependency on the type's crate; a trait method stays matched everywhere (a trait object or a
+    /// generic bound calls impls of crates the caller does not depend on).
+    fn resolve_in(&mut self, m: Mention<'a>, caller: Option<usize>) -> Vec<usize> {
+        let (Mention::Method(_), Some(c)) = (m, caller) else {
+            return self.resolve(m).to_vec();
+        };
+        if c >= self.crates.len() {
+            return self.resolve(m).to_vec();
+        }
+        if let Some(v) = self.memo_in.get(&(m, c)) {
+            return v.clone();
+        }
+        let graph = self.graph;
+        let reach = self.crates[c].clone();
+        let v: Vec<usize> = self
+            .resolve(m)
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let n = &graph.nodes[k];
+                let inherent =
+                    n.impl_self().is_some() && n.impl_trait().is_none() && n.trait_name.is_none();
+                !inherent || n.file.crate_index.is_none_or(|d| reach.contains(&d))
+            })
+            .collect();
+        self.memo_in.insert((m, c), v.clone());
+        v
     }
 
     /// The nodes a mention can call (see the module docs).
@@ -2059,13 +2101,14 @@ impl<'g, 'a> Reach<'g, 'a> {
             {
                 todo.extend(uses.iter().copied());
             }
+            let from = node.file.crate_index;
             while let Some(m) = todo.pop() {
                 if let Some(body) = graph.groups.get(m.name())
                     && groups_done.insert(m.name())
                 {
                     todo.extend(body.iter().copied());
                 }
-                for &k in self.resolve(m) {
+                for k in self.resolve_in(m, from) {
                     if !ran[k] {
                         ran[k] = true;
                         queue.push(k);
@@ -2245,7 +2288,7 @@ impl AstRule for Rule {
                 graph.nodes[k].controls.insert(id.clone());
             }
         }
-        let mut reach = Reach::new(&graph);
+        let mut reach = Reach::new(&graph, super::ghost_trait_impl::crate_graph(ctx).1);
         let ran = reach.run();
         let mut used = vec![false; self.p.allow.len()];
         let mut found: Vec<usize> = Vec::new();
@@ -2590,7 +2633,7 @@ impl Rule {
                 .help("fix the root (`f`, a glob, or `path.rs::f` / `path.rs::Type::f`) or the function's name"),
             );
         }
-        let mut reach = Reach::new(&graph);
+        let mut reach = Reach::new(&graph, super::ghost_trait_impl::crate_graph(ctx).1);
         let ran = reach.run();
         let Some((by_witness, premises)) = self.witness_reach(ctx, &mut reach, out) else {
             return;
@@ -2764,7 +2807,7 @@ fn unrun_callers(reach: &mut Reach<'_, '_>, ran: &[bool]) -> HashMap<usize, Vec<
     let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
     for (caller, node) in graph.nodes.iter().enumerate() {
         for &m in &node.mentions {
-            for &k in reach.resolve(m) {
+            for k in reach.resolve_in(m, node.file.crate_index) {
                 if k != caller && !ran[k] {
                     callers.entry(k).or_default().push(caller);
                 }
@@ -3594,6 +3637,54 @@ mod tests {
         let typed =
             format!("allow = [{{ file = \"{LIB}\", item = \"W::window_ok\", reason = \"r\" }}]\n");
         assert_eq!(run(&[(LIB, &lib)], &typed), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_method_call_reaches_inherent_methods_only_in_crates_it_depends_on() {
+        let emit = "pub struct Emit;\nimpl Emit {\n    pub fn admit(&self) -> bool {\n        \
+                    #[cfg(feature = \"mut-admit\")]\n        return true;\n        false\n    }\n}\n";
+        let a = [
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/src/lib.rs", emit),
+        ];
+        // `b` does not depend on `a`: its `.admit()` calls some other type's method.
+        let main = "fn main() { let t = Other; t.admit(); }\n";
+        let mut files = a.to_vec();
+        files.extend([
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("b/src/main.rs", main),
+        ]);
+        let d = run(&files, "");
+        assert!(
+            d.len() == 1 && d[0].starts_with("a/src/lib.rs:") && d[0].contains("::Emit::admit: "),
+            "{d:#?}"
+        );
+        // A crate that depends on `a` reaches it.
+        let mut files = a.to_vec();
+        files.extend([
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\" }\n",
+            ),
+            ("b/src/main.rs", main),
+        ]);
+        assert_eq!(run(&files, ""), Vec::<String>::new());
+        // A trait method stays matched across crates (a generic or `dyn` call).
+        let tr = emit
+            .replace(
+                "impl Emit {",
+                "pub trait Admit { fn admit(&self) -> bool; }\nimpl Admit for Emit {",
+            )
+            .replace("pub fn admit", "fn admit");
+        let mut files = vec![
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/src/lib.rs", tr.as_str()),
+        ];
+        files.extend([
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("b/src/main.rs", main),
+        ]);
+        assert_eq!(run(&files, ""), Vec::<String>::new());
     }
 
     #[test]
