@@ -553,6 +553,9 @@ fn impls_in(toks: &[Tok], from: usize, to: usize) -> Vec<(usize, String)> {
     out
 }
 
+/// One use of a macro: its crate, inside `verus!`, its file and line.
+type MacroUse<'a> = (Option<usize>, bool, &'a str, u32);
+
 /// An impl of an indexed trait written in a `macro_rules!` body is code Verus checks only where the
 /// macro expands inside `verus!` in a verified crate: refuse it when some use of the macro is
 /// elsewhere (a `$var` trait counts as any indexed trait).
@@ -564,7 +567,7 @@ fn macro_impls(
     out: &mut Vec<Diagnostic>,
 ) {
     // Every use of each macro name: (crate, inside verus!).
-    let mut uses: BTreeMap<&str, Vec<(Option<usize>, bool, &str, u32)>> = BTreeMap::new();
+    let mut uses: BTreeMap<&str, Vec<MacroUse<'_>>> = BTreeMap::new();
     for f in &ctx.ws.files {
         let spans = verus_spans(&f.tokens);
         for i in 1..f.tokens.len().saturating_sub(1) {
