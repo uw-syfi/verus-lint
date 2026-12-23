@@ -355,9 +355,9 @@ fn ok_helpers(f: &ParsedFile) -> BTreeSet<&str> {
             && (x.output == "bool" || x.output.ends_with(":bool)"))
             && reads_ok(body(f, x))
     });
-    // A closure's result is a bool when its expression ends in `.is_ok()`.
+    // A closure's result is a bool when its expression ends in `.is_ok()` (`end` is its last character).
     let closures = f.closures.iter().filter(|c| {
-        let toks = f.tokens_between((c.line, c.col), c.end);
+        let toks = f.tokens_between((c.line, c.col), (c.end.0, c.end.1 + 1));
         let end = toks.len() - toks.iter().rev().take_while(|t| t.is_punct("}")).count();
         f.is_test_line(c.line) && end > 3 && toks[end - 3].is_ident("is_ok")
     });
@@ -702,7 +702,13 @@ mod tests {
             check_snippet(
                 "asserted_causes",
                 CFG,
-                &[cause, (path, test), ("b/src/lib.rs", "")],
+                &[
+                    ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+                    ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+                    cause,
+                    (path, test),
+                    ("b/src/lib.rs", ""),
+                ],
             )
             .unwrap()
             .len()
