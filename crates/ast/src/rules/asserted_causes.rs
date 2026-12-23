@@ -13,10 +13,10 @@
 //! 2. Test code asserts no less than the whole refusal. Refused there: `.is_err()`; a negated `.is_ok()`
 //!    (`!x.is_ok()`, `x.is_ok() == false`, `assert_eq!(x.is_ok(), false)`); the negated call of a test helper that
 //!    returns `.is_ok()` as a `bool`; and a pattern of the refusal type that leaves out one of `fields`
-//!    (`Refusal::Failed { cause, .. }` without `rule`) or the value of a tuple variant
+//!    (`Refusal::Failed { cause, .. }` without `rule`) or every value of a tuple variant
 //!    (`Refusal::Unsupported(_)`). `x.is_ok()` as it stands (the check accepts) passes.
 //!
-//! * `refusal`: the refusal enum's name (`Refusal`).
+//! * `refusals`: the names of the refusal enums (`["Refusal", "LibraryRefusal"]`).
 //! * `fields`: the fields a pattern of one of its variants with named fields must read (`["rule", "cause"]`).
 //! * `not_causes`: variants whose value is no cause (`["NotYetChecked"]`): `_` passes in them.
 //! * `help`: the help line.
@@ -30,7 +30,7 @@
 //! kind = "asserted_causes"
 //! include = ["std/engine/plan-verifier/**"]
 //! tests = true
-//! refusal = "Refusal"
+//! refusals = ["Refusal"]
 //! fields = ["rule", "cause"]
 //! not_causes = ["NotYetChecked"]
 //! ```
@@ -74,7 +74,7 @@ const HELP: &str = "assert the whole refusal: `assert_eq!(check(&x), Err(Refusal
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
-    refusal: String,
+    refusals: Vec<String>,
     fields: Vec<String>,
     #[serde(default)]
     not_causes: Vec<String>,
@@ -86,11 +86,11 @@ struct Rule(Params);
 /// Build the rule.
 ///
 /// # Errors
-/// Unknown or malformed parameters, or an empty `refusal` or `fields`.
+/// Unknown or malformed parameters, or an empty `refusals` or `fields`.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    if p.refusal.is_empty() || p.fields.is_empty() {
-        bail!("rule `{ID}`: `refusal` and `fields` must be non-empty");
+    if p.refusals.is_empty() || p.fields.is_empty() {
+        bail!("rule `{ID}`: `refusals` and `fields` must be non-empty");
     }
     Ok(Box::new(Rule(p)))
 }
@@ -369,7 +369,7 @@ fn ok_helpers(f: &ParsedFile) -> BTreeSet<&str> {
 impl Rule {
     /// What the refusal variant at token `i` (`Refusal :: V`) leaves out, or `None` when it is whole.
     fn left_out(&self, toks: &[Tok], i: usize) -> Option<String> {
-        if !(toks[i].is_ident(&self.0.refusal)
+        if !(self.0.refusals.contains(&toks[i].text)
             && punct(toks, i + 1, ":")
             && punct(toks, i + 2, ":"))
         {
@@ -382,11 +382,12 @@ impl Rule {
         let open = i + 4;
         let group = toks.get(open).filter(|t| t.kind == TokKind::Open)?;
         let close = close_of(toks, open);
-        let at = |v: &str| format!("`{}::{v}`", self.0.refusal);
+        let at = |v: &str| format!("`{}::{v}`", toks[i].text);
         if group.is_punct("(") {
-            let any = close == open + 2 && toks[open + 1].is_ident("_");
-            let rest = close == open + 3 && punct(toks, open + 1, ".");
-            return (any || rest).then(|| format!("{} without its value", at(&variant.text)));
+            let none = toks[open + 1..close]
+                .iter()
+                .all(|t| t.is_ident("_") || t.is_punct(",") || t.is_punct("."));
+            return none.then(|| format!("{} without its value", at(&variant.text)));
         }
         if !group.is_punct("{") {
             return None;
@@ -494,7 +495,7 @@ impl AstRule for Rule {
 mod tests {
     use crate::check_snippet;
 
-    const CFG: &str = "tests = true\nrefusal = \"Refusal\"\nfields = [\"rule\", \"cause\"]\n\
+    const CFG: &str = "tests = true\nrefusals = [\"Refusal\", \"LibraryRefusal\"]\nfields = [\"rule\", \"cause\"]\n\
                        not_causes = [\"NotYetChecked\"]\n";
 
     /// `(line, message)` of each finding in a crate whose library is `src` and whose test module is `test`.
@@ -663,6 +664,10 @@ mod tests {
             ),
             ("Refusal::Unsupported(_)", "without its value"),
             ("crate::Refusal::Unsupported(..)", "without its value"),
+            (
+                "Refusal::Library(LibraryRefusal::Mismatch(_, _, _))",
+                "`LibraryRefusal::Mismatch` without",
+            ),
         ] {
             let got = found(
                 "",
@@ -674,6 +679,8 @@ mod tests {
         for pattern in [
             "Refusal::Failed { rule, cause, .. }",
             "Refusal::Unsupported(what)",
+            "Refusal::Library(LibraryRefusal::Mismatch(_, _, cause))",
+            "Refusal::Library(LibraryRefusal::Mismatch(0, _, NO_RULE))",
             "Refusal::NotYetChecked(_)",
         ] {
             let got = found(
@@ -720,9 +727,9 @@ mod tests {
     #[test]
     fn empty_parameters_are_refused() {
         for cfg in [
-            "refusal = \"\"\nfields = [\"rule\"]",
-            "refusal = \"R\"\nfields = []",
-            "refusal = \"R\"",
+            "refusals = []\nfields = [\"rule\"]",
+            "refusals = [\"R\"]\nfields = []",
+            "refusals = [\"R\"]",
         ] {
             assert!(check_snippet("asserted_causes", cfg, &[]).is_err(), "{cfg}");
         }
