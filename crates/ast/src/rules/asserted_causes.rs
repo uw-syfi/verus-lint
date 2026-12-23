@@ -17,7 +17,8 @@
 //!    (`Refusal::Unsupported(_)`). `x.is_ok()` as it stands (the check accepts) passes.
 //!
 //! * `refusals`: the names of the refusal enums (`["Refusal", "LibraryRefusal"]`).
-//! * `fields`: the fields a pattern of one of its variants with named fields must read (`["rule", "cause"]`).
+//! * `fields`: the fields a pattern of one of its variants with named fields must read (`["rule", "cause"]`), of those
+//!   the variant declares. A pattern inside `!matches!(..)` says what did not happen and may read less.
 //! * `not_causes`: variants whose value is no cause (`["NotYetChecked"]`): `_` passes in them.
 //! * `help`: the help line.
 //!
@@ -41,7 +42,7 @@ use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, bail};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Rule id.
 pub const ID: &str = "asserted_causes";
@@ -366,9 +367,34 @@ fn ok_helpers(f: &ParsedFile) -> BTreeSet<&str> {
         .collect()
 }
 
+/// The named fields of a crate's enum variants, `E::V` -> fields.
+type VariantFields<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+/// Token `i` is inside a `!matches!(..)`.
+fn in_negated_matches(toks: &[Tok], i: usize) -> bool {
+    let mut depth = 0usize;
+    for k in (3..i).rev() {
+        match toks[k].kind {
+            TokKind::Close => depth += 1,
+            TokKind::Open if depth > 0 => depth -= 1,
+            TokKind::Open
+                if toks[k - 1].is_punct("!")
+                    && toks[k - 2].is_ident("matches")
+                    && toks[k - 3].is_punct("!") =>
+            {
+                return true;
+            }
+            // A block or a statement: past every macro call.
+            TokKind::Open if toks[k].text == "{" => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 impl Rule {
     /// What the refusal variant at token `i` (`Refusal :: V`) leaves out, or `None` when it is whole.
-    fn left_out(&self, toks: &[Tok], i: usize) -> Option<String> {
+    fn left_out(&self, toks: &[Tok], i: usize, declared: &VariantFields<'_>) -> Option<String> {
         if !(self.0.refusals.contains(&toks[i].text)
             && punct(toks, i + 1, ":")
             && punct(toks, i + 2, ":"))
@@ -392,6 +418,10 @@ impl Rule {
         if !group.is_punct("{") {
             return None;
         }
+        if in_negated_matches(toks, i) {
+            return None;
+        }
+        let known = declared.get(format!("{}::{}", toks[i].text, variant.text).as_str());
         // The fields at the group's top level: a name after `{` or `,`, not bound to `_`.
         let mut read = BTreeSet::new();
         let mut k = open + 1;
@@ -412,7 +442,7 @@ impl Rule {
             .0
             .fields
             .iter()
-            .filter(|x| !read.contains(x.as_str()))
+            .filter(|x| known.is_none_or(|k| k.contains(x.as_str())) && !read.contains(x.as_str()))
             .map(|x| format!("`{x}`"))
             .collect();
         (!missing.is_empty())
@@ -420,7 +450,12 @@ impl Rule {
     }
 
     /// Half 2 on one file's test code.
-    fn weak_asserts(&self, f: &ParsedFile, out: &mut Vec<Diagnostic>) {
+    fn weak_asserts(
+        &self,
+        f: &ParsedFile,
+        declared: &VariantFields<'_>,
+        out: &mut Vec<Diagnostic>,
+    ) {
         let toks = &f.tokens;
         let helpers = ok_helpers(f);
         for (i, t) in toks.iter().enumerate() {
@@ -446,7 +481,7 @@ impl Rule {
                      its cause",
                     t.text
                 )
-            } else if let Some(less) = self.left_out(toks, i) {
+            } else if let Some(less) = self.left_out(toks, i, declared) {
                 format!("a test reads {less}: it does not assert the whole refusal")
             } else {
                 continue;
@@ -471,10 +506,16 @@ impl AstRule for Rule {
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         for c in ctx.crates() {
             let (mut all, mut uses) = (Vec::new(), Uses::default());
+            let mut declared = VariantFields::new();
+            for s in ctx.crate_files(c).flat_map(|f| &f.type_sites) {
+                if let (SiteKind::Field, Some(name)) = (s.kind, &s.name) {
+                    declared.entry(&s.owner).or_default().insert(name);
+                }
+            }
             for f in ctx.crate_files(c) {
                 causes(f, &mut all);
                 uses.read(f);
-                self.weak_asserts(f, out);
+                self.weak_asserts(f, &declared, out);
             }
             for cause in all.iter().filter(|x| !uses.name(&x.name)) {
                 out.push(
@@ -698,6 +739,37 @@ mod tests {
                 ""
             ),
             []
+        );
+    }
+
+    #[test]
+    fn a_variant_owes_only_the_fields_it_declares() {
+        let src = "pub enum LibraryRefusal { RowCount { rows: u64, named: u64 }, Bad { cause: u8, at: u64 } }";
+        let test = |p: &str| {
+            found(
+                src,
+                &format!("#[test] fn t() {{ assert!(matches!(check(&d()), Err({p}))); }}"),
+            )
+        };
+        assert_eq!(test("LibraryRefusal::RowCount { rows: 1, .. }"), []);
+        let got = test("LibraryRefusal::Bad { at: 1, .. }");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].1.contains("without `cause`:"), "{got:?}");
+    }
+
+    #[test]
+    fn a_negated_pattern_may_read_only_the_rule() {
+        let p = "matches!(r, Err(Refusal::Failed { rule: Rule::InputBounds, .. }))";
+        assert_eq!(
+            found(
+                "",
+                &format!("#[test] fn t() {{ assert!(!{p}, \"{{r:?}}\"); }}")
+            ),
+            []
+        );
+        assert_eq!(
+            found("", &format!("#[test] fn t() {{ assert!(!done && {p}); }}")).len(),
+            1
         );
     }
 

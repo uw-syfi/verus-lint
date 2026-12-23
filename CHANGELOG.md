@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.69
+
+- `asserted_causes`: a pattern owes only those of `fields` its variant declares, and a pattern inside `!matches!(..)` (what
+  did not happen) may read less.
+
 ## 0.8.68
 
 - New rule kind `asserted_causes`: a check that returns a refusal has each of its causes (a `&'static str` const, a
