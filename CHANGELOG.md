@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.62
+
+- `attributes` gains `public_only = true`: `forbid` then judges only the attributes on a `pub` item (a `pub` field
+  or method included; `pub(crate)` and private items are left alone) and on an `impl` block. With
+  `forbid = ["doc(hidden)", "cfg(feature)"]` it refuses a hidden or feature-gated public item.
+
 ## 0.8.61
 
 - `crate_hygiene` gains `forbid_item_names = { pattern, help }`: the names a file gives things (its own file stem, its
