@@ -3,8 +3,8 @@
 ## 0.8.68
 
 - `ghost_trait_impl` with `verus_traits`: the forms that would let an impl name a trait declared inside `verus!` by
-  another name are refused instead of resolved: a renaming import of such a trait (`use` or `pub use`, any module,
-  any crate; a `core::`/`std::`/`alloc::` rename is not such a trait), and a second trait anywhere in the workspace
+  another name are refused instead of resolved: a renaming import of such a trait, or of anything to its name (`use`
+  or `pub use`, any module, any crate; a `core::`/`std::`/`alloc::` original is not such a trait), and a second trait anywhere in the workspace
   with its name (every declaration of that name is reported).
 
 ## 0.8.68
