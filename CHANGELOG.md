@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.60
+
+- New rule kind `wall_clock_asserts`: an `assert!` may not bound a time read from the wall clock (`t.elapsed() < d`, or a
+  name bound to one). Such a test fails on a busy host with the code unchanged. Lower bounds and poll loops pass.
+
 ## 0.8.59
 
 - New rule kind `allow_reason_items`: the reason of an allow comment for one of `rules` may not name an identifier
