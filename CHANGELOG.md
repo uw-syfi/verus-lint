@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.59
+
+- New rule kind `allow_reason_items`: the reason of an allow comment for one of `rules` may not name an identifier
+  matching `names` (`hole_*`) that no function of the workspace defines. A baseline entry kept "until hole_x is
+  discharged" is found when `hole_x` is deleted or renamed, instead of outliving it.
+
 ## 0.8.58
 
 - New rule kind `typed_field_reads`: one finding per read of a chosen field of a chosen type (`fields = { RuleLaunch
