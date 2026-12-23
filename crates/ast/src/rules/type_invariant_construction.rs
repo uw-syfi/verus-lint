@@ -43,6 +43,13 @@
 //! (`Default::default()`, `From`, a `&mut T` handed to a function outside the module), a destructuring of a `&mut T`
 //! a call returns, and interior mutability.
 //!
+//! * `guarded_fields`: also judge, for constructions only, every struct declared inside `verus!` with a ghost field
+//!   (declared `ghost` or `tracked`, or of type `Ghost<..>` or `Tracked<..>`) or a field that is not `pub` (private
+//!   or restricted), and no type invariant. Only its own crate can build such a value, from its private fields, and
+//!   verified code relies on what the field holds (a ghost value it states, a private field only its constructors
+//!   set): a construction outside `verus!` or in an unchecked function builds it with no proof. A name its crate
+//!   declares twice is not guarded (the rule sees no paths). Default false. The other kinds of finding above stay
+//!   for types with a type invariant.
 //! * `allow`: `[{ file, item, count }]`, a downward-only ratchet. Function `item` (`name`, or `Type::name` for a
 //!   method) of `file` may hold exactly `count` findings. More is a finding at each of them, so the ratchet never
 //!   grows; fewer, or an entry whose function holds none, is a finding at the file's first line (lower `count`, or
@@ -53,6 +60,7 @@
 //! kind = "type_invariant_construction"
 //! exclude = ["core/tcb/**"]
 //! read_methods = ["offset", "length"]
+//! guarded_fields = true
 //! allow = [{ file = "src/reader.rs", item = "Table::read", count = 1 }]
 //! ```
 
@@ -154,6 +162,8 @@ struct Params {
     #[serde(default = "default_derives")]
     forbid_derives: Vec<String>,
     #[serde(default)]
+    guarded_fields: bool,
+    #[serde(default)]
     allow: Vec<Allow>,
 }
 
@@ -172,10 +182,14 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 /// A crate (its index) and a name in it.
 type Key<'a> = (Option<usize>, &'a str);
 
-/// A type with a type invariant.
+/// A type with a type invariant, or (with `guarded_fields`) a struct declared inside `verus!` with a ghost or
+/// non-`pub` field.
 struct Inv<'a> {
     name: &'a str,
     enum_: bool,
+    /// For a struct judged only for constructions (no type invariant): what makes it guarded, said in a finding
+    /// (`a ghost field `g``, `a private field `x``).
+    guard: Option<String>,
     /// The file that declares it, and its definition there (`None` when no file of its crate defines the name).
     file: &'a str,
     def: Option<&'a TypeDef>,
@@ -205,6 +219,25 @@ impl Inv<'_> {
         };
         path == self.file || below.is_empty() || path.starts_with(&format!("{below}/"))
     }
+}
+
+/// The guard of a struct declared inside `verus!` ([`Inv::guard`]): its first ghost field, else its first field that
+/// is not `pub`.
+fn guard_of(t: &TypeDef) -> Option<String> {
+    if t.kind != TypeKind::Struct || !t.in_verus {
+        return None;
+    }
+    let shown =
+        |i: usize, x: &crate::parse::StructField| x.name.clone().unwrap_or_else(|| i.to_string());
+    let fields = || t.fields.iter().enumerate();
+    fields()
+        .find(|(_, x)| x.ghost)
+        .map(|(i, x)| format!("a ghost field `{}`", shown(i, x)))
+        .or_else(|| {
+            fields()
+                .find(|(_, x)| !x.public)
+                .map(|(i, x)| format!("a field `{}` that is not `pub`", shown(i, x)))
+        })
 }
 
 /// What the rule knows of the workspace: the types with a type invariant, and the names that stand for others.
@@ -292,6 +325,8 @@ const BUILT_HELP: &str = "build it inside `verus!` in a function Verus checks (a
                           invariant holds), so Verus proves the invariant at the construction";
 const FIELD_HELP: &str = "change the field inside `verus!` in a function Verus checks, so Verus proves the invariant \
                           after the change (or add the method to `read_methods` if it only reads)";
+const GUARD_HELP: &str = "build it inside `verus!` in a function Verus checks (a constructor whose ensures say what \
+                          the field holds), so the value verified code relies on comes from a proof";
 const MACRO_HELP: &str = "a construction or field write inside it would go unseen: write it outside the macro, inside \
                           `verus!`, or give the macro expression arguments";
 const DERIVE_HELP: &str = "drop the derive and write the constructor inside `verus!`";
@@ -323,6 +358,14 @@ impl<'a> FileCtx<'a, '_> {
             .into_iter()
             .find(|t| enum_.is_none_or(|e| t.enum_ == e))
             .map(|t| t.name)
+    }
+
+    /// The guard of type `ty` of this crate when it is judged only for constructions ([`Inv::guard`]).
+    fn guard(&self, ty: &str) -> Option<String> {
+        self.idx
+            .invs
+            .get(&(self.f.crate_index, ty))
+            .and_then(|t| t.guard.clone())
     }
 
     /// The enum with a type invariant whose variant `name` (or a name it stands for) was imported here.
@@ -468,6 +511,8 @@ impl Rule {
         let ws = ctx.ws;
         let mut decl: BTreeMap<Key<'a>, (&'a str, &'a TypeDef)> = BTreeMap::new();
         let mut inv: BTreeSet<Key<'a>> = BTreeSet::new();
+        // Names a crate declares more than once (in two modules): the rule sees no paths, so it guards none of them.
+        let mut twice: BTreeSet<Key<'a>> = BTreeSet::new();
         let mut aliases: BTreeMap<Key<'a>, BTreeSet<&'a str>> = BTreeMap::new();
         for f in &ws.files {
             let k = f.crate_index;
@@ -483,6 +528,9 @@ impl Rule {
                 }
             }
             for t in f.types.iter().filter(|t| t.kind != TypeKind::Alias) {
+                if decl.contains_key(&(k, t.name.as_str())) {
+                    twice.insert((k, &t.name));
+                }
                 decl.entry((k, &t.name)).or_insert((&f.path, t));
             }
             for r in &f.use_renames {
@@ -495,19 +543,37 @@ impl Rule {
                     .extend(a.target_idents.iter().map(String::as_str));
             }
         }
-        let invs = inv
+        let mut invs: BTreeMap<Key<'a>, Inv<'a>> = inv
             .into_iter()
             .map(|(k, name)| {
                 let d = decl.get(&(k, name));
                 let t = Inv {
                     name,
                     enum_: d.is_some_and(|(_, t)| t.kind == TypeKind::Enum),
+                    guard: None,
                     file: d.map_or("", |(p, _)| p),
                     def: d.map(|(_, t)| *t),
                 };
                 ((k, name), t)
             })
             .collect();
+        if self.0.guarded_fields {
+            for (key, (file, t)) in &decl {
+                if invs.contains_key(key) || twice.contains(key) {
+                    continue;
+                }
+                if let Some(guard) = guard_of(t) {
+                    let inv = Inv {
+                        name: key.1,
+                        enum_: false,
+                        guard: Some(guard),
+                        file,
+                        def: Some(*t),
+                    };
+                    invs.insert(*key, inv);
+                }
+            }
+        }
         Index { invs, aliases }
     }
 
@@ -571,13 +637,27 @@ impl Rule {
             }
             let func = enclosing(f, (line, col));
             if let Some(ty) = cx.built(path, func) {
+                let (what, help) = cx.guard(ty).map_or_else(
+                    || {
+                        (
+                            format!("`{ty}` has a type invariant and is built"),
+                            BUILT_HELP,
+                        )
+                    },
+                    |g| {
+                        (
+                            format!("`{ty}` is declared inside `verus!` with {g} and is built"),
+                            GUARD_HELP,
+                        )
+                    },
+                );
                 out.push(Site {
                     item: item_key(func),
                     line,
                     col,
-                    what: format!("`{ty}` has a type invariant and is built"),
+                    what,
                     in_code: true,
-                    help: BUILT_HELP,
+                    help,
                 });
             }
         }
@@ -585,7 +665,9 @@ impl Rule {
         let structs: Vec<(&Inv<'a>, BTreeSet<String>)> = idx
             .invs
             .iter()
-            .filter(|((kk, _), t)| *kk == k && !t.enum_ && t.sees_fields(&f.path))
+            .filter(|((kk, _), t)| {
+                *kk == k && !t.enum_ && t.guard.is_none() && t.sees_fields(&f.path)
+            })
             .map(|(_, t)| (t, t.fields()))
             .collect();
         for u in &f.field_uses {
@@ -653,7 +735,8 @@ impl Rule {
             let named = m
                 .idents
                 .iter()
-                .find_map(|i| cx.mentioned(i, func))
+                .filter_map(|i| cx.mentioned(i, func))
+                .find(|ty| cx.guard(ty).is_none())
                 .map(|ty| format!("names `{ty}`"));
             let selfish = || {
                 m.idents
@@ -705,7 +788,7 @@ impl Rule {
                 || idx
                     .invs
                     .get(&(k, t.name.as_str()))
-                    .is_none_or(|i| i.file != f.path)
+                    .is_none_or(|i| i.file != f.path || i.guard.is_some())
             {
                 continue;
             }
@@ -735,7 +818,7 @@ impl Rule {
             if idx
                 .invs
                 .get(&(k, t.name.as_str()))
-                .is_none_or(|i| i.file != f.path)
+                .is_none_or(|i| i.file != f.path || i.guard.is_some())
             {
                 continue;
             }
@@ -1327,5 +1410,85 @@ mod tests {
         ] {
             assert!(!mut_self_receiver(s), "{s}");
         }
+    }
+
+    /// Structs declared inside `verus!` with no type invariant: a ghost field, a private field, all fields `pub`.
+    const GUARDED: &str = "verus! {\n\
+        pub struct Sealed { pub n: u64, pub g: Ghost<int> }\n\
+        pub struct Tok { pub id: u64, tracked t: u64 }\n\
+        pub struct Keyed { pub n: u64, key: u64 }\n\
+        pub struct Open { pub n: u64 }\n\
+        impl Keyed { pub fn new(n: u64) -> Keyed { Keyed { n, key: 0 } } }\n\
+        }\n";
+
+    #[test]
+    fn guarded_fields_judges_plain_constructions_only() {
+        let src = format!(
+            "{GUARDED}fn a() -> Sealed {{ Sealed {{ n: 0, g: Ghost(0) }} }}\n\
+             fn b(t: u64) -> Tok {{ Tok {{ id: 0, t }} }}\n\
+             impl Keyed {{ fn c() -> Self {{ Self {{ n: 0, key: 1 }} }} fn d(&mut self) {{ self.key = 2; }} }}\n\
+             fn e() -> Open {{ Open {{ n: 0 }} }}\n"
+        );
+        // Off by default.
+        assert!(run(&src).is_empty(), "{:?}", run(&src));
+        let m = run_with("guarded_fields = true", &[(FILE, &src)]);
+        assert_eq!(m.len(), 3, "{m:#?}");
+        assert!(
+            m[0].contains(
+                "`Sealed` is declared inside `verus!` with a ghost field `g` and is built in `a`"
+            ),
+            "{m:?}"
+        );
+        assert!(
+            m[1].contains("`Tok` is declared inside `verus!` with a ghost field `t`"),
+            "{m:?}"
+        );
+        assert!(
+            m[2].contains(
+                "`Keyed` is declared inside `verus!` with a field `key` that is not `pub`"
+            ) && m[2].contains("Keyed::c"),
+            "{m:?}"
+        );
+        // The field write `self.key = 2` and the all-`pub` `Open` are not findings.
+        assert!(
+            !m.iter()
+                .any(|x| x.contains("Open") || x.contains("assigned")),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn guarded_fields_skips_plain_types_and_names_declared_twice() {
+        // Declared outside `verus!`: not guarded, whatever its fields.
+        let plain = "pub struct Raw { key: u64 }\nfn a() -> Raw { Raw { key: 0 } }\n";
+        assert!(
+            run_with("guarded_fields = true", &[(FILE, plain)]).is_empty(),
+            "{:?}",
+            run_with("guarded_fields = true", &[(FILE, plain)])
+        );
+        // The crate declares `Keyed` twice: the rule cannot tell which one a path names.
+        let twice = "pub struct Keyed { key: u64 }\nfn a() -> Keyed { Keyed { key: 0 } }\n";
+        let files = [(FILE, GUARDED), ("engine/src/other.rs", twice)];
+        let m = run_with("guarded_fields = true", &files);
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn guarded_fields_counts_unchecked_functions_and_the_ratchet() {
+        let src = format!(
+            "{GUARDED}verus! {{\n\
+             #[verifier::external_body]\n\
+             fn a() -> Keyed {{ Keyed {{ n: 0, key: 1 }} }}\n\
+             fn b() -> Keyed {{ Keyed {{ n: 0, key: 1 }} }}\n\
+             }}\n"
+        );
+        let m = run_with("guarded_fields = true", &[(FILE, &src)]);
+        assert_eq!(m.len(), 1, "{m:#?}");
+        assert!(m[0].contains("in `a`"), "{m:?}");
+        let cfg = format!(
+            "guarded_fields = true\nallow = [{{ file = \"{FILE}\", item = \"a\", count = 1 }}]"
+        );
+        let m = run_with(&cfg, &[(FILE, &src)]);
+        assert!(m.is_empty(), "{m:?}");
     }
 }
