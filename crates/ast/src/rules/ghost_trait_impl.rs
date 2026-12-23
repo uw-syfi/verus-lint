@@ -1022,11 +1022,9 @@ mod tests {
         ];
         let d = check_snippet("ghost_trait_impl", "verus_traits = true", &files).unwrap();
         let got: Vec<_> = d.iter().map(|d| d.line).collect();
-        assert_eq!(
-            got,
-            [8, 13],
-            "B outside verus!, C through the rename: {d:#?}"
-        );
+        // B outside verus! (8), C through the rename (13), and the two renames themselves (11, 16: a
+        // rename of a judged trait and a rename of core's Send to a judged name).
+        assert_eq!(got, [8, 11, 13, 16], "{d:#?}");
         assert!(
             d[0].message.contains("is declared inside `verus!`"),
             "{d:#?}"
@@ -1046,7 +1044,7 @@ mod tests {
             .iter()
             .map(|d| d.line)
             .collect();
-        assert_eq!(got, [3, 8, 13]);
+        assert_eq!(got, [3, 8, 11, 13, 16]);
     }
 
     /// A `macro_rules!` body that writes an impl of a judged trait: refused when the macro is used
@@ -1099,10 +1097,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("v/src/lib.rs".to_string(), 2),
-                ("v/src/lib.rs".to_string(), 10),
                 ("t/src/lib.rs".to_string(), 7),
-                ("v/src/lib.rs".to_string(), 5)
+                ("v/src/lib.rs".to_string(), 2),
+                ("v/src/lib.rs".to_string(), 5),
+                ("v/src/lib.rs".to_string(), 10)
             ],
             "{d:#?}"
         );
