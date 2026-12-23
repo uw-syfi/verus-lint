@@ -11,6 +11,7 @@ pub mod crate_hygiene;
 pub mod declared_premises;
 pub mod declared_reads;
 pub mod doc_link_targets;
+pub mod exec_proof_readability;
 pub mod forbid_binder_type;
 pub mod forbid_item_names;
 pub mod forbid_member_or_str;
@@ -60,7 +61,7 @@ pub mod wall_clock_asserts;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 50] = [
+    let all: [(&'static str, &'static str, crate::Factory); 51] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -162,6 +163,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             no_wildcard_struct_pattern::ID,
             no_wildcard_struct_pattern::SUMMARY,
             no_wildcard_struct_pattern::factory,
+        ),
+        (
+            exec_proof_readability::ID,
+            exec_proof_readability::SUMMARY,
+            exec_proof_readability::factory,
         ),
         (
             plain_beside_trusted::ID,
