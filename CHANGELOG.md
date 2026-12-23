@@ -12,6 +12,7 @@
 - `ghost_trait_impl`: an impl of a judged trait written in a `macro_rules!` body is refused when any use of the macro
   is outside `verus!` or in a crate without `verify = true` (Verus checks the expansion only inside `verus!` in a
   verified crate). A trait written as a macro variable counts as judged.
+
 ## 0.8.66
 
 - `ghost_trait_impl` gains `verus_traits = true`: every trait a verified crate declares inside `verus!` is indexed,
