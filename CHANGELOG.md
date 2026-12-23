@@ -2,6 +2,12 @@
 
 ## 0.8.69
 
+- `ghost_trait_impl` with `verus_traits`: a renaming import written in a `macro_rules!` body (`use $p as X;`) is
+  refused in a crate that reaches a trait declared inside `verus!` (the rename is invisible until expansion, so an impl
+  could name the trait through it). `use T as _;` binds no name and is no longer refused.
+
+## 0.8.69
+
 - `asserted_causes`: a pattern owes only those of `fields` its variant declares, and a pattern inside `!matches!(..)` (what
   did not happen) may read less.
 

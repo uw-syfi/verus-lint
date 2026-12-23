@@ -507,7 +507,8 @@ fn confusing_forms(
                     .path
                     .first()
                     .is_some_and(|p| matches!(p.as_str(), "core" | "std" | "alloc"));
-            if renames_judged || judged(&r.rename) {
+            // `use T as _;` binds no name, so no impl can name the trait through it.
+            if r.rename != "_" && (renames_judged || judged(&r.rename)) {
                 out.push(
                     Diagnostic::at(
                         &f.path,
@@ -674,6 +675,35 @@ fn macro_impls(
                 continue;
             };
             let close = group_end(toks, open);
+            // A renaming import a macro writes is not seen as one (`use $p as X;`): in a crate that reaches a
+            // trait declared inside `verus!`, a `use .. as Name` in a macro body is refused.
+            let reaches_judged = index
+                .values()
+                .flatten()
+                .any(|t| t.verus_decl && reach[ci].contains(&t.krate));
+            if reaches_judged {
+                for u in (open..close).filter(|&j| toks[j].is_ident("use")) {
+                    let end = (u..close).find(|&j| toks[j].text == ";").unwrap_or(close);
+                    if let Some(a) = (u..end).find(|&j| {
+                        toks[j].is_ident("as") && toks.get(j + 1).is_some_and(|n| n.text != "_")
+                    }) {
+                        let t = &toks[a];
+                        out.push(
+                            Diagnostic::at(
+                                &f.path,
+                                t.line,
+                                t.col,
+                                format!(
+                                    "macro `{name}!` writes a renaming import (`use .. as ..`) in a crate that \
+                                     reaches a trait declared inside `verus!`: an impl could name that trait \
+                                     through it"
+                                ),
+                            )
+                            .help("write the import outside the macro, under the trait's own name"),
+                        );
+                    }
+                }
+            }
             for (at, tr) in impls_in(toks, open, close) {
                 let judged = if tr.starts_with('$') {
                     !index.is_empty()
@@ -1102,6 +1132,33 @@ mod tests {
                 ("v/src/lib.rs".to_string(), 5),
                 ("v/src/lib.rs".to_string(), 10)
             ],
+            "{d:#?}"
+        );
+    }
+
+    /// A renaming import a macro writes is refused in a crate that reaches a judged trait; `as _`
+    /// binds no name and passes, in a macro or not.
+    #[test]
+    fn a_rename_written_by_a_macro_is_refused_and_as_underscore_passes() {
+        let v = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n[dependencies]\nt = { path = \"../t\" }\n";
+        let src = "macro_rules! by_macro {\n    ($p:path) => {\n        use $p as ByMacro;\n    };\n}\nby_macro!(t::Plain);\n\
+                   use t::Plain as _;\nmacro_rules! scope {\n    () => {\n        use t::Plain as _;\n    };\n}\n";
+        let d = check_snippet(
+            "ghost_trait_impl",
+            "verus_traits = true",
+            &[
+                TRAIT_CRATE,
+                TRAIT_SRC,
+                ("v/Cargo.toml", v),
+                ("v/src/lib.rs", src),
+            ],
+        )
+        .unwrap();
+        let got: Vec<u32> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [3], "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("macro `by_macro!` writes a renaming import"),
             "{d:#?}"
         );
     }
