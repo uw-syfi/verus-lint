@@ -2,6 +2,9 @@
 //! `exclude` is the allowlist.
 //!
 //! * `patterns`: token patterns anywhere in code (`choose|`, `nonlinear_arith`, `integer_ring`).
+//! * `modes`: the function modes `patterns` are refused in (`["spec", "exec"]` allows them in proof
+//!   functions); default: everywhere. Code outside every function, such as a `spec const`, is always
+//!   judged.
 //! * `spec_signature_types`: types that may not appear in a `spec fn` signature (`Seq<u8>`:
 //!   raw bytes stay at the byte boundary).
 //! * `variants`: enum variants named only where allowed, `[{ type = "Mode", variant = "Dev" }]`, in
@@ -28,6 +31,7 @@ use crate::diag::Diagnostic;
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
+use crate::rules::modes::Modes;
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -60,6 +64,8 @@ struct Variant {
 struct Params {
     #[serde(default)]
     patterns: Vec<String>,
+    #[serde(default)]
+    modes: Modes,
     #[serde(default)]
     allow: Vec<Allow>,
     #[serde(default)]
@@ -208,6 +214,9 @@ impl AstRule for Rule {
         for pat in &self.pats {
             for i in pat.find_in(f, aliases) {
                 let t = &f.tokens[i];
+                if enclosing_fn(f, t.line).is_some_and(|func| !self.p.modes.has(func.mode)) {
+                    continue;
+                }
                 if let Some(k) = allowed_at(i) {
                     used[k] = true;
                     continue;
@@ -362,6 +371,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
+    }
+
+    #[test]
+    fn modes_judge_the_enclosing_function_and_code_outside_one() {
+        let src = "verus! {\nspec const K: int = choose|x: int| x > 0;\nspec fn s() -> int { choose|x: int| x > 0 }\n\
+                   proof fn p() { let y = choose|x: int| x > 0; }\nfn e() { let ghost y = choose|x: int| x > 0; }\n\
+                   fn block() {\n    proof { let y = choose|x: int| x > 0; }\n}\n}\n";
+        let lines = |cfg: &str| -> Vec<u32> {
+            check_snippet("quarantined_syntax", cfg, &[("lib/a/src/lib.rs", src)])
+                .unwrap()
+                .iter()
+                .map(|d| d.line)
+                .collect()
+        };
+        assert_eq!(lines("patterns = [\"choose|\"]"), [2, 3, 4, 5, 7]);
+        // Only the proof function is free: a `proof` block of an exec function is not one.
+        assert_eq!(
+            lines("patterns = [\"choose|\"]\nmodes = [\"spec\", \"exec\"]"),
+            [2, 3, 5, 7]
+        );
+        assert_eq!(
+            lines("patterns = [\"choose|\"]\nmodes = [\"spec\"]"),
+            [2, 3]
+        );
     }
 
     #[test]
