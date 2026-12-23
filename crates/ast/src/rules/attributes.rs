@@ -11,6 +11,11 @@
 //!   this checks the exact attribute.)
 //! * `forbid`: specs no attribute in the included files matches, inner or outer, including the
 //!   attributes a `cfg_attr(.., ..)` applies.
+//! * `public_only`: `forbid` judges only the attributes on a `pub` item (`pub` alone, not
+//!   `pub(crate)`; a `pub` field or method counts) and on an `impl` block (its `pub` methods are
+//!   gated with it), so `forbid = ["doc(hidden)", "cfg(feature)"]` refuses a hidden or
+//!   feature-gated public item and leaves private code alone. Test code is judged as `tests` says:
+//!   an item gated by a `[ast] test_features` feature is test code.
 //! * `help`: what to do instead.
 //!
 //! ```toml
@@ -22,7 +27,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::parse::ParsedFile;
+use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow, bail};
@@ -41,6 +46,8 @@ struct Params {
     require_root: Vec<String>,
     #[serde(default)]
     forbid: Vec<String>,
+    #[serde(default)]
+    public_only: bool,
     help: Option<String>,
 }
 
@@ -128,6 +135,41 @@ impl Spec {
     }
 }
 
+/// The item the outer attribute starting at token `i` (`#`) decorates is `pub` (not `pub(..)`) or
+/// an `impl` block: the attributes after it are skipped, then the next token is read.
+fn decorates_public(toks: &[Tok], i: usize) -> bool {
+    let mut j = i;
+    while j + 1 < toks.len() && toks[j].text == "#" && toks[j + 1].text == "[" {
+        let mut depth = 0usize;
+        let mut k = j + 1;
+        while k < toks.len() {
+            match toks[k].kind {
+                TokKind::Open => depth += 1,
+                TokKind::Close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        j = k + 1;
+    }
+    let Some(t) = toks.get(j) else { return false };
+    (t.is_ident("pub") && toks.get(j + 1).is_none_or(|n| n.text != "("))
+        || t.is_ident("impl")
+        || (t.is_ident("unsafe") && toks.get(j + 1).is_some_and(|n| n.is_ident("impl")))
+}
+
+/// The attribute at `(line, col)` decorates a public item or an `impl` block. A doc attribute
+/// (`#[doc(hidden)]`) is not in the token list, so the first token after its start is read instead.
+fn on_public(f: &ParsedFile, line: u32, col: u32) -> bool {
+    let i = f.tokens.partition_point(|t| (t.line, t.col) < (line, col));
+    i < f.tokens.len() && decorates_public(&f.tokens, i)
+}
+
 fn is_root(f: &ParsedFile, ctx: &WorkspaceCtx<'_>) -> bool {
     ctx.crate_of(f).is_some_and(|c| {
         let dir = if c.dir.is_empty() {
@@ -173,6 +215,9 @@ impl AstRule for Rule {
             }
         }
         for a in &f.attrs {
+            if self.p.public_only && (a.inner || !on_public(f, a.line, a.col)) {
+                continue;
+            }
             let direct = std::iter::once((a.path.as_str(), a.arg_idents.as_slice()));
             let nested = a
                 .cfg_attr
@@ -185,7 +230,11 @@ impl AstRule for Rule {
                             &f.path,
                             a.line,
                             a.col,
-                            format!("forbidden attribute `{}`", s.text),
+                            if self.p.public_only {
+                                format!("forbidden attribute `{}` on a public item", s.text)
+                            } else {
+                                format!("forbidden attribute `{}`", s.text)
+                            },
                         )
                         .help(self.p.help.as_deref().unwrap_or("remove the attribute")),
                     );
@@ -231,6 +280,23 @@ mod tests {
         assert!(
             got[2].0 == "c/src/lib.rs" && got[2].1.contains("no_std"),
             "{got:#?}"
+        );
+    }
+
+    #[test]
+    fn public_only_judges_public_items_and_impls() {
+        let inst = "forbid = [\"doc(hidden)\", \"cfg(feature)\"]\npublic_only = true";
+        let src = "#[doc(hidden)]\npub fn a() {}\n#[cfg(feature = \"x\")]\n#[inline]\npub struct B;\n\
+                   #[cfg(feature = \"x\")]\nfn private() {}\n#[doc(hidden)]\npub(crate) fn c() {}\n\
+                   #[cfg(feature = \"x\")]\nimpl B { pub fn d() {} }\npub struct E {\n    #[doc(hidden)]\n    pub f: u8,\n}\n\
+                   #[cfg_attr(test, doc(hidden))]\npub fn g() {}\n#[inline]\npub fn h() {}\n\
+                   #[cfg(any(test, feature = \"y\"))]\npub mod m {}\n";
+        let d = check_snippet("attributes", inst, &[("a/src/lib.rs", src)]).unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 3, 10, 13, 16, 20], "{d:#?}");
+        assert!(
+            d.iter().all(|d| d.message.ends_with("on a public item")),
+            "{d:#?}"
         );
     }
 
