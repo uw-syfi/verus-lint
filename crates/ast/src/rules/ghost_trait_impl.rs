@@ -482,9 +482,7 @@ impl AstRule for Rule {
             report_allows(&f.path, &allows, &used, out);
         }
         macro_impls(ctx, &index, &verified, &reach, out);
-        if self.0.verus_traits {
-            confusing_forms(ctx, &index, out);
-        }
+        confusing_forms(ctx, &index, out);
     }
 }
 
