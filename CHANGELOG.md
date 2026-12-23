@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.71
+
+- New rule `plain_beside_trusted`: in a crate where some function is `external_body` (any spelling, `cfg_attr`
+  included), each judged file that holds plain code (a function with a body outside `verus!`, or one marked
+  `verifier::external` inside it) must be counted: match `counted` and not be in `uncounted`. Test code is not judged.
+
 ## 0.8.70
 
 - `planted_controls_reached`: a method call `.f` no longer reaches an inherent method `f` (`impl Type { fn f }`)

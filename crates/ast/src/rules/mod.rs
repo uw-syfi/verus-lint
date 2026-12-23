@@ -35,6 +35,7 @@ pub mod no_unused_spec_param;
 pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
 pub mod pinned_uninterp_keys;
+pub mod plain_beside_trusted;
 pub mod planted_controls_reached;
 pub mod premise_hygiene;
 pub(crate) mod premise_intro;
@@ -161,6 +162,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             no_wildcard_struct_pattern::ID,
             no_wildcard_struct_pattern::SUMMARY,
             no_wildcard_struct_pattern::factory,
+        ),
+        (
+            plain_beside_trusted::ID,
+            plain_beside_trusted::SUMMARY,
+            plain_beside_trusted::factory,
         ),
         (
             require_main_call::ID,

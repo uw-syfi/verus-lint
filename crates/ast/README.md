@@ -114,6 +114,7 @@ Opinionated defaults, configured per project; none names a project path or ident
 | `asserted_causes` | crate | Each cause a check refuses with (`&'static str` const, function or literal in exec code) is named by a test of the crate, and test code asserts the whole refusal (`refusals`, `fields`): no `.is_err()`, no negated `.is_ok()`; set `tests = true` on the instance |
 | `wall_clock_asserts` | file | An `assert!` that bounds an elapsed time from above (`t.elapsed() < d`); set `tests = true` on the instance |
 | `allow_reason_items` | workspace | An allow comment for one of `rules` whose reason names an identifier matching `names` (`hole_*`) that no function defines |
+| `plain_beside_trusted` | workspace | In a crate with an `external_body` function, every file with plain code (outside `verus!`, or `verifier::external`) is counted (`counted` globs, less `uncounted`) |
 | `require_main_call` | file | The entry point (`function`, default `main`) calls one of `calls` (`run_server`) |
 | `no_module_broadcast_use` | file | No `broadcast use` item at module scope (directly in a `verus!` block or a `mod` body): it puts the lemmas in every query of the module; inside a function body, `proof { }` or `assert .. by { }` it passes. No parameters; files kept on purpose go in `exclude` |
 | `no_cfg_on_ghost_stmt` | file | No `cfg`/`cfg_attr` attribute on a `proof { }` block, `let ghost` or `let tracked` (Verus ignores it; attributes on items and exec `let` are allowed) |
