@@ -7,6 +7,7 @@ pub mod allow_reason_items;
 pub mod asserted_causes;
 pub mod attributes;
 pub mod capability_hygiene;
+pub mod crate_classes;
 pub mod crate_hygiene;
 pub mod declared_premises;
 pub mod declared_reads;
@@ -37,6 +38,7 @@ pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
 pub mod pinned_uninterp_keys;
 pub mod plain_beside_trusted;
+pub mod plain_exec_fns;
 pub mod planted_controls_reached;
 pub mod premise_hygiene;
 pub(crate) mod premise_intro;
@@ -61,7 +63,7 @@ pub mod wall_clock_asserts;
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 51] = [
+    let all: [(&'static str, &'static str, crate::Factory); 53] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -173,6 +175,16 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             plain_beside_trusted::ID,
             plain_beside_trusted::SUMMARY,
             plain_beside_trusted::factory,
+        ),
+        (
+            plain_exec_fns::ID,
+            plain_exec_fns::SUMMARY,
+            plain_exec_fns::factory,
+        ),
+        (
+            crate_classes::ID,
+            crate_classes::SUMMARY,
+            crate_classes::factory,
         ),
         (
             require_main_call::ID,

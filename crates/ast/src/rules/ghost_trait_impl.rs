@@ -563,7 +563,7 @@ fn confusing_forms(
 }
 
 /// Token index ranges `[open, close]` of the `verus! { .. }` bodies of `toks`.
-fn verus_spans(toks: &[Tok]) -> Vec<(usize, usize)> {
+pub(crate) fn verus_spans(toks: &[Tok]) -> Vec<(usize, usize)> {
     (0..toks.len().saturating_sub(2))
         .filter(|&i| {
             toks[i].is_ident("verus")
@@ -575,7 +575,7 @@ fn verus_spans(toks: &[Tok]) -> Vec<(usize, usize)> {
 }
 
 /// Index of the token closing the group opened at `open` (`toks.len()` when unclosed).
-fn group_end(toks: &[Tok], open: usize) -> usize {
+pub(crate) fn group_end(toks: &[Tok], open: usize) -> usize {
     let mut depth = 0i32;
     for (i, t) in toks.iter().enumerate().skip(open) {
         match t.kind {

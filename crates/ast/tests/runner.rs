@@ -386,3 +386,31 @@ fn allowed_lists_the_findings_allow_comments_keep_out() {
         "{d:#?}"
     );
 }
+
+/// `note`: every finding of the instance is printed as a line of a report, and none fails the run.
+#[test]
+fn a_note_instance_prints_and_never_fails() {
+    let cfg = AstConfig::from_toml(
+        "[ast.rules.no-exec]\nkind = \"no_exec_layers\"\nlevel = \"note\"\ninclude = [\"spec/**\"]\n",
+    )
+    .unwrap();
+    let ws = Workspace::from_memory(
+        &[("spec/a/src/lib.rs", "verus! { exec fn e() {} }\n")],
+        &cfg.test_files,
+    )
+    .unwrap();
+    let r = run(
+        &ws,
+        &cfg,
+        &RuleRegistry::with_builtins(),
+        &RunOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r.denied(), 0);
+    assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
+    assert!(
+        r.diagnostics[0].render().starts_with("note[no-exec]: "),
+        "{:#?}",
+        r.diagnostics
+    );
+}
