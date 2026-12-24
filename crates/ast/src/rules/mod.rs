@@ -76,7 +76,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 56] = [
+    let all: [BuiltIn; 57] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
