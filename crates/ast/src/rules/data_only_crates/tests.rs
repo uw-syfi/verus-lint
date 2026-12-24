@@ -1,7 +1,8 @@
 use crate::check_snippet;
 
 const CFG: &str = "crates = [\"wire/**\"]\nderives = [\"Clone\", \"Copy\", \"Debug\", \"Default\", \"Eq\", \"PartialEq\"]\n\
-                   types = [\"BTreeMap\", \"Box\", \"Option\", \"Result\", \"String\", \"Vec\"]\n";
+                   types = [\"std::boxed::Box\", \"std::collections::BTreeMap\", \"std::option::Option\", \
+                   \"std::result::Result\", \"std::string::String\", \"std::vec::Vec\"]\n";
 const ROOT: &str = "[workspace]\n[workspace.dependencies]\nids = { path = \"wire/ids\" }\nplain = { path = \"plain\" }\nserde = \"1\"\n";
 const IDS: &str = "#![forbid(unsafe_code)]\n#[derive(Clone, Copy, PartialEq, Eq, Debug)]\npub struct Id(pub u64);\n";
 const GOOD: &str = r#"//! Data.
@@ -19,7 +20,7 @@ pub struct One<'a, const N: usize> {
     pub id: Option<ids::Id>,
     pub at: &'a [Row],
     pub by: BTreeMap<String, Box<crate::rows::Row>>,
-    pub sizes: ([u8; N], f64, std::string::String),
+    pub sizes: ([u8; N], f64, alloc::string::String),
     pub build: fn(&mut dyn std::fmt::Write) -> u64,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -147,8 +148,8 @@ fn a_trait_is_only_derived() {
         &["`derive(Hash)`"],
     );
     refused(
-        "impl Row { fn clone(&self) -> Row { loop {} } fn eq(&self) {} }",
-        &["method `clone`", "method `eq`"],
+        "impl Row { fn clone(&self) -> Row { loop {} } fn r#eq(&self) {} }",
+        &["method `clone`", "method `r#eq`"],
     );
 }
 
@@ -162,6 +163,9 @@ fn a_field_is_data() {
         ("*const u8", "is not data"),
         ("&'static mut u8", "is not data"),
         ("std::task::Row", "type `std::task::Row`"),
+        ("std::io::Result<u8>", "type `std::io::Result`"),
+        ("thread::Result<u8>", "type `thread::Result`"),
+        ("Box<Serve>", "type `Serve`"),
         ("task::Row", "type `task::Row`"),
         ("self::task::Row", "type `self::task::Row`"),
         ("<Row as Serve>::Out", "is not data"),
@@ -177,6 +181,11 @@ fn a_field_is_data() {
         refused(&format!("pub enum X {{ A, B({t}) }}"), &wants);
         refused(&format!("pub type X = ({t}, u8);"), &wants);
     }
+    // Before edition 2021 a bare trait name is its trait object.
+    refused(
+        "mod p { pub trait Tree {} } pub struct X(Box<p::Tree>);",
+        &["type `p::Tree`"],
+    );
     refused(
         "pub struct X<T>(Vec<T>);",
         &["type parameter `T`", "type `T`"],
@@ -189,10 +198,18 @@ fn a_field_is_data() {
 
 #[test]
 fn an_import_keeps_its_name() {
-    refused("pub use std::rc::Rc;", &["`pub use` of `Rc`"]);
+    refused(
+        "mod p { use std::io::Result; }",
+        &["`std::io::Result` has the name"],
+    );
+    refused(
+        "mod p { use core::option::Option; use std::fmt::{Write, Error}; }",
+        &[],
+    );
+    refused("pub use std::rc::Rc;", &["`pub use` of `std::rc::Rc`"]);
     refused(
         "pub(crate) use ::std::{rc::{self, Rc}};",
-        &["`pub use` of `Rc`", "`pub use` of `rc`"],
+        &["`pub use` of `std::rc::Rc`", "`pub use` of `std::rc`"],
     );
     refused("pub use core;", &["`pub use` of `core`"]);
     refused("use std::task::*;", &["a glob import"]);
@@ -200,15 +217,12 @@ fn an_import_keeps_its_name() {
     refused("use rows::Row as Line;", &["`Row as Line`"]);
     refused(
         "mod p { use std::iter::Tree; }",
-        &["`Tree` from the standard library has the name"],
+        &["`std::iter::Tree` has the name"],
     );
-    refused(
-        "mod p { use std::rows; }",
-        &["`rows` from the standard library has the name"],
-    );
+    refused("mod p { use std::rows; }", &["`std::rows` has the name"]);
     refused(
         "mod p { use std::ids::{self}; }",
-        &["`ids` from the standard library has the name"],
+        &["`std::ids` has the name"],
     );
     refused(
         "extern crate alloc;",
@@ -446,4 +460,35 @@ fn a_manifest_makes_one_plain_library() {
         let d = run(&[(f, "fn main() {}")]);
         assert!(d.len() == 1 && d[0].contains(want), "{want}: {d:#?}");
     }
+}
+
+#[test]
+fn a_crate_outside_the_members_is_named() {
+    let d = tempfile::tempdir().unwrap();
+    let write = |f: &str, text: &str| {
+        let p = d.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"wire/*\"]\n");
+    for c in ["wire/a", "wire/a/deep", "plain"] {
+        let name = c.replace('/', "-");
+        write(
+            &format!("{c}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\n"),
+        );
+        write(&format!("{c}/src/lib.rs"), "#![forbid(unsafe_code)]\n");
+    }
+    let ws = crate::Workspace::load(d.path(), &[], &[]).unwrap();
+    let mut rule: crate::RuleInstanceCfg = toml::from_str(CFG).unwrap();
+    rule.kind = Some("data_only_crates".into());
+    let mut cfg = crate::AstConfig::default();
+    cfg.rules.insert("wire".into(), rule);
+    let rules = crate::RuleRegistry::with_builtins();
+    let r = crate::run(&ws, &cfg, &rules, &crate::RunOptions::default()).unwrap();
+    let found: Vec<_> = r.diagnostics.into_iter().map(|d| d.message).collect();
+    assert_eq!(
+        found,
+        ["wire/a/deep/Cargo.toml: a crate the workspace's `members` leave out"]
+    );
 }

@@ -269,11 +269,19 @@ fn attrs(i: &Item) -> &[Attribute] {
     }
 }
 
-/// The types and modules the judged crates declare; a crate's own name counts as a module.
+/// What the judged crates declare; a crate's own name counts as a module.
 #[derive(Default)]
 struct Names {
     types: BTreeSet<String>,
+    /// In an edition before 2021 a bare trait name is a type too: a trait object.
+    traits: BTreeSet<String>,
     mods: BTreeSet<String>,
+}
+
+/// `path` without its first segment, when that is one of the standard library's crates.
+fn in_std(path: &str) -> Option<&str> {
+    let (first, rest) = path.split_once("::")?;
+    OUTSIDE.contains(&first).then_some(rest)
 }
 
 impl<'ast> Visit<'ast> for Names {
@@ -285,6 +293,7 @@ impl<'ast> Visit<'ast> for Names {
             Item::Struct(s) => self.types.insert(bare(&s.ident.to_string())),
             Item::Enum(e) => self.types.insert(bare(&e.ident.to_string())),
             Item::Type(t) => self.types.insert(bare(&t.ident.to_string())),
+            Item::Trait(t) => self.traits.insert(bare(&t.ident.to_string())),
             Item::Mod(m) => self.mods.insert(bare(&m.ident.to_string())),
             _ => false,
         };
@@ -310,6 +319,17 @@ impl Judge<'_> {
     fn say(&mut self, at: &impl Spanned, what: &str) {
         let line = at.span().start().line;
         self.out.push(format!("{}:{line}: {what}", self.path));
+    }
+
+    /// The entry of `types` whose last segment is `name`.
+    fn std_type(&self, name: &str) -> Option<&str> {
+        let last = |t: &&String| t.rsplit("::").next() == Some(name);
+        self.types.iter().find(last).map(String::as_str)
+    }
+
+    /// Is `path`, which starts in the standard library, one of `types`? `core` and `alloc` read as `std`.
+    fn is_std_type(&self, path: &str) -> bool {
+        in_std(path).is_some_and(|p| self.types.iter().any(|t| in_std(t) == Some(p)))
     }
 
     fn meta(&mut self, m: &Meta) {
@@ -417,13 +437,17 @@ impl Judge<'_> {
         let Some((last, before)) = segs.split_last() else {
             return;
         };
-        let std = self.types.contains(last);
-        let own = self.names.types.contains(last);
+        // A trait of that name: the path may mean its trait object.
+        let object = self.names.traits.contains(last);
+        let std = self.std_type(last).is_some() && !object;
+        let own = self.names.types.contains(last) && !object;
         let known = match before.first() {
             None => {
-                std || own || BUILT_IN.contains(&last.as_str()) || params.contains(last.as_str())
+                std || own
+                    || !object && BUILT_IN.contains(&last.as_str())
+                    || params.contains(last.as_str())
             }
-            Some(f) if OUTSIDE.contains(&f.as_str()) => std,
+            Some(f) if OUTSIDE.contains(&f.as_str()) => self.is_std_type(&segs.join("::")),
             Some(_) => {
                 own && before.iter().all(|s| {
                     ["crate", "self", "super"].contains(&s.as_str()) || self.names.mods.contains(s)
@@ -478,7 +502,9 @@ impl Judge<'_> {
         }
         for m in &i.items {
             match m {
-                ImplItem::Fn(f) if DERIVED_METHODS.contains(&f.sig.ident.to_string().as_str()) => {
+                ImplItem::Fn(f)
+                    if DERIVED_METHODS.contains(&bare(&f.sig.ident.to_string()).as_str()) =>
+                {
                     self.say(
                         &f.sig,
                         &format!(
@@ -497,21 +523,20 @@ impl Judge<'_> {
 
     fn uses(&mut self, u: &ItemUse) {
         let public = !matches!(u.vis, Visibility::Inherited);
-        self.use_tree(&u.tree, None, "", public);
+        self.use_tree(&u.tree, "", public);
     }
 
-    /// `first` is the path's first segment and `last` the one before `t`.
-    fn use_tree(&mut self, t: &UseTree, first: Option<&str>, last: &str, public: bool) {
-        let outside = |s: &str| OUTSIDE.contains(&s);
-        let from_std = first.is_some_and(outside);
+    /// `before` is the path up to `t`, with its `::`.
+    fn use_tree(&mut self, t: &UseTree, before: &str, public: bool) {
+        let from_std = in_std(before).is_some();
         match t {
             UseTree::Path(p) => {
                 let seg = bare(&p.ident.to_string());
-                self.use_tree(&p.tree, Some(first.unwrap_or(&seg)), &seg, public);
+                self.use_tree(&p.tree, &format!("{before}{seg}::"), public);
             }
             UseTree::Group(g) => {
                 for t in &g.items {
-                    self.use_tree(t, first, last, public);
+                    self.use_tree(t, before, public);
                 }
             }
             UseTree::Rename(r) if r.rename != "_" => self.say(
@@ -530,21 +555,28 @@ impl Judge<'_> {
             UseTree::Rename(_) | UseTree::Glob(_) => {}
             UseTree::Name(n) => {
                 let name = bare(&n.ident.to_string());
-                let name = if name == "self" { last } else { name.as_str() };
-                if !(from_std || first.is_none() && outside(name)) {
+                let path = if name == "self" {
+                    before.trim_end_matches("::").to_string()
+                } else {
+                    format!("{before}{name}")
+                };
+                if !OUTSIDE.contains(&path.split("::").next().unwrap_or_default()) {
                     return;
                 }
                 if public {
                     self.say(
                         n,
-                        &format!("`pub use` of `{name}`, which no data crate declares"),
+                        &format!("`pub use` of `{path}`, which no data crate declares"),
                     );
                 }
+                let name = path.rsplit("::").next().unwrap_or_default();
                 let own = self.names.types.contains(name) || self.names.mods.contains(name);
-                if own && !self.types.contains(name) {
+                if (own || self.std_type(name).is_some()) && !self.is_std_type(&path) {
                     self.say(
                         n,
-                        &format!("`{name}` from the standard library has the name of a data crate's type or module"),
+                        &format!(
+                            "`{path}` has the name of another type or module a field may name"
+                        ),
                     );
                 }
             }

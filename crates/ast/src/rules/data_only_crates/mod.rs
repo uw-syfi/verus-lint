@@ -19,7 +19,9 @@
 //!   stands where an item does, an item inside a macro's arguments, an attribute the rule does not know (`path` and
 //!   `automatically_derived` among them), a `mod` whose file is not in the crate;
 //! * **an import that hides a name**: a re-export from the standard library, a glob of it, a renaming `use`, and an
-//!   import from it with the name of a judged crate's type or module.
+//!   import from it with the name of a judged crate's type or module, or of another type of `types`;
+//! * **a crate the workspace does not list**: a `Cargo.toml` under one of the globs whose directory `members` leaves out.
+//!   Cargo still builds it when a member depends on it by path.
 //!
 //! What the rule cannot parse or settle is a finding. Free functions, inherent methods and trait declarations are
 //! free. Code under exactly `#[cfg(test)]`, and the crate's `tests/`, `benches/` and `examples/`, never reach a user:
@@ -30,7 +32,8 @@
 //! kind = "data_only_crates"
 //! crates = ["wire/**"]                                # globs of crate directories
 //! derives = ["Clone", "Copy", "Debug", "PartialEq"]   # the derives they may use
-//! types = ["Box", "Option", "String", "Vec"]          # the standard library's types a field may have
+//! # the standard library's types a field may have, by full path: `std::io::Result` is not `std::result::Result`
+//! types = ["std::boxed::Box", "std::option::Option", "std::string::String", "std::vec::Vec"]
 //! ```
 
 mod manifest;
@@ -76,6 +79,9 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     if p.crates.is_empty() {
         bail!("rule `{ID}`: `crates` names no directory");
     }
+    if let Some(t) = p.types.iter().find(|t| !t.starts_with("std::")) {
+        bail!("rule `{ID}`: `types` entry `{t}` is not a full path from `std::`");
+    }
     let crates = globset(&p.crates).map_err(|e| anyhow!("rule `{ID}`: crates: {e}"))?;
     Ok(Box::new(Rule { p, crates }))
 }
@@ -96,6 +102,21 @@ impl AstRule for Rule {
             .filter(|c| self.crates.is_match(&c.dir))
             .collect();
         let mut found = Vec::new();
+        for g in &self.p.crates {
+            // The directory the glob starts from: its segments before the first with a wildcard.
+            let fixed = g
+                .split('/')
+                .take_while(|s| !s.contains(['*', '?', '[', '{']));
+            for f in ctx.ws.list(&fixed.collect::<Vec<_>>().join("/"), "toml") {
+                let Some(dir) = f.strip_suffix("/Cargo.toml") else {
+                    continue;
+                };
+                if self.crates.is_match(dir) && !judged.iter().any(|c| c.dir == dir) {
+                    found.push(format!("{f}: a crate the workspace's `members` leave out"));
+                }
+            }
+        }
+        found.dedup();
         for c in &judged {
             manifest::check(ctx, c, &judged, &mut found);
         }
