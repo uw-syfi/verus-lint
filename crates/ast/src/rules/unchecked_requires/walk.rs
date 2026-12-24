@@ -1223,6 +1223,19 @@ fn literal(l: &verus_syn::Lit) -> Ty {
 
 /// What a call of the path `idents`, outside the workspace, returns. `of`: the type arguments before the last segment.
 fn outside_call(idents: &[String], args: Option<&[Ty]>, of: Vec<Ty>) -> Ty {
+    let outside = args.is_some_and(|a| a.iter().chain(&of).all(Ty::outside));
+    // A path that is a trait's own (`Default::default()`), or `x.into()` by its name, gives what its place wants.
+    let wanted = ["default", "from", "into", "try_into", "from_iter", "parse", "from_str"];
+    match outside_table(idents, args, of) {
+        Ty::Unknown if outside && idents.len() > 1 && !wanted.contains(&idents[idents.len() - 1].as_str()) => {
+            Ty::ext(OTHER, Vec::new())
+        }
+        t => t,
+    }
+}
+
+/// [`outside_call`], for the paths it lists.
+fn outside_table(idents: &[String], args: Option<&[Ty]>, of: Vec<Ty>) -> Ty {
     let last = idents.last().map_or("", String::as_str);
     let owner = idents.len().checked_sub(2).map_or("", |i| idents[i].as_str());
     let first = args.and_then(|a| a.first()).cloned().unwrap_or(Ty::Unknown);

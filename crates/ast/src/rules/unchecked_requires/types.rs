@@ -366,8 +366,10 @@ fn number(n: &str) -> bool {
 /// the last closure argument returns; `fish`: the turbofish type.
 pub fn std_returns(on: &Ty, m: &str, args: &[Ty], closure: Option<&Ty>, fish: Option<Ty>) -> Ty {
     let outside = on.outside() && fish.is_none() && args.iter().all(Ty::outside) && closure.is_none_or(Ty::outside);
+    // A method that changes only the error leaves the value of an outside result as it is.
+    let value = m == "map_err" && matches!(on, Ty::Ext(n, _) if n == OTHER);
     match table(on, m, args, closure.unwrap_or(&Ty::Unknown), fish) {
-        Ty::Unknown if outside => Ty::ext(OTHER, Vec::new()),
+        Ty::Unknown if outside || value => Ty::ext(OTHER, Vec::new()),
         t => t,
     }
 }
@@ -501,7 +503,7 @@ fn sequence(on: &Ty, m: &str, first: &Ty, closure: &Ty, fish: Option<Ty>) -> Ty 
         "position" | "rposition" => Ty::option(count()),
         "binary_search" | "binary_search_by" | "binary_search_by_key" => Ty::ext("Result", vec![count(), count()]),
         "remove" | "swap_remove" if matches!(on, Ty::Ext(n, _) if n == "Vec") => item,
-        "chunks" | "windows" | "chunks_exact" | "chunks_mut" | "split" | "rchunks" => Ty::iter(Ty::ext("[]", vec![item])),
+        "chunks" | "windows" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "split" | "rchunks" => Ty::iter(Ty::ext("[]", vec![item])),
         "split_at" | "split_at_mut" => Ty::Tuple(vec![on.clone(), on.clone()]),
         "split_first" | "split_last" => Ty::option(Ty::Tuple(vec![item.clone(), Ty::ext("[]", vec![item])])),
         "split_off" => on.clone(),

@@ -102,6 +102,8 @@ fn another_type_with_the_same_method_passes() {
     let src = "struct Grid;\nimpl Grid { fn row(&self, i: u64) -> u64 { i } fn len(&self) -> u64 { 0 } }\n\
         struct Has { g: Grid, v: Vec<u64> }\n\
         fn chain(f: &std::fs::File) { let mut l = f.metadata().unwrap().modified(); l.row(1); }\n\
+        enum Bad { Io(std::io::Error) }\n\
+        fn open(p: &std::path::Path) -> Result<u64, Bad> { let bad = |e| Bad::Io(e); let n = std::fs::File::open(p).map_err(bad)?.row(1); Ok(n) }\n\
         impl Has { fn f(&self) { self.g.row(1); let _ = self.v.len(); Grid.row(2); lib_a::Table::new().len(); } }\n";
     let found = run(&[("a/src/lib.rs", LIB), ("a/src/inner.rs", INNER), ("p/src/main.rs", src)]);
     assert!(found.is_empty(), "{found:?}");
