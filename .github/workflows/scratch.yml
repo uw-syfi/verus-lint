@@ -1,0 +1,17 @@
+name: static binary (scratch)
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  binary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl
+      - run: cargo build --release --target x86_64-unknown-linux-musl -p verus-lint-ast
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verus-lint-ast
+          path: target/x86_64-unknown-linux-musl/release/verus-lint-ast
+          retention-days: 1
