@@ -122,6 +122,8 @@ struct Module<'a> {
     /// The name a `use` binds and its path.
     uses: HashMap<&'a str, Vec<String>>,
     globs: Vec<&'a str>,
+    /// What the globs bring in: modules and enums.
+    through: Vec<Def>,
 }
 
 /// Every name of the workspace.
@@ -374,6 +376,7 @@ impl<'a> Names<'a> {
         for (f, (c, base, inline)) in files.iter().zip(&places) {
             trait_lines.push(n.declare(f, *c, base, inline));
         }
+        n.settle_globs();
         n.supertraits(&files, &trait_lines);
         n.impls = n.traits.iter().map(|_| Impls::default()).collect();
         for ((f, (c, base, inline)), traits) in files.iter().zip(&places).zip(&trait_lines) {
@@ -727,8 +730,8 @@ impl<'a> Names<'a> {
         here
     }
 
-    /// What `name` means in module `m`: its own items, its imports, then its globs.
-    fn lookup(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
+    /// What module `m` itself calls `name`: its items and its imports by name.
+    fn own(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
         let Some(module) = self.modules.get(m) else { return Vec::new() };
         let mut out: Vec<Def> = Vec::new();
         let all = |v: Option<&Vec<usize>>| v.cloned().unwrap_or_default();
@@ -751,23 +754,52 @@ impl<'a> Names<'a> {
             }
             out.extend(found);
         }
-        if out.is_empty() {
-            for g in &module.globs {
-                for d in self.import(m, g, depth + 1) {
-                    match d {
-                        Def::Mod(target) if target != *m => out.extend(self.lookup_at(&target, name, depth + 1)),
-                        Def::Type(k) if self.is_variant(k, name) => out.push(Def::OfType(k, name.to_string())),
-                        _ => {}
+        out.dedup();
+        out
+    }
+
+    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first.
+    fn lookup(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
+        let mut out = self.own(m, name, depth);
+        let mut seen: HashSet<&ModId> = HashSet::from([m]);
+        let mut level: Vec<&ModId> = vec![m];
+        while out.is_empty() && !level.is_empty() {
+            let mut next: Vec<&ModId> = Vec::new();
+            for d in level.iter().filter_map(|m| self.modules.get(*m)).flat_map(|m| &m.through) {
+                match d {
+                    Def::Mod(t) if seen.insert(t) => {
+                        next.push(t);
+                        out.extend(self.own(t, name, depth));
                     }
+                    Def::Type(k) if self.is_variant(*k, name) => out.push(Def::OfType(*k, name.to_string())),
+                    _ => {}
                 }
             }
+            level = next;
         }
         out.dedup();
         out
     }
 
-    fn lookup_at(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
-        if depth > MAX_USES { Vec::new() } else { self.lookup(m, name, depth) }
+    /// Settle what each glob brings in. A glob's path may itself go through a glob: a few rounds.
+    fn settle_globs(&mut self) {
+        for _ in 0..3 {
+            let found: Vec<(ModId, Vec<Def>)> = self
+                .modules
+                .iter()
+                .filter(|(_, m)| !m.globs.is_empty())
+                .map(|(id, m)| {
+                    let mut to: Vec<Def> = m.globs.iter().flat_map(|g| self.import(id, g, 1)).collect();
+                    to.retain(|d| matches!(d, Def::Mod(t) if t != id) || matches!(d, Def::Type(_)));
+                    (id.clone(), to)
+                })
+                .collect();
+            for (id, to) in found {
+                if let Some(m) = self.modules.get_mut(&id) {
+                    m.through = to;
+                }
+            }
+        }
     }
 
     /// The path of a `use` item: its first segment is a crate, `crate`/`self`/`super`, or a local name.

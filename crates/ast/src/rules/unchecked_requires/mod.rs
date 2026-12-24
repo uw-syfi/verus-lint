@@ -83,6 +83,8 @@ pub struct Needs<'a> {
     of: Vec<Option<String>>,
     /// Functions with such a clause, by name.
     by_name: HashMap<&'a str, Vec<usize>>,
+    /// Those names, and every name a `use .. as` gives one of them.
+    spoken: HashSet<&'a str>,
 }
 
 impl<'a> Needs<'a> {
@@ -112,7 +114,11 @@ impl<'a> Needs<'a> {
                 by_name.entry(f.info.name.as_str()).or_default().push(k);
             }
         }
-        Self { of, by_name }
+        let mut spoken: HashSet<&str> = by_name.keys().copied().collect();
+        let renames: Vec<_> = files.iter().flat_map(|f| &f.use_renames).collect();
+        // A rename of a rename: until nothing is added.
+        while renames.iter().fold(false, |more, r| (spoken.contains(r.name.as_str()) && spoken.insert(&r.rename)) || more) {}
+        Self { of, by_name, spoken }
     }
 
     /// What function `k` requires: its own clause, or the one its trait declares.
@@ -132,7 +138,7 @@ impl<'a> Needs<'a> {
     /// Does `ts` hold the name of one?
     pub fn named_in(&self, ts: &TokenStream) -> bool {
         ts.clone().into_iter().any(|t| match t {
-            TokenTree::Ident(i) => self.by_name.contains_key(i.to_string().as_str()),
+            TokenTree::Ident(i) => self.spoken.contains(i.to_string().as_str()),
             TokenTree::Group(g) => self.named_in(&g.stream()),
             _ => false,
         })
@@ -269,7 +275,7 @@ impl Rule {
 fn may_name(f: &ParsedFile, needs: &Needs<'_>, verified: bool) -> bool {
     let plain = |g: &crate::parse::FnInfo| !g.in_verus || g.attrs.iter().chain(&g.cfg_attrs).any(|a| a.starts_with("verifier::external"));
     let any = !verified || f.fns.iter().any(plain) || f.attrs.iter().any(|a| a.path == "cfg" || a.path.starts_with("verifier")) || !f.macros.is_empty();
-    any && f.tokens.iter().any(|t| t.kind == TokKind::Ident && needs.by_name.contains_key(t.text.as_str()))
+    any && f.tokens.iter().any(|t| t.kind == TokKind::Ident && needs.spoken.contains(t.text.as_str()))
 }
 
 impl AstRule for Rule {
