@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.88
+
+- `unread_mod` also refuses a source file of a member crate that no crate root leads to, by `mod` or by an `include!` with
+  its path written out. Such a file is not compiled: a merge that loses a `mod` line leaves one, its tests do not run, its
+  proofs are not checked, and neither rustc nor Verus says so. The finding names the file that should declare it. A `mod`
+  under any `cfg` counts, so does `#[path]`. There is no list of exceptions.
+- `unread_mod` finds a crate's targets by the manifest's `autolib`, `autobins`, `autotests`, `autoexamples`, `autobenches`
+  and `build` too.
+
 ## 0.8.87
 
 - `restrict_reveal`: `defined_in` and `revealed_in` (globs of files). Every opaque spec function that a `defined_in` file

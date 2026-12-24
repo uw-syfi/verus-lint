@@ -6,6 +6,9 @@
 
 use crate::parse::{ModDecl, ParsedFile};
 
+/// An inline module around a `mod`: its name and its `#[path]`, a directory.
+type Inline = (String, Option<String>);
+
 /// How a file was reached, which decides where its `mod`s are.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Place {
@@ -56,7 +59,7 @@ pub fn normal(path: &str) -> String {
     }
 }
 
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
@@ -81,16 +84,17 @@ impl Place {
         }
     }
 
-    /// The files `mod x;` (declared in a file at this place) may compile: one for `#[path]`, else
-    /// `x.rs` and `x/mod.rs`; with `#[cfg_attr(.., path = "..")]`, those of every configuration.
-    /// `None`: a path the source does not spell out.
+    /// The directory that holds the files of the `mod`s inside the inline modules `inline` (none: of the file itself).
     #[must_use]
-    pub fn candidates(&self, m: &ModDecl) -> Option<Vec<Candidate>> {
-        if m.path_unclear {
-            return None;
-        }
+    pub fn home(&self, inline: &[Inline]) -> String {
+        let (dir, under) = self.inside(inline);
+        normal(&under.map_or_else(|| dir.clone(), |u| join(&dir, &u)))
+    }
+
+    /// `dir` and `under` inside the inline modules `inline`.
+    fn inside(&self, inline: &[Inline]) -> (String, Option<String>) {
         let (mut dir, mut under) = (self.dir.clone(), self.under.clone());
-        for (name, path) in &m.inline {
+        for (name, path) in inline {
             if let Some(p) = path {
                 under = None;
                 dir = join(&dir, p);
@@ -101,6 +105,18 @@ impl Place {
                 dir = join(&dir, name);
             }
         }
+        (dir, under)
+    }
+
+    /// The files `mod x;` (declared in a file at this place) may compile: one for `#[path]`, else
+    /// `x.rs` and `x/mod.rs`; with `#[cfg_attr(.., path = "..")]`, those of every configuration.
+    /// `None`: a path the source does not spell out.
+    #[must_use]
+    pub fn candidates(&self, m: &ModDecl) -> Option<Vec<Candidate>> {
+        if m.path_unclear {
+            return None;
+        }
+        let (dir, under) = self.inside(&m.inline);
         let named = |p: &String| {
             let opened = join(&dir, p);
             let path = normal(&opened);

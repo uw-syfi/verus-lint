@@ -81,6 +81,17 @@ fn refused(files: &[(&str, &str)], links: &[(&str, &str)], want: &str) {
     assert_eq!(findings(files, links), [format!("unread-mod {want}")]);
 }
 
+/// The finding for `file`, which nothing reaches, for the reason `why`.
+fn dead(file: &str, why: &str) -> String {
+    format!("unread-mod {file}:1 no crate root leads to this file, so it is not compiled: {why}")
+}
+
+/// `files` give exactly the finding that `file` is not compiled, for the reason `why`.
+#[track_caller]
+fn unreached(files: &[(&str, &str)], file: &str, why: &str) {
+    assert_eq!(findings(files, &[]), [dead(file, why)]);
+}
+
 #[test]
 fn a_file_in_a_directory_the_walk_does_not_enter() {
     refused(
@@ -116,7 +127,7 @@ fn a_file_behind_a_symlink() {
         "a/src/lib.rs:1 `mod d::x`: the lint did not read its file `a/src/d/x.rs`: `a/src/d` is a symlink, which the lint does not follow",
     );
     // By name this is `a/src/x.rs`, which was read; the compiler goes through the link to `other/x.rs`.
-    refused(
+    let got = findings(
         &[
             ("a/src/lib.rs", "#[path = \"d/../x.rs\"] mod x;"),
             ("a/src/x.rs", ""),
@@ -124,8 +135,10 @@ fn a_file_behind_a_symlink() {
             ("other/deep/y.rs", ""),
         ],
         &[("a/src/d", "../../other/deep")],
-        "a/src/lib.rs:1 `mod x`: the lint did not read its file `a/src/x.rs`: `a/src/d` is a symlink, which the lint does not follow",
     );
+    let link = "unread-mod a/src/lib.rs:1 `mod x`: the lint did not read its file `a/src/x.rs`: `a/src/d` is a symlink, which the lint does not follow";
+    let not_that_one = dead("a/src/x.rs", "no `mod x;` in `a/src/lib.rs`");
+    assert_eq!(got, [link.to_string(), not_that_one]);
 }
 
 #[test]
@@ -259,13 +272,10 @@ fn a_mod_the_lint_cannot_settle() {
     let unclear =
         "its `path` attribute is no plain string, or depends on a `cfg` of the module around it";
     refused(
-        &[
-            (
-                "a/src/lib.rs",
-                "#[cfg_attr(feature = \"f\", path = \"../../loose\")] mod o { mod x; }",
-            ),
-            ("a/src/o/x.rs", ""),
-        ],
+        &[(
+            "a/src/lib.rs",
+            "#[cfg_attr(feature = \"f\", path = \"../../loose\")] mod o { mod x; }",
+        )],
         &[],
         &format!("a/src/lib.rs:1 `mod o::x`: {unclear}"),
     );
@@ -440,15 +450,19 @@ fn every_legal_form_passes_and_is_read() {
 /// A module of a test's root file is beside it: the place a plain `t.rs` would look is refused as no file.
 #[test]
 fn a_root_file_and_a_module_file_look_in_different_places() {
-    refused(
+    let got = findings(
         &[
             ("a/src/lib.rs", ""),
             ("a/tests/t.rs", "mod x;"),
             ("a/tests/t/x.rs", ""),
         ],
         &[],
-        "a/tests/t.rs:1 `mod x`: no file at `a/tests/x.rs` or `a/tests/x/mod.rs`",
     );
+    let no_file =
+        "unread-mod a/tests/t.rs:1 `mod x`: no file at `a/tests/x.rs` or `a/tests/x/mod.rs`";
+    let why =
+        "its parent module has no file: neither `a/tests/t.rs` nor `a/tests/t/mod.rs` is there";
+    assert_eq!(got, [no_file.to_string(), dead("a/tests/t/x.rs", why)]);
 }
 
 #[test]
@@ -491,4 +505,257 @@ fn an_include_is_refused_but_for_one_in_each_file_listed() {
     );
     let unused = "unread-mod :0 `includes` entry `a/src/lib.rs` lets no `include!` pass: delete it";
     assert_eq!(got("const T: &str = include_str!(\"x.inc\");"), [unused]);
+}
+
+#[test]
+fn a_file_whose_mod_line_is_lost() {
+    // Each legal form without the `mod` line that named the file: rustc passes, and the file is not compiled.
+    let lib = ("a/src/lib.rs", "pub mod other;");
+    let other = ("a/src/other.rs", "");
+    let proof = "verus! { proof fn lemma() ensures true {} }";
+    unreached(
+        &[lib, other, ("a/src/x.rs", proof)],
+        "a/src/x.rs",
+        "no `mod x;` in `a/src/lib.rs`",
+    );
+    unreached(
+        &[lib, other, ("a/src/x/mod.rs", proof)],
+        "a/src/x/mod.rs",
+        "no `mod x;` in `a/src/lib.rs`",
+    );
+    unreached(
+        &[lib, other, ("a/src/other/built_of.rs", proof)],
+        "a/src/other/built_of.rs",
+        "no `mod built_of;` in `a/src/other.rs`",
+    );
+    unreached(
+        &[
+            ("a/src/lib.rs", "pub mod o { pub mod y; }"),
+            ("a/src/o/y.rs", ""),
+            ("a/src/o/x.rs", proof),
+        ],
+        "a/src/o/x.rs",
+        "no `mod x;` in `a/src/lib.rs`",
+    );
+    unreached(
+        &[
+            ("a/src/lib.rs", "#[path = \"d/y.rs\"] mod y;"),
+            ("a/src/d/y.rs", ""),
+            ("a/src/d/x.rs", proof),
+        ],
+        "a/src/d/x.rs",
+        "no `mod x;` in `a/src/d/y.rs`",
+    );
+    unreached(
+        &[
+            ("a/src/lib.rs", ""),
+            ("a/src/main.rs", ""),
+            ("a/src/x.rs", proof),
+        ],
+        "a/src/x.rs",
+        "no `mod x;` in `a/src/lib.rs` or `a/src/main.rs`",
+    );
+    // Words that are not a `mod` line: a comment, a string, an inline module of the name.
+    for text in [
+        "// mod x;",
+        "/* mod x; */",
+        "pub const T: &str = \"mod x;\";",
+        "/// mod x;\npub fn f() {}",
+        "mod x {}",
+        "const T: &str = include_str!(\"x.rs\");",
+    ] {
+        unreached(
+            &[("a/src/lib.rs", text), ("a/src/x.rs", proof)],
+            "a/src/x.rs",
+            "no `mod x;` in `a/src/lib.rs`",
+        );
+    }
+}
+
+#[test]
+fn a_test_file_whose_mod_line_is_lost() {
+    let lib = ("a/src/lib.rs", "");
+    unreached(
+        &[
+            lib,
+            ("a/tests/t.rs", "mod support;"),
+            ("a/tests/support/mod.rs", "mod y;"),
+            ("a/tests/support/y.rs", ""),
+            ("a/tests/support/x.rs", "#[test] fn t() {}"),
+        ],
+        "a/tests/support/x.rs",
+        "no `mod x;` in `a/tests/support/mod.rs`",
+    );
+    unreached(
+        &[
+            lib,
+            ("a/tests/dir/main.rs", ""),
+            ("a/tests/dir/x.rs", "#[test] fn t() {}"),
+        ],
+        "a/tests/dir/x.rs",
+        "no `mod x;` in `a/tests/dir/main.rs`",
+    );
+    unreached(
+        &[
+            lib,
+            ("a/tests/t.rs", ""),
+            ("a/tests/dir/x.rs", "#[test] fn t() {}"),
+        ],
+        "a/tests/dir/x.rs",
+        "its parent module has no file: neither `a/tests/dir.rs` nor `a/tests/dir/mod.rs` is there",
+    );
+}
+
+#[test]
+fn a_renamed_file_is_named_beside_its_old_mod_line() {
+    let got = findings(&[("a/src/lib.rs", "mod x;"), ("a/src/renamed.rs", "")], &[]);
+    let old = "unread-mod a/src/lib.rs:1 `mod x`: no file at `a/src/x.rs` or `a/src/x/mod.rs`";
+    let new = dead("a/src/renamed.rs", "no `mod renamed;` in `a/src/lib.rs`");
+    assert_eq!(got, [old.to_string(), new]);
+}
+
+#[test]
+fn a_tree_of_lost_files_names_each() {
+    let got = findings(
+        &[
+            ("a/src/lib.rs", ""),
+            ("a/src/x.rs", "mod y;"),
+            ("a/src/x/y.rs", ""),
+            ("a/src/x/z.rs", ""),
+        ],
+        &[],
+    );
+    let below = "its parent module `a/src/x.rs` is not reached either";
+    assert_eq!(
+        got,
+        [
+            dead("a/src/x.rs", "no `mod x;` in `a/src/lib.rs`"),
+            dead("a/src/x/y.rs", below),
+            dead("a/src/x/z.rs", below),
+        ]
+    );
+    // Two files that name only each other are no better off.
+    let got = findings(
+        &[
+            ("a/src/lib.rs", ""),
+            ("a/src/x.rs", "#[path = \"y.rs\"] mod y;"),
+            ("a/src/y.rs", "#[path = \"x.rs\"] mod x;"),
+        ],
+        &[],
+    );
+    assert_eq!(got.len(), 2, "{got:#?}");
+}
+
+#[test]
+fn a_file_a_macro_declares_is_refused_at_the_macro_too() {
+    let src = "macro_rules! m { ($n:ident) => { mod $n; } }\nm!(x);";
+    let got = findings(&[("a/src/lib.rs", src), ("a/src/x.rs", "")], &[]);
+    let at = "unread-mod a/src/lib.rs:1 `mod` inside a macro: its file is known only once the macro is expanded";
+    let why = "no `mod x;` in `a/src/lib.rs`";
+    assert_eq!(got, [at.to_string(), dead("a/src/x.rs", why)]);
+}
+
+#[test]
+fn a_file_an_include_names_is_reached() {
+    let cfg = CFG.replace("includes = []", "includes = [\"a/src/d/y.rs\"]");
+    let files = |src: &'static str| {
+        [
+            ("a/src/lib.rs", "#[path = \"d/y.rs\"] mod y;"),
+            ("a/src/d/y.rs", src),
+            ("a/src/d/x.rs", "mod z;"),
+            ("a/src/d/z.rs", ""),
+        ]
+    };
+    for src in ["include!(\"x.rs\");", "include! { r#\"../d/x.rs\"# }"] {
+        assert_eq!(findings_with(&cfg, &files(src), &[]), [""; 0], "{src}");
+    }
+    let got = findings_with(&cfg, &files("include!(concat!(\"x\", \".rs\"));"), &[]);
+    assert_eq!(got.len(), 2, "a path in pieces is not followed: {got:#?}");
+}
+
+/// Which files Cargo takes for a target by name depends on the manifest.
+#[test]
+fn a_target_cargo_is_told_not_to_look_for() {
+    let manifest = |keys: &str| format!("[package]\nname = \"a\"\n{keys}");
+    let got = |keys: &str, file: &str| {
+        findings(
+            &[
+                ("a/Cargo.toml", &manifest(keys)),
+                ("a/src/lib.rs", ""),
+                (file, ""),
+            ],
+            &[],
+        )
+    };
+    for (keys, file) in [
+        ("autotests = false", "a/tests/t.rs"),
+        ("autobins = false", "a/src/bin/t.rs"),
+        ("autobins = false", "a/src/main.rs"),
+        ("autoexamples = false", "a/examples/t.rs"),
+        ("autobenches = false", "a/benches/t/main.rs"),
+        ("build = false", "a/build.rs"),
+        ("build = \"src/lib.rs\"", "a/build.rs"),
+        ("autotests = false\n[[test]]\nname = \"u\"", "a/tests/t.rs"),
+        (
+            "autotests = false\n[[test]]\nname = \"t\"\npath = \"src/lib.rs\"",
+            "a/tests/t.rs",
+        ),
+    ] {
+        let got = got(keys, file);
+        let is_dead = |g: &String| g.starts_with(&dead(file, ""));
+        assert!(
+            got.len() == 1 && got.iter().all(is_dead),
+            "{keys}: {got:#?}"
+        );
+    }
+    for (keys, file) in [
+        ("", "a/tests/t.rs"),
+        ("", "a/src/bin/t/main.rs"),
+        ("", "a/src/main.rs"),
+        ("", "a/build.rs"),
+        ("build = true", "a/build.rs"),
+        ("autotests = false\n[[test]]\nname = \"t\"", "a/tests/t.rs"),
+        (
+            "autotests = false\n[[test]]\nname = \"t\"\npath = \"tests/t.rs\"",
+            "a/tests/t.rs",
+        ),
+        (
+            "autobenches = false\n[[bench]]\nname = \"t\"",
+            "a/benches/t/main.rs",
+        ),
+        ("autobins = false\n[[bin]]\nname = \"a\"", "a/src/main.rs"),
+    ] {
+        assert_eq!(got(keys, file), [""; 0], "{keys} {file}");
+    }
+    let lib = |keys: &str| {
+        findings(
+            &[
+                ("a/Cargo.toml", &manifest(keys)),
+                ("a/src/main.rs", ""),
+                ("a/src/lib.rs", ""),
+            ],
+            &[],
+        )
+    };
+    let why = "no `mod lib;` in `a/src/main.rs`";
+    let gone = [dead("a/src/lib.rs", why)];
+    assert_eq!(lib("[lib]\npath = \"src/main.rs\""), gone);
+    assert_eq!(lib("autolib = false"), gone);
+    assert_eq!(lib("autolib = false\n[lib]\nname = \"b\""), [""; 0]);
+}
+
+/// An instance judges the files of its scope, and a crate outside it may still be the one that names a file.
+#[test]
+fn a_scope_hides_the_finding_and_not_the_mod_line() {
+    let files = [
+        ("a/src/lib.rs", "#[path = \"../../b/src/x.rs\"] mod x;"),
+        ("a/src/lost.rs", ""),
+        ("b/Cargo.toml", "[package]\nname = \"b\""),
+        ("b/src/lib.rs", ""),
+        ("b/src/x.rs", ""),
+        ("b/src/lost.rs", ""),
+    ];
+    let cfg = CFG.replace("includes = []", "include = [\"b/**\"]");
+    let want = dead("b/src/lost.rs", "no `mod lost;` in `b/src/lib.rs`");
+    assert_eq!(findings_with(&cfg, &files, &[]), [want]);
 }
