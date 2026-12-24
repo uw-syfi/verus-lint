@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.81
+
+- `unchecked_requires`: `pending = ["<crate dir>"]` turns the rule on crate by crate. Calls from a crate it names stay at
+  level `note`; an entry that keeps no call back is a finding, so a crate leaves the list with its last call.
+
 ## 0.8.80
 
 - `unchecked_requires`: `classes = "<file>"` names the config file with the `crate_classes` instance, and the rule prints
