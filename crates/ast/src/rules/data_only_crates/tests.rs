@@ -92,11 +92,8 @@ fn no_data_crate_passes() {
         ("Cargo.toml", "[workspace]\n"),
         ("plain/src/lib.rs", "unsafe fn f() {}"),
     ];
-    assert!(
-        check_snippet("data_only_crates", CFG, &files)
-            .unwrap()
-            .is_empty()
-    );
+    let found = check_snippet("data_only_crates", CFG, &files).unwrap();
+    assert_eq!(found.len(), 0, "{found:#?}");
     assert!(
         check_snippet(
             "data_only_crates",
