@@ -90,11 +90,11 @@ struct Rule {
 /// Unknown or malformed parameters, nothing to protect, `revealed_in` without `defined_in`, or a bad glob.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    if p.symbols.is_empty() && p.defined_in.is_empty() {
-        bail!("rule `{ID}`: `symbols` and `defined_in` are both empty");
-    }
     if p.defined_in.is_empty() && !p.revealed_in.is_empty() {
         bail!("rule `{ID}`: `revealed_in` needs `defined_in`, the files that define the functions");
+    }
+    if p.symbols.is_empty() && p.defined_in.is_empty() {
+        bail!("rule `{ID}`: `symbols` and `defined_in` are both empty");
     }
     let symbols = p
         .symbols
