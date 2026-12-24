@@ -51,7 +51,7 @@
 //! pending = ["app/legacy"]
 //! ```
 
-mod names;
+pub(crate) mod names;
 mod types;
 mod walk;
 

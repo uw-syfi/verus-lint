@@ -41,7 +41,7 @@ enum Vis {
     In(String),
 }
 
-/// An exec function of the workspace.
+/// A function of the workspace.
 pub struct FnItem<'a> {
     /// Its file.
     pub file: &'a ParsedFile,
@@ -130,7 +130,7 @@ struct Module<'a> {
 
 /// Every name of the workspace.
 pub struct Names<'a> {
-    /// Exec functions.
+    /// Its functions of one mode.
     pub fns: Vec<FnItem<'a>>,
     /// Types.
     pub types: Vec<TypeItem<'a>>,
@@ -153,6 +153,10 @@ pub struct Names<'a> {
     deps: Vec<HashMap<String, usize>>,
     /// Per crate, every crate it reaches.
     reach: Vec<BTreeSet<usize>>,
+    /// The mode of `fns`.
+    mode: FnMode,
+    /// Test code counts: its functions, and what only tests depend on.
+    tests: bool,
 }
 
 /// The module path of a file, from its place in its crate.
@@ -341,8 +345,8 @@ fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
     Vis::In(module.to_string())
 }
 
-/// Dependencies of each crate by the name code uses.
-fn dep_names(ctx: &WorkspaceCtx<'_>) -> Vec<HashMap<String, usize>> {
+/// Dependencies of each crate by the name code uses; with `tests`, those of its tests too.
+fn dep_names(ctx: &WorkspaceCtx<'_>, tests: bool) -> Vec<HashMap<String, usize>> {
     let crates = ctx.crates();
     let by_name: HashMap<&str, usize> = crates
         .iter()
@@ -365,12 +369,19 @@ fn dep_names(ctx: &WorkspaceCtx<'_>) -> Vec<HashMap<String, usize>> {
             .and_then(|t| toml::from_str(&t).ok())
             .unwrap_or_default();
         let mut tables: Vec<&toml::Table> = Vec::new();
-        for k in ["dependencies", "build-dependencies"] {
-            tables.extend(doc.get(k).and_then(toml::Value::as_table));
+        let mut kinds = vec!["dependencies", "build-dependencies"];
+        if tests {
+            kinds.push("dev-dependencies");
+        }
+        for k in &kinds {
+            tables.extend(doc.get(*k).and_then(toml::Value::as_table));
         }
         if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
             for t in targets.values() {
                 tables.extend(t.get("dependencies").and_then(toml::Value::as_table));
+                if tests {
+                    tables.extend(t.get("dev-dependencies").and_then(toml::Value::as_table));
+                }
             }
         }
         // The crate itself: a binary names its own library.
@@ -425,9 +436,14 @@ pub fn is_plain(name: &str) -> bool {
 }
 
 impl<'a> Names<'a> {
-    /// Index the workspace's shipped code.
+    /// Index the workspace's shipped code and its exec functions.
     pub fn new(ctx: &WorkspaceCtx<'a>) -> Self {
-        let deps = dep_names(ctx);
+        Self::of_mode(ctx, FnMode::Exec, false)
+    }
+
+    /// Index the workspace with its functions of `mode`; with `tests`, test code too.
+    pub fn of_mode(ctx: &WorkspaceCtx<'a>, mode: FnMode, tests: bool) -> Self {
+        let deps = dep_names(ctx, tests);
         let reach = closure_of(&deps);
         let mut n = Names {
             fns: Vec::new(),
@@ -442,6 +458,8 @@ impl<'a> Names<'a> {
             modules: HashMap::new(),
             deps,
             reach,
+            mode,
+            tests,
         };
         let files: Vec<&'a ParsedFile> = ctx
             .ws
@@ -698,7 +716,7 @@ impl<'a> Names<'a> {
 
     /// The type an `impl` for the bare name `name` in `module` is for: a type of the workspace, a name
     /// outside it, or neither (a type parameter).
-    fn self_type(&self, module: &ModId, name: &str) -> (Option<usize>, Option<String>) {
+    pub fn self_type(&self, module: &ModId, name: &str) -> (Option<usize>, Option<String>) {
         for d in self.path(module, name) {
             match d {
                 Def::Type(k) => return (Some(self.unalias(k)), None),
@@ -759,10 +777,11 @@ impl<'a> Names<'a> {
         // The functions of one `impl` ask for the same names.
         let mut selves: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
         let mut impls: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
+        let (mode, tests) = (self.mode, self.tests);
         for info in f
             .fns
             .iter()
-            .filter(|g| g.mode == FnMode::Exec && !f.is_test_line(g.line))
+            .filter(|g| g.mode == mode && (tests || !f.is_test_line(g.line)))
         {
             let module = (c, module_at(base, inline, info.line));
             let of_type = info.impl_self.as_deref().and_then(|t| {
@@ -875,6 +894,16 @@ impl<'a> Names<'a> {
     pub fn module_of(ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> ModId {
         let c = f.crate_index.unwrap_or(0);
         (c, file_module(&ctx.crates()[c].dir, &f.path))
+    }
+
+    /// The module of each line of file `f`, its inline modules counted.
+    pub fn module_by_line<'f>(
+        ctx: &WorkspaceCtx<'_>,
+        f: &'f ParsedFile,
+    ) -> impl Fn(u32) -> ModId + 'f {
+        let (c, base) = Self::module_of(ctx, f);
+        let inline = inline_modules(f);
+        move |line| (c, module_at(&base, &inline, line))
     }
 
     /// The inline modules of file `f` of module `base`.
