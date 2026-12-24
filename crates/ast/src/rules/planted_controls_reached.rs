@@ -1175,6 +1175,23 @@ fn mention(toks: &[Tok], at: usize) -> Mention<'_> {
     Mention::Bare(name)
 }
 
+/// The names of the `macro_rules!` macros, and of the functions written in their bodies.
+fn macro_names(files: &[ParsedFile]) -> (HashSet<&str>, HashSet<&str>) {
+    let (mut macros, mut fns) = (HashSet::new(), HashSet::new());
+    for f in files {
+        let toks = &f.tokens;
+        for (open, close) in macro_bodies(toks) {
+            macros.insert(ident(&toks[open - 1]));
+            fns.extend(
+                (open..close)
+                    .filter(|&k| toks[k].is_ident("fn") && toks[k + 1].kind == TokKind::Ident)
+                    .map(|k| ident(&toks[k + 1])),
+            );
+        }
+    }
+    (macros, fns)
+}
+
 /// The last token of the function whose `fn` is at `from`, in a macro body: the `}` of its body, or its `;`. A brace
 /// group that an expression of its clauses goes on after (`requires match x { .. } == y`) is no body.
 fn macro_fn_end(toks: &[Tok], from: usize) -> Option<usize> {
@@ -2526,23 +2543,11 @@ impl Rule {
                 }
             }
         }
-        let mut macros: HashSet<&'a str> = HashSet::new();
-        let mut macro_fns: HashSet<&'a str> = HashSet::new();
-        if self.mode == Mode::Planted {
-            for f in files {
-                let toks = &f.tokens;
-                for (open, close) in macro_bodies(toks) {
-                    macros.insert(ident(&toks[open - 1]));
-                    macro_fns.extend(
-                        (open..close)
-                            .filter(|&k| {
-                                toks[k].is_ident("fn") && toks[k + 1].kind == TokKind::Ident
-                            })
-                            .map(|k| ident(&toks[k + 1])),
-                    );
-                }
-            }
-        }
+        let (macros, macro_fns) = if self.mode == Mode::Planted {
+            macro_names(files)
+        } else {
+            Default::default()
+        };
         known.extend(macro_fns.iter().copied());
         // Out-of-line modules a `cfg` on their `mod name;` keeps out of the shipped build.
         let test_features = &ctx.ws.test_features;
