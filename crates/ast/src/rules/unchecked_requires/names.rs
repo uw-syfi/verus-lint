@@ -316,11 +316,22 @@ fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
     // Back over the modifiers to the visibility, if any.
     while i > 0 {
         let t = &f.tokens[i - 1];
-        let modifier = ["fn", "exec", "const", "unsafe", "async"]
-            .iter()
-            .any(|m| t.is_ident(m));
+        let modifier = [
+            "fn", "exec", "const", "unsafe", "async", "spec", "open", "closed", "uninterp",
+        ]
+        .iter()
+        .any(|m| t.is_ident(m));
         if modifier {
             i -= 1;
+            continue;
+        }
+        // `open(crate)`, `spec(checked)`.
+        if t.is_punct(")")
+            && let Some(open) = crate::rules::no_feature_cfg_in_verus::match_open(&f.tokens, i - 1)
+            && open > 0
+            && (f.tokens[open - 1].is_ident("open") || f.tokens[open - 1].is_ident("spec"))
+        {
+            i = open - 1;
             continue;
         }
         if t.is_punct(")")
@@ -434,6 +445,12 @@ const PRELUDE: &[&str] = &[
 pub fn is_plain(name: &str) -> bool {
     PRELUDE.contains(&name)
 }
+
+/// The crates that are always there and never of the workspace.
+const LIBRARIES: [&str; 4] = ["std", "core", "alloc", "vstd"];
+
+/// Ghost types of vstd's prelude.
+const VSTD_TYPES: [&str; 6] = ["IMap", "ISet", "Map", "Multiset", "Seq", "Set"];
 
 impl<'a> Names<'a> {
     /// Index the workspace's shipped code and its exec functions.
@@ -964,7 +981,7 @@ impl<'a> Names<'a> {
                             .map(|&c| Def::Mod((c, String::new()))),
                     );
                 }
-                if d.is_empty() && ["std", "core", "alloc", "vstd"].contains(&first) {
+                if d.is_empty() && LIBRARIES.contains(&first) {
                     d.push(Def::Ext(first.to_string()));
                 }
                 d
@@ -1027,12 +1044,22 @@ impl<'a> Names<'a> {
         out
     }
 
-    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first.
+    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first. For ghost
+    /// functions ([`Names::of_mode`]) it is what every glob brings in that `m` may name: only one of them can be meant.
     fn lookup(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
+        let every = self.mode != FnMode::Exec;
+        // A module, type or trait leaves the name free for a function.
+        let ends = |d: &[Def]| {
+            let value = |d: &Def| !matches!(d, Def::Mod(_) | Def::Type(_) | Def::Trait(_));
+            d.iter().any(|d| !every || value(d))
+        };
         let mut out = self.own(m, name, depth);
+        if ends(&out) {
+            return out;
+        }
         let mut seen: HashSet<&ModId> = HashSet::from([m]);
         let mut level: Vec<&ModId> = vec![m];
-        while out.is_empty() && !level.is_empty() {
+        while (every || out.is_empty()) && !level.is_empty() {
             let mut next: Vec<&ModId> = Vec::new();
             for d in level
                 .iter()
@@ -1041,8 +1068,14 @@ impl<'a> Names<'a> {
             {
                 match d {
                     Def::Mod(t) if seen.insert(t) => {
-                        next.push(t);
-                        out.extend(self.own(t, name, depth));
+                        let own = self.own(t, name, depth);
+                        // What a module calls by this name itself hides what its globs bring in.
+                        if !every || !ends(&own) {
+                            next.push(t);
+                        }
+                        let named =
+                            |d: &Def| !matches!(d, Def::Fn(k) if every && !self.visible(*k, m));
+                        out.extend(own.into_iter().filter(named));
                     }
                     Def::Type(k) if self.is_variant(*k, name) => {
                         out.push(Def::OfType(*k, name.to_string()));
@@ -1054,6 +1087,36 @@ impl<'a> Names<'a> {
         }
         out.dedup();
         out
+    }
+
+    /// Does `path` in `module` start in the standard library or in vstd? By its own first name, by the import of it, or as
+    /// a function of a type vstd's prelude brings in.
+    pub fn of_library(&self, module: &ModId, path: &str) -> bool {
+        let first = |p: &str| {
+            p.split("::")
+                .find(|s| !s.is_empty())
+                .unwrap_or(p)
+                .to_string()
+        };
+        let library = |p: &str| {
+            let head = first(p);
+            LIBRARIES.contains(&head.as_str()) && !self.deps[module.0].contains_key(&head)
+        };
+        let head = first(path);
+        let uses = self
+            .modules
+            .get(module)
+            .and_then(|m| m.uses.get(head.as_str()));
+        if let Some(uses) = uses {
+            return uses.iter().all(|p| library(p));
+        }
+        let meant = self.lookup(module, &head, 0);
+        if library(path) {
+            return meant.is_empty();
+        }
+        VSTD_TYPES.contains(&head.as_str())
+            && path != head
+            && meant.iter().all(|d| *d == Def::Ext(head.clone()))
     }
 
     /// Settle what each glob brings in. A glob's path may itself go through a glob: a few rounds.

@@ -25,12 +25,14 @@
 //!
 //! * a `reveal` or `reveal_with_fuel` of a protected function, wherever it stands: in a `by` block, a broadcast proof, the
 //!   arguments or the body of a macro;
-//! * a path that nothing answers to and that ends in a protected function's name;
+//! * a path that no function of the workspace, the standard library or vstd answers to, whatever its name: an import a macro
+//!   writes, a function a macro defines, a module under another name (`#[path]`, `extern crate .. as`, a `[lib] name`).
+//!   Name the function by its path from its crate;
 //! * a `reveal` whose path holds a macro's variable (`reveal($f)`): the macro opens whatever it is given.
 //!
-//! The third counts only in crates that depend on the function's crate; a macro counts in every crate, since the crates
-//! above it can use it. `defined_in` files without any opaque
-//! spec function are a finding: the instance would protect nothing.
+//! The third counts only in crates that depend on a protected function's crate; a macro counts in every crate, since the
+//! crates above it can use it. `defined_in` files without any opaque spec function are a finding: the instance would
+//! protect nothing.
 //!
 //! `assert(..) by (compute)` needs no check of its own: Verus keeps the body of an opaque function only in a module that
 //! reveals it.
@@ -128,15 +130,18 @@ fn names(path: &str, sym: &str) -> bool {
     path == sym || path.ends_with(&format!("::{sym}"))
 }
 
+/// What token `i` adds to the depth of generic arguments; the `>` of `->` nothing.
+fn angle(toks: &[Tok], i: usize) -> i32 {
+    let arrow = i > 0 && toks[i - 1].is_punct("-");
+    i32::from(toks[i].is_punct("<")) - i32::from(toks[i].is_punct(">") && !arrow)
+}
+
 /// `a::b::<T>` as `a::b`: the names outside generic arguments.
 fn plain(toks: &[Tok]) -> String {
     let (mut segs, mut depth) = (Vec::new(), 0i32);
-    for t in toks {
-        if t.is_punct("<") {
-            depth += 1;
-        } else if t.is_punct(">") {
-            depth -= 1;
-        } else if depth == 0 && t.kind == TokKind::Ident {
+    for (i, t) in toks.iter().enumerate() {
+        depth += angle(toks, i);
+        if depth == 0 && t.kind == TokKind::Ident {
             segs.push(t.text.strip_prefix("r#").unwrap_or(&t.text));
         }
     }
@@ -150,11 +155,8 @@ fn paths(toks: &[Tok]) -> Vec<String> {
     }
     let (mut depth, mut cast) = (0i32, None);
     for (i, t) in toks.iter().enumerate() {
-        if t.is_punct("<") {
-            depth += 1;
-        } else if t.is_punct(">") {
-            depth -= 1;
-        } else if depth == 1 && t.is_ident("as") {
+        depth += angle(toks, i);
+        if depth == 1 && t.is_ident("as") {
             cast = Some(i);
         }
         if depth == 0 {
@@ -179,8 +181,8 @@ fn has_variable(toks: &[Tok]) -> bool {
 /// `args` up to the first `,` outside generic arguments.
 fn first_argument(args: &[Tok]) -> &[Tok] {
     let mut depth = 0i32;
-    let end = args.iter().position(|t| {
-        depth += i32::from(t.is_punct("<")) - i32::from(t.is_punct(">"));
+    let end = args.iter().enumerate().position(|(i, t)| {
+        depth += angle(args, i);
         depth == 0 && t.is_punct(",")
     });
     &args[..end.unwrap_or(args.len())]
@@ -214,8 +216,8 @@ struct Protected<'a> {
 enum Opens {
     /// This protected function.
     Fn(usize),
-    /// Nothing answers to the path, and it ends in this one's name.
-    Perhaps(usize),
+    /// Nothing answers to the path; the protected function it ends in the name of, if any.
+    Perhaps(Option<usize>),
 }
 
 impl<'a> Protected<'a> {
@@ -246,45 +248,75 @@ impl<'a> Protected<'a> {
             .unwrap_or_default()
     }
 
-    /// The protected function that one of `paths`, the readings of one written path at `line` of `f`, opens.
-    fn opened(&self, f: &ParsedFile, module: &ModId, line: u32, paths: &[String]) -> Option<Opens> {
-        let mut settled = false;
-        let mut found: Vec<usize> = Vec::new();
+    /// The functions that the path `T::f` or `<T as Tr>::f`, in its two readings `paths`, or a plain path names. `None`: a
+    /// constant.
+    fn meant(
+        &self,
+        f: &ParsedFile,
+        module: &ModId,
+        line: u32,
+        paths: &[String],
+    ) -> Option<Vec<usize>> {
+        let mut known_type = false;
         for path in paths {
+            let mut found: Vec<usize> = Vec::new();
             if let Some(rest) = path.strip_prefix("Self::") {
                 found.extend(self.of_self(f, module, line, rest));
-                continue;
             }
             for d in self.names.path(module, path) {
-                let owned = match &d {
-                    Def::Fn(k) => Some(vec![*k]),
+                match &d {
+                    Def::Fn(k) => found.push(*k),
+                    Def::Const(_) => return None,
                     Def::OfType(t, n) => {
+                        known_type = true;
                         let key = (self.names.unalias(*t), n.as_str());
-                        self.names.of_type.get(&key).cloned()
+                        found.extend(self.names.of_type.get(&key).into_iter().flatten());
                     }
-                    Def::OfTrait(t, n) => self.names.of_trait.get(&(*t, n.as_str())).cloned(),
-                    Def::Type(_) | Def::Trait(_) | Def::Const(_) | Def::Mod(_) | Def::Ext(_) => {
-                        settled = true;
-                        None
+                    Def::OfTrait(t, n) => {
+                        found.extend(
+                            self.names
+                                .of_trait
+                                .get(&(*t, n.as_str()))
+                                .into_iter()
+                                .flatten(),
+                        );
+                        // An impl for a type outside the workspace, or for a type parameter, is known by its trait only.
+                        let outside = |k: &&usize| {
+                            let g = &self.names.fns[**k];
+                            !known_type
+                                && !g.info.in_trait
+                                && g.of_type.is_none()
+                                && g.of_trait == Some(*t)
+                                && g.info.name == *n
+                        };
+                        found.extend(self.fns.iter().filter(outside));
                     }
-                };
-                found.extend(owned.into_iter().flatten());
+                    // A `reveal` can only mean a function.
+                    Def::Type(_) | Def::Trait(_) | Def::Mod(_) | Def::Ext(_) => {}
+                }
+            }
+            if !found.is_empty() {
+                return Some(found);
             }
         }
-        if let Some(&k) = found.iter().find(|k| self.fns.contains(k)) {
-            return Some(Opens::Fn(k));
+        Some(Vec::new())
+    }
+
+    /// The protected function that one of `paths`, the readings of one written path at `line` of `f`, opens.
+    fn opened(&self, f: &ParsedFile, module: &ModId, line: u32, paths: &[String]) -> Option<Opens> {
+        let found = self.meant(f, module, line, paths)?;
+        if !found.is_empty() {
+            let mut hits = found.into_iter().filter(|k| self.fns.contains(k));
+            return hits.next().map(Opens::Fn);
         }
-        if settled || !found.is_empty() {
-            return None;
-        }
-        let last = |p: &String| p.rsplit("::").next().unwrap_or(p).to_string();
-        let ends: Vec<String> = paths.iter().map(last).collect();
+        let ends = |name: &str| paths.iter().any(|p| p.rsplit("::").next() == Some(name));
         let named = |k: &&usize| {
             let g = &self.names.fns[**k];
-            ends.contains(&g.info.name) && self.names.reaches(module.0, g.module.0)
+            ends(&g.info.name) && self.names.reaches(module.0, g.module.0)
         };
-        let k = self.fns.iter().filter(named).min();
-        k.map(|&k| Opens::Perhaps(k))
+        let named = self.fns.iter().filter(named).min().copied();
+        let library = || paths.iter().any(|p| self.names.of_library(module, p));
+        (named.is_some() || !library()).then_some(Opens::Perhaps(named))
     }
 
     /// `f` of its file and line, for a message.
@@ -327,10 +359,13 @@ impl<'a> Protected<'a> {
             let module = module_at(first.line);
             match self.opened(f, &module, first.line, &paths(path)) {
                 Some(Opens::Fn(k)) => found(format!("{shown} opens {}", self.at(k))),
-                Some(Opens::Perhaps(k)) => found(format!(
-                    "{shown}: nothing the lint knows answers to this path, and it may be {}",
-                    self.at(k)
-                )),
+                Some(Opens::Perhaps(k)) => {
+                    let which =
+                        k.map_or_else(|| "a protected function".to_string(), |k| self.at(k));
+                    found(format!(
+                        "{shown}: no function the lint knows answers to this path, so it may be {which}"
+                    ));
+                }
                 None => {}
             }
         }
@@ -526,7 +561,9 @@ mod tests {
         ] {
             refused(HELD, uses, body, STATE);
         }
-        refused(HELD, uses, "reveal(rows::<int>);", "opens `rows` (");
+        for path in ["rows::<int>", "rows::<spec_fn(int, int) -> bool>"] {
+            refused(HELD, uses, &format!("reveal({path});"), "opens `rows` (");
+        }
         let broadcast = format!(
             "{uses}\nverus! {{ broadcast proof fn b(x: int) ensures #[trigger] state(x) {{ reveal(state); }} }}"
         );
@@ -585,8 +622,101 @@ mod tests {
             "it may be `state` (eng/src/path/groups.rs:3)",
         );
         refused(HELD, "", "reveal(T::whole);", "it may be `View::whole` (");
-        passes(HELD, "", "reveal(unknown);");
+        refused(
+            HELD,
+            "",
+            "reveal(unknown);",
+            "it may be a protected function",
+        );
+        // vstd's own pass, by the prelude, an import or a path.
+        for (uses, body) in [
+            (
+                "use vstd::prelude::*;",
+                "reveal_with_fuel(Seq::filter, 2); reveal(Seq::<int>::flatten);",
+            ),
+            ("use vstd::seq::Seq as S;", "reveal(S::filter);"),
+            ("", "reveal(vstd::seq::Seq::filter);"),
+        ] {
+            passes(HELD, uses, body);
+        }
         passes("far/src/lib.rs", "", "reveal(state);");
+    }
+
+    /// Each opens the function in Verus, and a module, a type or a private function of the name stands beside the glob.
+    #[test]
+    fn what_shares_the_name_hides_nothing() {
+        let glob = "use crate::path::groups::*;";
+        for beside in [
+            "mod state {}",
+            "type state = int;",
+            "struct state { x: int }",
+            "trait state {}",
+        ] {
+            refused(HELD, &format!("{glob}\n{beside}"), "reveal(state);", STATE);
+        }
+        let near = "mod near { pub mod state {} }\nmod own { spec fn state() -> bool { true } pub(self) open spec fn rows() -> bool { true } }\n\
+            mod far { pub use crate::path::groups::*; }\nuse near::*;\nuse own::*;\nuse far::*;";
+        refused(HELD, near, "reveal(state);", STATE);
+        refused(HELD, near, "reveal(rows);", "opens `rows` (");
+        // A module's own function hides what its glob brings in.
+        let hides = "mod far { pub use crate::path::groups::*; pub open spec fn state() -> bool { true } }\nuse far::*;";
+        passes(HELD, hides, "reveal(state);");
+    }
+
+    #[test]
+    fn a_path_the_lint_cannot_follow_is_refused() {
+        let may = "no function the lint knows answers to this path";
+        for (at, uses, name) in [
+            (
+                HELD,
+                "extern crate self as me;\nuse me::path::groups::state as zz;",
+                "zz",
+            ),
+            (
+                HELD,
+                "macro_rules! u { () => { use crate::path::groups::state as zz; } }\nu!();",
+                "zz",
+            ),
+            (
+                HELD,
+                "#[path = \"path/groups.rs\"]\nmod facts;\nuse facts::state as zz;",
+                "zz",
+            ),
+            (
+                USER,
+                "extern crate eng as e;\nuse e::path::groups::state as zz;",
+                "zz",
+            ),
+            ("user/tests/it.rs", "mod common;\nuse common::zz;", "zz"),
+            ("user/tests/it.rs", "mod common;", "common::state"),
+        ] {
+            refused(at, uses, &format!("reveal({name});"), may);
+        }
+    }
+
+    #[test]
+    fn an_impl_in_the_folder_is_protected() {
+        let look = "verus! {\npub trait Look { spec fn seen(self) -> bool; }\npub struct View;\n\
+            impl Look for View { #[verifier::opaque]\nopen spec fn seen(self) -> bool { true } }\n\
+            impl Look for Seq<int> { #[verifier::opaque]\nopen spec fn seen(self) -> bool { true } }\n}";
+        let own = "use crate::path::user::*;\nstruct Own;\nverus! { impl Look for Own { #[verifier::opaque]\nopen spec fn seen(self) -> bool { true } } }";
+        for (path, hit) in [
+            ("<View as Look>::seen", true),
+            ("View::seen", true),
+            ("<Seq<int> as Look>::seen", true),
+            ("Seq::<int>::seen", true),
+            ("<Own as Look>::seen", false),
+            ("Own::seen", false),
+        ] {
+            let files = [
+                ("eng/Cargo.toml", "[package]\nname = \"eng\"\n"),
+                ("eng/src/lib.rs", "pub mod path;\npub mod held;"),
+                ("eng/src/path/user.rs", look),
+                (HELD, &proof(own, &format!("reveal({path});"))),
+            ];
+            let d = check_snippet("restrict_reveal", INST, &files).unwrap();
+            assert_eq!(d.len(), usize::from(hit), "{path}: {d:#?}");
+        }
     }
 
     #[test]
