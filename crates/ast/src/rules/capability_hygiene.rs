@@ -523,7 +523,7 @@ mod tests {
             "{m:?}"
         );
         assert!(m[1].starts_with("`Seat` holds ghost state (`n`)"), "{m:?}");
-        assert!(at("core/runtime").is_empty());
+        assert_eq!(at("core/runtime"), [""; 0]);
     }
 
     #[test]

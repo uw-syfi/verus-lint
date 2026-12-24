@@ -34,22 +34,17 @@
 use crate::diag::Diagnostic;
 use crate::names::{InstanceNames, NameKind, NameUse};
 use crate::parse::{ItemKind, ParsedFile, SiteKind, TokKind};
-use crate::registry::{AstRule, Scope, params};
+use crate::registry::{AstRule, Scope};
 use crate::runner::{config_path_shown, entry_line};
 use crate::workspace::WorkspaceCtx;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rayon::prelude::*;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Rule id.
 pub const ID: &str = "rule_names";
 /// One-line summary.
 pub const SUMMARY: &str = "every name a rule instance uses resolves in the workspace, or is listed as one that stays absent";
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Params {}
 
 struct Rule;
 
@@ -58,7 +53,9 @@ struct Rule;
 /// # Errors
 /// Any parameter.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    let Params {} = params(ID, t)?;
+    if let Some(k) = t.keys().next() {
+        bail!("rule `{ID}` has no parameters, so `{k}` is none");
+    }
     Ok(Box::new(Rule))
 }
 
@@ -564,6 +561,7 @@ mod tests {
     use crate::{AstConfig, AstRule, RuleRegistry, RunOptions, Workspace, run};
 
     const LIB: &str = "a/src/lib.rs";
+    const NONE: [&str; 0] = [];
     const SRC: &str = "verus! {\n\
         pub spec fn served(x: u64) -> bool { x > 0 }\n\
         pub struct Token { n: u64 }\n\
@@ -613,7 +611,7 @@ mod tests {
                [ast.rules.reasons]\nkind = \"allow_reason_items\"\nrules = [\"caps\", \"tcb_boundary\"]\nnames = [\"hole_*\"]\n\
                [ast.rules.cfgs]\nkind = \"ghost_cfg_allowlist\"\nguard_features = [\"mut-*\", \"mutant\"]\n\
                [ast.rules.premises]\nkind = \"declared_premises\"\nname = \"PROOF\"\nledger = [\"L.md\"]\nrow_patterns = [\"(x)\"]\n";
-        assert_eq!(found(&rules, SRC), Vec::<String>::new());
+        assert_eq!(found(&rules, SRC), NONE);
     }
 
     #[test]
@@ -690,7 +688,10 @@ mod tests {
 
     #[test]
     fn a_rule_that_judges_test_code_may_name_what_only_tests_define() {
-        assert!(found(&ensures("[\"only_here\"]", "tests = true"), SRC).is_empty());
+        assert_eq!(
+            found(&ensures("[\"only_here\"]", "tests = true"), SRC),
+            NONE
+        );
         assert_eq!(found(&ensures("[\"only_here\"]", ""), SRC).len(), 1);
     }
 
@@ -707,7 +708,7 @@ mod tests {
         );
         // A word of a pattern, and a rule that names only absent things, count the same.
         let word = "[ast.rules.old]\nkind = \"quarantined_syntax\"\npatterns = [\"fn as_slice\"]\nabsent = [\"as_slice\"]\n";
-        assert!(found(word, SRC).is_empty());
+        assert_eq!(found(word, SRC), NONE);
         assert_eq!(found(word, "impl T { fn as_slice(&self) {} }").len(), 1);
     }
 
@@ -728,7 +729,7 @@ mod tests {
             "[ast.rules.caps]\nkind = \"capability_hygiene\"\ntracked_types = [\"GhostVarAuth\"]\n";
         assert_eq!(found(rules, SRC).len(), 1);
         let with = format!("use vstd::resource::ghost_var::{{GhostVar, GhostVarAuth}};\n{SRC}");
-        assert!(found(rules, &with).is_empty());
+        assert_eq!(found(rules, &with), NONE);
     }
 
     #[test]
@@ -747,7 +748,7 @@ mod tests {
             ["`quiet`: rule `quiet` never said which of its parameters hold names"]
         );
         r.register_with_names("quiet", "says so", |_| Ok(Box::new(Quiet)), &[]);
-        assert!(found_in(&r, "[ast.rules.quiet]\n", SRC).is_empty());
+        assert_eq!(found_in(&r, "[ast.rules.quiet]\n", SRC), NONE);
     }
 
     /// A key misspelled in a rule's `NAMES` would read nothing: each key's last segment is a parameter in its source.
