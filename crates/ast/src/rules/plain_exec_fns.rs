@@ -7,7 +7,7 @@
 //! (rule `tcb_boundary` with a `loc` or `ledger`). The message starts with `<file>::[<Type>::]<fn>: `, so a gate can
 //! compare two revisions by function.
 //!
-//! One line per verified crate is printed as well, always at level `warn` (it never fails a run): how many plain
+//! One line per verified crate is printed as well, always at level `note` (it never fails a run): how many plain
 //! functions its judged files hold, how many of them are in counted files, and what the number leaves out; then one line
 //! for all of them, which names the crates that hold none.
 //!
@@ -23,7 +23,7 @@
 //! ```toml
 //! [ast.rules.plain-exec-fns]
 //! kind = "plain_exec_fns"
-//! level = "warn"
+//! level = "note"
 //! include = ["**/src/**"]
 //! counted = ["tcb/**", "backends/x/src/**"]
 //! uncounted = ["backends/x/src/verified.rs"]
@@ -234,7 +234,7 @@ impl AstRule for Rule {
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let row = |text: String| {
             let mut d = Diagnostic::workspace(text);
-            d.level = Level::Warn; // a line of the report, never a refusal
+            d.level = Level::Note; // a line of the report, never a finding
             d
         };
         let (mut all, mut crates) = (Tally::default(), 0);
@@ -314,7 +314,7 @@ mod tests {
         let all = check_snippet("plain_exec_fns", CFG, files).unwrap();
         let (fns, rows): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| d.file.is_some());
         assert!(fns.iter().all(|d| d.level == Level::Deny));
-        assert!(rows.iter().all(|d| d.level == Level::Warn), "{rows:#?}");
+        assert!(rows.iter().all(|d| d.level == Level::Note), "{rows:#?}");
         (
             fns.into_iter()
                 .map(|d| format!("{}:{}", d.line, d.message))
