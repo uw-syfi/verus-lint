@@ -95,10 +95,8 @@ fn roots(ctx: &WorkspaceCtx<'_>, c: &CrateInfo) -> Vec<(String, String)> {
     // Cargo looks for a target by name unless `auto..` is off; then only for one the manifest lists.
     let auto = |k: &str| package(k).and_then(toml::Value::as_bool) != Some(false);
     let mut found: Vec<String> = Vec::new();
-    if doc
-        .get("lib")
-        .map_or(auto("autolib"), |l| l.get("path").is_none())
-    {
+    let lib = doc.get("lib");
+    if lib.map_or_else(|| auto("autolib"), |l| l.get("path").is_none()) {
         found.push("src/lib.rs".into());
     }
     match package("build") {
@@ -291,25 +289,34 @@ impl<'a> Walk<'a, '_> {
             p.home(&[]) == dir || inner.any(|d| d == dir)
         };
         let named = |f: &ParsedFile| format!("`{}`", f.path);
-        let owners: BTreeSet<String> = self
+        // A file whose name says its modules are here comes before one reached from elsewhere by `#[path]`.
+        let here: BTreeSet<usize> = self
             .seen
             .iter()
             .filter(|(i, p)| holds(&files[*i], p))
-            .map(|(i, _)| named(&files[*i]))
+            .map(|(i, _)| *i)
             .collect();
+        let usual = |i: &usize| holds(&files[*i], &Place::by_name(&files[*i].path));
+        let (usual, other): (Vec<usize>, Vec<usize>) = here.into_iter().partition(usual);
+        let owners = if usual.is_empty() { other } else { usual };
         if !owners.is_empty() {
-            let owners: Vec<String> = owners.into_iter().collect();
+            let owners: Vec<String> = owners.iter().map(|&i| named(&files[i])).collect();
             return format!("no `mod {name};` in {}", owners.join(" or "));
         }
-        let dead = |f: &&ParsedFile| f.path != path && holds(f, &Place::by_name(&f.path));
-        files.iter().find(dead).map_or_else(
-            || {
-                format!(
-                    "its parent module has no file: neither `{dir}.rs` nor `{dir}/mod.rs` is there"
-                )
-            },
-            |f| format!("its parent module {} is not reached either", named(f)),
-        )
+        let looks = files
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.path != path && holds(f, &Place::by_name(&f.path)));
+        match looks {
+            None => format!(
+                "its parent module has no file: neither `{dir}.rs` nor `{dir}/mod.rs` is there"
+            ),
+            Some((i, f)) if self.seen.iter().any(|(j, _)| *j == i) => format!(
+                "{} is a crate root or named by `#[path]`, so its modules are beside it and not in `{dir}`",
+                named(f)
+            ),
+            Some((_, f)) => format!("its parent module {} is not reached either", named(f)),
+        }
     }
 
     fn say(&mut self, f: &ParsedFile, m: &ModDecl, why: &str) {

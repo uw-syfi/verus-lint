@@ -460,8 +460,7 @@ fn a_root_file_and_a_module_file_look_in_different_places() {
     );
     let no_file =
         "unread-mod a/tests/t.rs:1 `mod x`: no file at `a/tests/x.rs` or `a/tests/x/mod.rs`";
-    let why =
-        "its parent module has no file: neither `a/tests/t.rs` nor `a/tests/t/mod.rs` is there";
+    let why = "`a/tests/t.rs` is a crate root or named by `#[path]`, so its modules are beside it and not in `a/tests/t`";
     assert_eq!(got, [no_file.to_string(), dead("a/tests/t/x.rs", why)]);
 }
 
