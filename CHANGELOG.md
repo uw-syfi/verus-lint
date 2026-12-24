@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.82
+
+- `public_surface`: `listed_impls = true` refuses an `impl Trait for Type` unless its header shows that rustdoc's JSON
+  lists it (`T`, `&T`, `Box<T>`, `Pin<T>`, `&Box<T>`, a trait of the same crate, or `T` or `&T` as the trait's argument).
+  Rustdoc 1.96.0 leaves out the others without a word: `Box<Box<T>>`, `&&T`, `Add<Box<T>> for u8`, `dyn OwnTrait`, a
+  public alias. A name the rule cannot settle is a finding. Impls in macro bodies and arguments are judged too.
+- `public_surface`: `whole_crate = true` widens `forbid_glob` to every file, module and macro of a crate, and
+  `manifest_key` judges only the crates whose `Cargo.toml` sets a key of `[package]`.
+
 ## 0.8.81
 
 - `unchecked_requires`: `pending = ["<crate dir>"]` turns the rule on crate by crate. Calls from a crate it names stay at
