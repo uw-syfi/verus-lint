@@ -3,7 +3,7 @@
 //! A struct is a *capability* when an inherent `impl` of it in the same crate has a function
 //! with one of `type_invariant_attrs` (default `verifier::type_invariant`), or when one of its
 //! fields holds a `tracked_types` type inside one of `tracked_wrappers` (default `Tracked`):
-//! `Tracked<DevWritePerm>`, `Tracked<Option<HostPerm>>`. A `tracked_types` type of the workspace (a struct or an enum)
+//! `Tracked<DevWritePerm>`, `Tracked<Option<HostPerm>>`, or a field declared `tracked p: HostPerm`. A `tracked_types` type of the workspace (a struct or an enum)
 //! is itself a capability, whatever it holds. A capability has no `pub` field (a caller could build or edit one
 //! without the invariant) and neither derives nor implements any of `forbid_traits` (default `Copy`, `Clone`,
 //! `Default`: a copy duplicates the authority, a default forges it). `exempt` names shared-read tokens that may be
@@ -206,6 +206,16 @@ impl Rule {
         item(ty)
     }
 
+    /// Does the type name a tracked capability type?
+    fn names_perm(&self, ty: &TypeTree) -> bool {
+        let perm = |t: &TypeTree| {
+            t.ident
+                .as_ref()
+                .is_some_and(|p| self.0.tracked_types.contains(p))
+        };
+        perm(ty) || ty.any_below(&perm)
+    }
+
     /// Does the type hold a tracked capability type inside a tracked wrapper?
     fn tracked_perm(&self, ty: &TypeTree) -> bool {
         let wrapper = |t: &TypeTree| {
@@ -354,7 +364,10 @@ impl AstRule for Rule {
         let help = "a capability is moved, never copied or built from parts: keep fields private, \
                     drop the derive or impl (or make every field a plain value)";
         for (path, krate, t) in structs {
-            let carries = t.fields.iter().any(|x| self.tracked_perm(&x.tree));
+            let carries = t
+                .fields
+                .iter()
+                .any(|x| self.tracked_perm(&x.tree) || (x.tracked && self.names_perm(&x.tree)));
             let listed = self.0.tracked_types.contains(&t.name);
             let tracked = carries || listed;
             let invariant = inv.contains(&(krate, t.name.as_str()));
@@ -472,6 +485,7 @@ mod tests {
         let src = "verus! {\n#[derive(Clone)]\npub struct Held { pub p: Tracked<Seq<&HostPerm>> }\n\
                    pub struct Bound { pub p: Tracked<HostPerm> }\n\
                    impl Bound { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n\
+                   #[derive(Copy)]\npub tracked struct Evidence { pub tracked p: HostPerm }\n\
                    pub tracked struct HostPerm { pub ghost n: nat }\n}\n";
         let at = |open: &str| {
             let inst = format!("{INST}\n{open}");
@@ -479,12 +493,13 @@ mod tests {
                 check_snippet("capability_hygiene", &inst, &[("core/a/src/a.rs", src)]).unwrap();
             d.into_iter().map(|d| d.message).collect::<Vec<_>>()
         };
-        assert_eq!(at("").len(), 4, "{:?}", at(""));
+        assert_eq!(at("").len(), 6, "{:?}", at(""));
         assert_eq!(
             at("open_carriers = true"),
             [
                 "capability struct `Held` must not implement `Clone`",
                 "capability struct `Bound` must not expose `pub` field `p`",
+                "capability struct `Evidence` must not implement `Copy`",
                 "capability struct `HostPerm` must not expose `pub` field `n`",
             ]
         );

@@ -1,6 +1,7 @@
-//! `forbid_path_in_external_body_ensures`: a trusted `ensures` (one the verifier does not check: that of
-//! a `#[verifier::external_body]` function, an `axiom fn` or an `assume_specification`) must not
-//! promise a configured predicate.
+//! `forbid_path_in_external_body_ensures`: a trusted `ensures` never promises a configured predicate.
+//!
+//! Trusted is what the verifier does not check: a `#[verifier::external_body]` function, an `axiom fn` or an
+//! `assume_specification`.
 //!
 //! Otherwise the trusted code could assume a top-level claim instead of proving it.
 //!

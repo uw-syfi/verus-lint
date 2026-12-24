@@ -45,11 +45,15 @@
 //!
 //! * `guarded_fields`: also judge, for constructions only, every struct declared inside `verus!` with a ghost field
 //!   (declared `ghost` or `tracked`, or of type `Ghost<..>` or `Tracked<..>`) or a field that is not `pub` (private
-//!   or restricted), and no type invariant. Only its own crate can build such a value, from its private fields, and
-//!   verified code relies on what the field holds (a ghost value it states, a private field only its constructors
-//!   set): a construction outside `verus!` or in an unchecked function builds it with no proof. A name its crate
-//!   declares twice is not guarded (the rule sees no paths). Default false. The other kinds of finding above stay
-//!   for types with a type invariant.
+//!   or restricted), and no type invariant. Verified code relies on what the field holds (a ghost value it states, a
+//!   private field only its constructors set): a construction outside `verus!` or in an unchecked function builds it
+//!   with no proof. Only constructions in the declaring crate are judged. That is every one when a field is not
+//!   `pub`; a struct whose fields are all `pub` can be built by another crate too, and that is not seen. Default
+//!   false. The other kinds of finding above stay for types with a type invariant.
+//! * **a judged name declared twice**: the rule sees names, not paths, so when a crate declares a judged type's name
+//!   more than once outside test code (two modules, or two `cfg` forms), it cannot tell which type a path names or
+//!   whose fields to read. Each such declaration in an included file is a finding, and no `allow` entry covers it:
+//!   rename one. The name stays judged meanwhile.
 //! * `allow`: `[{ file, item, count }]`, a downward-only ratchet. Function `item` (`name`, or `Type::name` for a
 //!   method) of `file` may hold exactly `count` findings. More is a finding at each of them, so the ratchet never
 //!   grows; fewer, or an entry whose function holds none, is a finding at the file's first line (lower `count`, or
@@ -248,6 +252,8 @@ struct Index<'a> {
     invs: BTreeMap<Key<'a>, Inv<'a>>,
     /// Per crate, a local name and the names it stands for: `use a::T as U`, `type U = .. T ..`.
     aliases: BTreeMap<Key<'a>, BTreeSet<&'a str>>,
+    /// The judged names their crate declares more than once outside test code, with every such declaration.
+    repeated: Vec<Vec<(&'a str, &'a TypeDef)>>,
 }
 
 impl<'a> Index<'a> {
@@ -330,6 +336,8 @@ const FIELD_HELP: &str = "change the field inside `verus!` in a function Verus c
                           after the change (or add the method to `read_methods` if it only reads)";
 const GUARD_HELP: &str = "build it inside `verus!` in a function Verus checks (a constructor whose ensures say what \
                           the field holds), so the value verified code relies on comes from a proof";
+const TWICE_HELP: &str =
+    "rename one of them, so each name stands for one type (no `allow` entry covers this)";
 const MACRO_HELP: &str = "a construction or field write inside it would go unseen: write it outside the macro, inside \
                           `verus!`, or give the macro expression arguments";
 const DERIVE_HELP: &str = "drop the derive and write the constructor inside `verus!`";
@@ -512,10 +520,10 @@ impl Rule {
     /// The types with a type invariant and the names that stand for others, over the whole workspace.
     fn index<'a>(&self, ctx: &WorkspaceCtx<'a>) -> Index<'a> {
         let ws = ctx.ws;
-        let mut decl: BTreeMap<Key<'a>, (&'a str, &'a TypeDef)> = BTreeMap::new();
+        // Every declaration of a name outside test code; and in test code, for a name declared only there.
+        let mut decl: BTreeMap<Key<'a>, Vec<(&'a str, &'a TypeDef)>> = BTreeMap::new();
+        let mut test_decl: BTreeMap<Key<'a>, Vec<(&'a str, &'a TypeDef)>> = BTreeMap::new();
         let mut inv: BTreeSet<Key<'a>> = BTreeSet::new();
-        // Names a crate declares more than once (in two modules): the rule sees no paths, so it guards none of them.
-        let mut twice: BTreeSet<Key<'a>> = BTreeSet::new();
         let mut aliases: BTreeMap<Key<'a>, BTreeSet<&'a str>> = BTreeMap::new();
         for f in &ws.files {
             let k = f.crate_index;
@@ -531,10 +539,12 @@ impl Rule {
                 }
             }
             for t in f.types.iter().filter(|t| t.kind != TypeKind::Alias) {
-                if decl.contains_key(&(k, t.name.as_str())) {
-                    twice.insert((k, &t.name));
-                }
-                decl.entry((k, &t.name)).or_insert((&f.path, t));
+                let of = if f.is_test_line(t.line) {
+                    &mut test_decl
+                } else {
+                    &mut decl
+                };
+                of.entry((k, &t.name)).or_default().push((&f.path, t));
             }
             for r in &f.use_renames {
                 aliases.entry((k, &r.rename)).or_default().insert(&r.name);
@@ -546,26 +556,30 @@ impl Rule {
                     .extend(a.target_idents.iter().map(String::as_str));
             }
         }
+        for (key, all) in test_decl {
+            decl.entry(key).or_insert_with(|| vec![all[0]]);
+        }
         let mut invs: BTreeMap<Key<'a>, Inv<'a>> = inv
             .into_iter()
             .map(|(k, name)| {
-                let d = decl.get(&(k, name));
+                let d = decl.get(&(k, name)).map(|all| all[0]);
                 let t = Inv {
                     name,
                     enum_: d.is_some_and(|(_, t)| t.kind == TypeKind::Enum),
                     guard: None,
                     file: d.map_or("", |(p, _)| p),
-                    def: d.map(|(_, t)| *t),
+                    def: d.map(|(_, t)| t),
                 };
                 ((k, name), t)
             })
             .collect();
         if self.0.guarded_fields {
-            for (key, (file, t)) in &decl {
-                if invs.contains_key(key) || twice.contains(key) {
+            for (key, all) in &decl {
+                if invs.contains_key(key) {
                     continue;
                 }
-                if let Some(guard) = guard_of(t) {
+                let guarded = all.iter().find_map(|(p, t)| Some((p, t, guard_of(t)?)));
+                if let Some((file, t, guard)) = guarded {
                     let inv = Inv {
                         name: key.1,
                         enum_: false,
@@ -577,7 +591,16 @@ impl Rule {
                 }
             }
         }
-        Index { invs, aliases }
+        let repeated = decl
+            .into_iter()
+            .filter(|(key, all)| all.len() > 1 && invs.contains_key(key))
+            .map(|(_, all)| all)
+            .collect();
+        Index {
+            invs,
+            aliases,
+            repeated,
+        }
     }
 
     /// The findings of one file, each with the function it is in.
@@ -863,6 +886,28 @@ impl AstRule for Rule {
             return;
         }
         for f in ctx.files() {
+            // Outside the ratchet: no `allow` entry covers a name the rule cannot judge.
+            for all in &idx.repeated {
+                for (_, t) in all.iter().filter(|(p, _)| *p == f.path) {
+                    let places: Vec<String> =
+                        all.iter().map(|(p, d)| format!("{p}:{}", d.line)).collect();
+                    out.push(
+                        Diagnostic::at(
+                            &f.path,
+                            t.line,
+                            t.col,
+                            format!(
+                                "`{}` is declared {} times in its crate ({}), and one of them is judged by this \
+                                 rule, which sees names, not paths: it cannot tell which one a construction builds",
+                                t.name,
+                                all.len(),
+                                places.join(", ")
+                            ),
+                        )
+                        .help(TWICE_HELP),
+                    );
+                }
+            }
             let sites = self.sites(f, &idx);
             let mut by_item: BTreeMap<&str, Vec<&Site>> = BTreeMap::new();
             for s in &sites {
@@ -1461,19 +1506,79 @@ mod tests {
     }
 
     #[test]
-    fn guarded_fields_skips_plain_types_and_names_declared_twice() {
+    fn guarded_fields_skips_plain_types() {
         // Declared outside `verus!`: not guarded, whatever its fields.
         let plain = "pub struct Raw { key: u64 }\nfn a() -> Raw { Raw { key: 0 } }\n";
-        assert!(
-            run_with("guarded_fields = true", &[(FILE, plain)]).is_empty(),
-            "{:?}",
-            run_with("guarded_fields = true", &[(FILE, plain)])
-        );
-        // The crate declares `Keyed` twice: the rule cannot tell which one a path names.
-        let twice = "pub struct Keyed { key: u64 }\nfn a() -> Keyed { Keyed { key: 0 } }\n";
-        let files = [(FILE, GUARDED), ("engine/src/other.rs", twice)];
-        let m = run_with("guarded_fields = true", &files);
+        let m = run_with("guarded_fields = true", &[(FILE, plain)]);
         assert!(m.is_empty(), "{m:?}");
+        // Two plain types of one name: neither is judged, so the name is no finding.
+        let m = run_with(
+            "guarded_fields = true",
+            &[(FILE, plain), ("engine/src/other.rs", plain)],
+        );
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn a_guarded_name_declared_twice_is_an_error_and_stays_judged() {
+        const OTHER: &str = "engine/src/other.rs";
+        let twice = "pub struct Keyed { key: u64 }\nfn a() -> Keyed { Keyed { key: 0 } }\n";
+        // Whichever declaration comes first, plain or guarded: both are named, and the construction is judged.
+        for files in [
+            [(FILE, GUARDED), (OTHER, twice)],
+            [(FILE, twice), (OTHER, GUARDED)],
+        ] {
+            let m = run_with("guarded_fields = true", &files);
+            assert_eq!(m.len(), 3, "{m:#?}");
+            for file in [FILE, OTHER] {
+                assert!(
+                    m.iter().any(|x| x.starts_with(file)
+                        && x.contains("`Keyed` is declared 2 times in its crate")
+                        && x.contains(FILE)
+                        && x.contains(OTHER)),
+                    "{file}: {m:#?}"
+                );
+            }
+            assert!(m.iter().any(|x| x.contains("is built in `a`")), "{m:#?}");
+        }
+        // Without the option no such struct is judged.
+        let m = run_with("", &[(FILE, GUARDED), (OTHER, twice)]);
+        assert!(m.is_empty(), "{m:?}");
+        // No `allow` entry covers the name: neither one for the function nor one for code outside a function.
+        let cfg = format!(
+            "guarded_fields = true\nallow = [{{ file = \"{OTHER}\", item = \"a\", count = 1 }}, \
+             {{ file = \"{OTHER}\", item = \"\", count = 1 }}]"
+        );
+        let m = run_with(&cfg, &[(FILE, GUARDED), (OTHER, twice)]);
+        let named = m.iter().filter(|x| x.contains("declared 2 times"));
+        assert_eq!(named.count(), 2, "{m:#?}");
+    }
+
+    #[test]
+    fn a_type_with_an_invariant_declared_twice_is_an_error() {
+        let other = "pub struct Table { m: u64 }\n";
+        let m = run_with("", &[(FILE, TYPE), ("engine/src/other.rs", other)]);
+        assert_eq!(m.len(), 2, "{m:#?}");
+        assert!(
+            m.iter()
+                .all(|x| x.contains("`Table` is declared 2 times in its crate")),
+            "{m:#?}"
+        );
+    }
+
+    #[test]
+    fn a_name_repeated_in_test_code_or_another_crate_is_not_a_repeat() {
+        let test = "#[cfg(test)]\nmod tests { struct Keyed { key: u64 } }\n";
+        let plain = "pub struct Keyed { key: u64 }\n";
+        let m = run_with(
+            "guarded_fields = true",
+            &[
+                ("engine/src/a_first.rs", test),
+                (FILE, GUARDED),
+                ("other/src/table.rs", plain),
+            ],
+        );
+        assert!(m.is_empty(), "{m:#?}");
     }
 
     #[test]

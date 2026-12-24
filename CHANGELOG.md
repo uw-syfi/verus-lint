@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.75
+## 0.8.78
 
 - New rule `rule_names`: every name another enabled instance uses resolves in the workspace, read the way that
   instance's rule reads it (a type of `tracked_types`, a constructor's `function`, the identifiers of a token pattern,
@@ -11,11 +11,29 @@
 - Each built-in rule says which of its parameters hold names (`pub const NAMES`). A project rule says so with
   `RuleRegistry::register_with_names`; `rule_names` refuses an instance of a rule that never did.
 - `capability_hygiene`: a type in `tracked_types` is itself a capability (a struct or an enum: no `pub` field, no
-  `Copy`, `Clone` or `Default`); before, only a struct that holds one was. `open_carriers = true` (default
+  `Copy`, `Clone` or `Default`); before, only a struct that holds one was. A field declared `tracked p: P` counts as
+  `Tracked<P>` does (parser: `StructField::tracked`). `open_carriers = true` (default
   false) allows `pub` fields on a struct that only carries a listed type and has no type invariant. `ghost_state_listed` globs files in which
   each `pub` struct with ghost state that is not `pub` is named in `tracked_types` or `exempt`.
 - `forbid_path_in_external_body_ensures`: also judges `axiom fn` and `assume_specification`. Parser:
   `AssumeSpecInfo::ensures`.
+
+## 0.8.76
+
+- New rule `plain_exec_fns`: the executable functions of verified crates (`verify = true`) that Verus does not check (a
+  body outside `verus!`, or `verifier::external`), one finding each unless the file is counted (`counted` globs, less
+  `uncounted`), and one `note` line per crate: how many it holds, how many are in counted files, and what the number
+  leaves out (`macro_rules!` that write a `fn`, derives, the build script).
+- New rule `crate_classes`: every crate is in exactly one class, verified (its manifest), `proposer` or `trusted`; a
+  crate in none or two, and an entry that decides nothing, is a finding.
+- New level `note`: findings are printed as lines of a report (`note[<id>]: ..`) and never fail the run.
+
+## 0.8.75
+
+- `type_invariant_construction`: a judged type's name (a type with a type invariant, or a struct `guarded_fields`
+  judges) that its crate declares more than once outside test code is a finding at each declaration, and no `allow`
+  entry covers it. Before, `guarded_fields` silently judged no struct of such a name. The name stays judged meanwhile,
+  and a declaration in test code no longer hides the one outside it.
 
 ## 0.8.74
 

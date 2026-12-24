@@ -535,6 +535,8 @@ pub struct StructField {
     /// A ghost field: declared `ghost` or `tracked`, or of type `Ghost<..>` or `Tracked<..>` (by the last segment of
     /// its path).
     pub ghost: bool,
+    /// Declared `tracked`: it holds its type's authority as `Tracked<..>` does.
+    pub tracked: bool,
     /// Line of the name, or of the type for a positional field.
     pub line: u32,
     /// Column.
@@ -2249,6 +2251,7 @@ fn struct_fields(fields: &verus_syn::Fields) -> Vec<StructField> {
                 public: is_pub(&f.vis),
                 restricted: matches!(f.vis, verus_syn::Visibility::Restricted(_)),
                 ghost: ghost_field(f),
+                tracked: matches!(f.mode, verus_syn::DataMode::Tracked(_)),
                 line,
                 col,
             }

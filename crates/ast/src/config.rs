@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 pub enum Level {
     /// The instance does not run.
     Allow,
+    /// Findings are printed as lines of a report: nothing to fix, and they never fail the run.
+    Note,
     /// Findings are printed and never fail the run.
     Warn,
     /// Findings fail the run (exit status 1).
@@ -55,6 +57,7 @@ impl Level {
     pub const fn word(self) -> &'static str {
         match self {
             Self::Allow => "allow",
+            Self::Note => "note",
             Self::Warn => "warning",
             Self::Deny => "error",
         }
