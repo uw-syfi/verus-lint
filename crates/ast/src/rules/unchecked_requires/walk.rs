@@ -207,7 +207,7 @@ impl<'a> Walk<'_, 'a> {
                 verus_syn::ImplItem::Fn(f) => self.function(&f.attrs, &f.sig, Some(&f.block), Some(&owner), cx),
                 verus_syn::ImplItem::Const(c) if self.judged(cx, &c.attrs) => {
                     self.caller = format!("{owner}::{}", c.ident);
-                    self.expr(&c.expr, None);
+                    self.maybe(c.expr.as_deref());
                 }
                 _ => {}
             }
