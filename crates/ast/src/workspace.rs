@@ -76,7 +76,8 @@ pub fn globset(globs: &[String]) -> Result<GlobSet> {
     Ok(b.build()?)
 }
 
-fn is_rs(name: &str) -> bool {
+/// Is `name` a Rust source file's?
+pub(crate) fn is_rs(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("rs"))

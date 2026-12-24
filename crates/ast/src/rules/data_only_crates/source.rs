@@ -208,18 +208,18 @@ impl Walk<'_> {
         }
         let files = self.files;
         if let Some(f) = files.get(path) {
-            self.items(&f.items, path, dir, test);
+            self.items(&f.items, dir, test);
         }
     }
 
-    fn items(&mut self, items: &[Item], path: &str, dir: &str, test: bool) {
+    fn items(&mut self, items: &[Item], dir: &str, test: bool) {
         for i in items {
             let Item::Mod(m) = i else { continue };
             let test = test || only_tests(&m.attrs);
             let name = bare(&m.ident.to_string());
             let sub = format!("{dir}/{name}");
             if let Some((_, items)) = &m.content {
-                self.items(items, path, &sub, test);
+                self.items(items, &sub, test);
                 continue;
             }
             let found = [format!("{sub}.rs"), format!("{sub}/mod.rs")]

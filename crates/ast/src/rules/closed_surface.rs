@@ -543,7 +543,10 @@ impl AstRule for Rule {
         }
         self.types(f, &mut say);
         self.interfaces(f, &names, &mut say);
-        Self::files(f, &files, &mut say);
+        let all = ctx
+            .crate_of(f)
+            .map_or_else(Vec::new, |c| ctx.crate_files_all(c).collect());
+        Self::files(f, &all, &mut say);
         Self::functions(f, &mut say);
         self.builds(f, &mut say);
         for u in f.surface.iter().filter(|u| u.public && u.keyword == "use") {

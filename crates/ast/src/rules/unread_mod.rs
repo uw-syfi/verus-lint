@@ -26,7 +26,7 @@ use crate::diag::Diagnostic;
 use crate::modules::{Candidate, Place, in_macros, normal};
 use crate::parse::{ModDecl, ParsedFile};
 use crate::registry::{AstRule, Scope, params};
-use crate::workspace::{CrateInfo, WorkspaceCtx};
+use crate::workspace::{CrateInfo, WorkspaceCtx, is_rs};
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,8 +91,7 @@ fn roots(ctx: &WorkspaceCtx<'_>, c: &CrateInfo) -> Vec<(String, String)> {
     ];
     for dir in ["src/bin", "tests", "examples", "benches"] {
         for name in ctx.ws.names_in(&at(dir)) {
-            let rs = name.ends_with(".rs");
-            found.push(if rs {
+            found.push(if is_rs(&name) {
                 format!("{dir}/{name}")
             } else {
                 format!("{dir}/{name}/main.rs")
@@ -187,8 +186,9 @@ impl<'a> Walk<'a, '_> {
 
     fn say(&mut self, f: &ParsedFile, m: &ModDecl, why: &str) {
         if self.ctx.in_scope(f) {
-            let around: String = m.inline.iter().map(|(n, _)| format!("{n}::")).collect();
-            let what = format!("`mod {around}{}`: {why}", m.name);
+            let around = m.inline.iter().map(|(n, _)| n.as_str());
+            let name: Vec<&str> = around.chain([m.name.as_str()]).collect();
+            let what = format!("`mod {}`: {why}", name.join("::"));
             self.out.push(Diagnostic::at(&f.path, m.line, m.col, what));
         }
     }
