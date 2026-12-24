@@ -20,8 +20,9 @@
 //! rustc nor Verus says so. A merge that loses a `mod` line leaves such a file. The finding names the file that should
 //! declare it.
 //!
-//! What it does not see: a `mod` under a `cfg` that is never on counts as reached; so does a file only a test reaches,
-//! though the library lacks it. A file outside every member of the workspace, or in a directory the walk does not enter,
+//! What it does not see: a `mod` under a `cfg` that is never on counts as reached. A lost `mod` line is silent while another
+//! crate root still leads to the file: a test, an example or a second binary may read it with `#[path]`, though the library
+//! lacks it now. A file outside every member of the workspace, or in a directory the walk does not enter,
 //! was not read and is not judged.
 //!
 //! It starts from the members of the workspace: that every crate a build uses is one is not this rule's to say.
