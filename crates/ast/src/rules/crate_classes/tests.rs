@@ -563,11 +563,11 @@ fn a_crate_with_no_single_class_is_used_by_none() {
     let found = judge(&cfg, &tree(&[("core", "server.workspace = true\n")]));
     assert_eq!(found.len(), 2, "{found:#?}");
     assert!(
-        found[0].starts_with("server: crate `server` is in no class"),
+        found[1].starts_with("server: crate `server` is in no class"),
         "{found:#?}"
     );
     assert!(
-        found[1].contains("uses `server`, a crate with no single class"),
+        found[0].contains("uses `server`, a crate with no single class"),
         "{found:#?}"
     );
 }
