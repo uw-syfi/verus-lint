@@ -287,7 +287,7 @@ fn a_file_of_another_crate_mounted_by_path_is_an_edge() {
         // The path may stand on a module around it.
         let around = format!("#[path = \"../../{to}/src\"]\nmod m {{ mod raw; }}\n");
         one(
-            &with("engine/src/lib.rs", around),
+            &with("engine/src/m.rs", around),
             &[&format!("uses `{to}`, {says}")],
         );
         // For tests only, in each way to say so.
