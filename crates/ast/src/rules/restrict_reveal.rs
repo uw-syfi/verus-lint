@@ -652,7 +652,12 @@ mod tests {
             "struct state { x: int }",
             "trait state {}",
         ] {
-            refused(HELD, &format!("{glob}\n{beside}"), "reveal(state);", STATE);
+            refused(
+                HELD,
+                &format!("{glob}\n{beside}"),
+                "reveal(state);",
+                "`state` (eng/src/path/groups.rs:3)",
+            );
         }
         let near = "mod near { pub mod state {} }\nmod own { spec fn state() -> bool { true } pub(self) open spec fn rows() -> bool { true } }\n\
             mod far { pub use crate::path::groups::*; }\nuse near::*;\nuse own::*;\nuse far::*;";

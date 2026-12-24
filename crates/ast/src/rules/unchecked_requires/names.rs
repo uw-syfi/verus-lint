@@ -968,12 +968,15 @@ impl<'a> Names<'a> {
         let Some(first) = segs.next() else {
             return Vec::new();
         };
+        let mut segs = segs.peekable();
+        // Every glob counts for a ghost function's own name; the modules before it are the nearest ones.
+        let ghost = self.mode != FnMode::Exec;
         let mut here = match first {
             "crate" | "$crate" => vec![Def::Mod((module.0, String::new()))],
             "self" => vec![Def::Mod(module.clone())],
             "super" => vec![Def::Mod((module.0, parent(&module.1)))],
             _ => {
-                let mut d = self.lookup(module, first, depth);
+                let mut d = self.lookup(module, first, depth, ghost && segs.peek().is_none());
                 if d.is_empty() {
                     d.extend(
                         self.deps[module.0]
@@ -987,12 +990,13 @@ impl<'a> Names<'a> {
                 d
             }
         };
-        for s in segs {
+        while let Some(s) = segs.next() {
+            let every = ghost && segs.peek().is_none();
             let mut next = Vec::new();
             for d in here {
                 match d {
                     Def::Mod(m) if s == "super" => next.push(Def::Mod((m.0, parent(&m.1)))),
-                    Def::Mod(m) => next.extend(self.lookup(&m, s, depth)),
+                    Def::Mod(m) => next.extend(self.lookup(&m, s, depth, every)),
                     Def::Type(k) => next.push(Def::OfType(k, s.to_string())),
                     Def::Trait(k) => next.push(Def::OfTrait(k, s.to_string())),
                     Def::Ext(_) => next.push(Def::Ext(s.to_string())),
@@ -1044,17 +1048,11 @@ impl<'a> Names<'a> {
         out
     }
 
-    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first. For ghost
-    /// functions ([`Names::of_mode`]) it is what every glob brings in that `m` may name: only one of them can be meant.
-    fn lookup(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
-        let every = self.mode != FnMode::Exec;
-        // A module, type or trait leaves the name free for a function.
-        let ends = |d: &[Def]| {
-            let value = |d: &Def| !matches!(d, Def::Mod(_) | Def::Type(_) | Def::Trait(_));
-            d.iter().any(|d| !every || value(d))
-        };
+    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first. With `every`,
+    /// what all of them bring in that `m` may name: only one can be meant, and the nearest may be private.
+    fn lookup(&self, m: &ModId, name: &str, depth: usize, every: bool) -> Vec<Def> {
         let mut out = self.own(m, name, depth);
-        if ends(&out) {
+        if !out.is_empty() {
             return out;
         }
         let mut seen: HashSet<&ModId> = HashSet::from([m]);
@@ -1069,8 +1067,8 @@ impl<'a> Names<'a> {
                 match d {
                     Def::Mod(t) if seen.insert(t) => {
                         let own = self.own(t, name, depth);
-                        // What a module calls by this name itself hides what its globs bring in.
-                        if !every || !ends(&own) {
+                        // What a module itself calls by this name hides what its globs bring in.
+                        if own.is_empty() || !every {
                             next.push(t);
                         }
                         let named =
@@ -1110,7 +1108,7 @@ impl<'a> Names<'a> {
         if let Some(uses) = uses {
             return uses.iter().all(|p| library(p));
         }
-        let meant = self.lookup(module, &head, 0);
+        let meant = self.lookup(module, &head, 0, false);
         if library(path) {
             return meant.is_empty();
         }
