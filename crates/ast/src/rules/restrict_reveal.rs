@@ -28,14 +28,15 @@
 //! * a path that nothing answers to and that ends in a protected function's name;
 //! * a `reveal` whose path holds a macro's variable (`reveal($f)`): the macro opens whatever it is given.
 //!
-//! The last two count only in crates that depend on a protected function's crate. `defined_in` files without any opaque
+//! The third counts only in crates that depend on the function's crate; a macro counts in every crate, since the crates
+//! above it can use it. `defined_in` files without any opaque
 //! spec function are a finding: the instance would protect nothing.
 //!
 //! `assert(..) by (compute)` needs no check of its own: Verus keeps the body of an opaque function only in a module that
 //! reveals it.
 //!
 //! **Not seen.** An open function that is not opaque (nothing needs a `reveal`); a lemma or an exported macro of a
-//! `defined_in` file that itself gives the body away.
+//! `defined_in` file that itself gives the body away; a macro that is given the word `reveal` too.
 
 use crate::diag::Diagnostic;
 use crate::names::{NameKind, NameParam};
@@ -305,6 +306,7 @@ impl<'a> Protected<'a> {
 
     fn check(&self, ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> Vec<(u32, u32, String)> {
         let module_at = Names::module_by_line(ctx, f);
+        let near = f.crate_index.is_some_and(|c| self.within_reach(c));
         let mut out = Vec::new();
         for (keyword, path) in reveals(&f.tokens) {
             let Some(first) = path.first() else {
@@ -317,6 +319,9 @@ impl<'a> Protected<'a> {
                 found(format!(
                     "{shown} in a macro opens whatever the macro is given"
                 ));
+                continue;
+            }
+            if !near {
                 continue;
             }
             let module = module_at(first.line);
@@ -390,7 +395,6 @@ impl AstRule for Rule {
         let files: Vec<&ParsedFile> = ctx
             .files()
             .filter(|f| !home.opens.is_match(&f.path))
-            .filter(|f| f.crate_index.is_some_and(|c| protected.within_reach(c)))
             .collect();
         let found: Vec<Vec<Diagnostic>> = files
             .par_iter()
@@ -565,8 +569,11 @@ mod tests {
             d.len() == 1 && d[0].contains("opens whatever the macro is given"),
             "{d:#?}"
         );
-        // A crate that cannot name the folder may have one.
-        assert_eq!(found("far/src/lib.rs", given), Vec::<String>::new());
+        // In a crate that cannot name the folder too: the folder's crate may use the macro.
+        assert_eq!(found("far/src/lib.rs", given).len(), 1);
+        let near = "macro_rules! open { () => { reveal($crate::path::groups::state) }; }";
+        let d = found(HELD, near);
+        assert!(d.len() == 1 && d[0].contains(STATE), "{d:#?}");
     }
 
     #[test]
