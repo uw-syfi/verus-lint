@@ -165,8 +165,7 @@ impl AstRule for Rule {
 mod tests {
     use crate::check_snippet;
 
-    const CFG: &str =
-        "proposer = [\"models/*\"]\ntrusted = [\"tcb/*\"]\nshell = [\"server\"]\ntrusted_verified = [\"tcb/records\"]\n";
+    const CFG: &str = "proposer = [\"models/*\"]\ntrusted = [\"tcb/*\"]\nshell = [\"server\"]\ntrusted_verified = [\"tcb/records\"]\n";
     const VERIFY: &str = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n";
     const PLAIN: &str = "[package]\nname = \"p\"\n";
 
