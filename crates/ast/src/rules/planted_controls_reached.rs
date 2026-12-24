@@ -3709,7 +3709,7 @@ mod tests {
 
     #[test]
     fn a_control_kept_outside_the_source_guards_the_functions_its_edits_change() {
-        let lib = "pub fn check_rows(u: u64) -> bool { u > 4 }\npub fn forged(u: u64) -> bool { u > 1 }\nfn lemma_rows() {}\n";
+        let lib = "pub fn check_rows(u: u64) -> bool { u > 4 }\npub fn forged(u: u64) -> bool { u > 1 }\nverus! { proof fn lemma_rows() {} }\n";
         let entry = |id: &str, site: &str, by: &str, place: &str, with: &str| {
             format!(
                 "[planted_features.expect.\"{id}\"]\nsite = \"boot/src/limits.rs::{site}\"\n{by}\
