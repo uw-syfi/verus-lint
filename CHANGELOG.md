@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.91
+
+- `planted_controls_reached` reads the `edit` tables of an expected refusal site (cargo-verus-mutants 0.10.0: a planted control kept outside
+  the source). The function an edit changes is guarded by the control, as if it carried its `cfg`, also when another function or the compiler
+  refuses it. A site that the planted text itself declares is not looked for in the clean file.
+
 ## 0.8.90
 
 - `forbid_use_path` sees a path behind a leading `::` after any keyword (`use ::std::net`, `return ::std::net::X`). Before,
