@@ -1,10 +1,19 @@
 # Changelog
 
-## 0.8.90
+## 0.8.91
 
 - `planted_controls_reached` reads the `edit` tables of an expected refusal site (cargo-verus-mutants 0.10.0: a planted control kept outside
   the source). The function an edit changes is guarded by the control, as if it carried its `cfg`, also when another function or the compiler
   refuses it. A site that the planted text itself declares is not looked for in the clean file.
+
+## 0.8.90
+
+- `forbid_use_path` sees a path behind a leading `::` after any keyword (`use ::std::net`, `return ::std::net::X`). Before,
+  the word in front counted as a module that holds the path, so both passed.
+- `forbid_use_path` sees `self::`, `super::` and `crate::std::net`, unless the crate declares a `mod std`.
+- `forbid_use_path` follows a file's own imports: after `use hyper::body;`, `use body::*;` and `body::Frame` are
+  `hyper::body::*` and `hyper::body::Frame`. A name that a refused import brings in has one finding, at the import. A name that
+  another file re-exports is still not followed, unless it is renamed there.
 
 ## 0.8.89
 
