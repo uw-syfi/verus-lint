@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.75
+## 0.8.77
 
 - New rule `unchecked_requires`: a call of a verified function with a `requires` from code Verus does not check (plain
   Rust, an `external_body` or `external` function, `cfg(not(verus_keep_ghost))` code, a crate Verus does not compile) is
@@ -8,6 +8,23 @@
   renames, globs, re-exports and crates, receivers by the types that are written. A call that cannot be settled is a
   finding that lists the functions it may be, and a last finding counts them. `requires true` and a type's own type
   invariant count for nothing. `callers = "verified"` judges only the crates Verus compiles.
+
+## 0.8.76
+
+- New rule `plain_exec_fns`: the executable functions of verified crates (`verify = true`) that Verus does not check (a
+  body outside `verus!`, or `verifier::external`), one finding each unless the file is counted (`counted` globs, less
+  `uncounted`), and one `note` line per crate: how many it holds, how many are in counted files, and what the number
+  leaves out (`macro_rules!` that write a `fn`, derives, the build script).
+- New rule `crate_classes`: every crate is in exactly one class, verified (its manifest), `proposer` or `trusted`; a
+  crate in none or two, and an entry that decides nothing, is a finding.
+- New level `note`: findings are printed as lines of a report (`note[<id>]: ..`) and never fail the run.
+
+## 0.8.75
+
+- `type_invariant_construction`: a judged type's name (a type with a type invariant, or a struct `guarded_fields`
+  judges) that its crate declares more than once outside test code is a finding at each declaration, and no `allow`
+  entry covers it. Before, `guarded_fields` silently judged no struct of such a name. The name stays judged meanwhile,
+  and a declaration in test code no longer hides the one outside it.
 
 ## 0.8.74
 
