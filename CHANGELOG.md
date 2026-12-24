@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.92
+
+- `crate_classes`: a `tiers` table says which crate may use which, by its normal and build dependencies (renamed,
+  `workspace = true`, `[target.*]` and optional ones too). A verified crate uses verified, `ground` and `data` crates and
+  holds no `external_body` and no `unsafe`; a trusted crate, or an `assembly` crate (a verified one that picks a trusted
+  one), also uses those and the packages `outside` lists for it; none of them uses a proposer or a shell. A ground crate
+  has no executable function. `exceptions` names each breach of today, an edge or an item, with the task that removes
+  it. An entry that decides nothing, or a glob, is a finding. Without the table the rule is as before.
+
 ## 0.8.91
 
 - `planted_controls_reached` reads the `edit` tables of an expected refusal site (cargo-verus-mutants 0.10.0: a planted control kept outside
