@@ -627,3 +627,200 @@ fn an_impl_that_no_list_names_is_not_passed_over() {
     // A method no trait of ours has is the library's.
     assert_eq!(gate(every, "fn main() { vec![1u8].open(5); }"), NotReached);
 }
+
+#[test]
+fn code_of_another_build_is_not_read() {
+    let (on, off) = (
+        "#[cfg(feature = \"mut-z\")]",
+        "#[cfg(not(feature = \"mut-z\"))]",
+    );
+    let macros = |gate: &str| {
+        format!(
+            "macro_rules! m {{ () => {{ {gate} any_gate().open(1); }}; (arm) => {{ match 1 {{ {gate} 1 => {{ any_gate().open(1); }} _ => {{}} }} }}; \
+                 (block) => {{ {gate} {{ any_gate().open(1); }} }}; (bind) => {{ {gate} let _x = any_gate().open(1); }}; (item) => {{ #[inline] {gate} fn f() {{ any_gate().open(1); }} }} }}\n"
+        )
+    };
+    for call in ["m!();", "m!(arm);", "m!(block);", "m!(bind);"] {
+        for (gate_, want) in [
+            (on, NotReached),
+            ("#[cfg(test)]", NotReached),
+            (off, Reached),
+        ] {
+            let main = format!("{}fn main() {{ {call} }}\n", macros(gate_));
+            assert_eq!(gate("", &main), want, "{gate_} {call}");
+        }
+    }
+    let main = format!("{}m!(item);\nfn main() {{ }}\n", macros(on));
+    assert_eq!(gate("", &main), NotReached);
+    // Two declarations of one name, for two builds: a `let`, a field, an alias, what a function returns.
+    let run = "fn go(h: &H) { h.w.open(2); }\nfn main() { go(todo!()); }\n";
+    for (a, b, want) in [(on, off, NotReached), (off, on, Reached)] {
+        let main =
+            format!("fn main() {{\n{b}\nlet g = Shop;\n{a}\nlet g = any_gate();\ng.open(2);\n}}\n");
+        assert_eq!(gate("", &main), want, "a let: {a}");
+        let more = format!("pub struct H {{\n{a}\npub w: Gate,\n{b}\npub w: Shop,\n}}\n");
+        assert_eq!(gate(&more, run), want, "a field: {a}");
+        let more = format!(
+            "{a}\npub type W = Gate;\n{b}\npub type W = Shop;\npub struct H {{ pub w: W }}\n"
+        );
+        assert_eq!(gate(&more, run), want, "an alias: {a}");
+        let more = format!(
+            "{a}\npub fn mk() -> Gate {{ any_gate() }}\n{b}\npub fn mk() -> Shop {{ Shop }}\n"
+        );
+        assert_eq!(
+            gate(&more, "fn main() { mk().open(2); }\n"),
+            want,
+            "a result: {a}"
+        );
+    }
+    // Under a feature that a shipped build may have or not, neither is known.
+    let (a, b) = ("#[cfg(feature = \"x\")]", "#[cfg(not(feature = \"x\"))]");
+    for (one, two) in [("Gate", "Shop"), ("Shop", "Gate")] {
+        let more = format!(
+            "pub struct H {{\n{a}\npub w: {one},\n{b}\npub w: {two},\n}}\n{a}\npub type W = {one};\n{b}\npub type W = {two};\n\
+                            {a}\npub fn mk() -> {one} {{ todo!() }}\n{b}\npub fn mk() -> {two} {{ todo!() }}\n"
+        );
+        assert_eq!(gate(&more, run), Unresolved, "a field: {one}");
+        assert_eq!(
+            gate(
+                &more,
+                "fn go(w: W) { w.open(2); }\nfn main() { go(todo!()); }\n"
+            ),
+            Unresolved,
+            "an alias: {one}"
+        );
+        assert_eq!(
+            gate(&more, "fn main() { mk().open(2); }\n"),
+            Unresolved,
+            "a result: {one}"
+        );
+        let main = format!(
+            "fn main() {{\n{a}\nlet g: {one} = todo!();\n{b}\nlet g: {two} = todo!();\ng.open(2);\n}}\n"
+        );
+        assert_eq!(gate("", &main), Unresolved, "a let: {one}");
+    }
+}
+
+#[test]
+fn what_a_macro_is_given_and_what_it_calls_is_not_lost() {
+    let more = "#[macro_export]\nmacro_rules! open_it { ($g:expr) => { $g.open(1) } }\n\
+                #[macro_export]\nmacro_rules! odd { ($g:ident $($a:expr),*) => { { let g = $g; g.open($($a),*) } } }\n\
+                #[macro_export]\nmacro_rules! by { ($g:ident $m:ident) => { { let v = $g; $g.$m(1) } } }\n";
+    for (name, main, want) in [
+        (
+            "under another name",
+            "use app::open_it as go;\nfn main() { let g = any_gate(); go!(g); }",
+            Reached,
+        ),
+        (
+            "under a name of a library's macro",
+            "use std::open_it;\nfn main() { let g = any_gate(); open_it!(g); }",
+            NotReached,
+        ),
+        (
+            "a method by its path",
+            "fn main() { outside::map! { => Gate::open } }",
+            Unresolved,
+        ),
+        (
+            "a method with type arguments",
+            "fn main() { outside::map! { => any_gate().open::<u8>(1) } }",
+            Unresolved,
+        ),
+        (
+            "arguments that cannot be counted",
+            "fn main() { let g = any_gate(); odd!(g; 1); }",
+            Unresolved,
+        ),
+        (
+            "the method's name",
+            "fn main() { let g = any_gate(); by!(g, open); }",
+            Unresolved,
+        ),
+        (
+            "the method's name, written out",
+            "fn main() { let g = any_gate(); by!(g open); }",
+            Reached,
+        ),
+        ("a raw name", "fn main() { any_gate().r#open(2); }", Reached),
+    ] {
+        assert_eq!(gate(more, main), want, "{name}");
+    }
+}
+
+#[test]
+fn what_the_walk_cannot_follow_says_so() {
+    let two = "pub trait Op { fn open(&self, u: u64) -> bool; }\npub struct D(pub Gate);\nimpl Op for D { fn open(&self, u: u64) -> bool { true } }\n\
+               impl std::ops::Deref for D { type Target = Gate; fn deref(&self) -> &Gate { &self.0 } }\n";
+    let kind = "pub trait K { type T; fn t(&self) -> Self::T; }\n";
+    let dynamic = "pub trait Go { fn go(&self); }\nimpl dyn Go { pub fn all(&self) { any_gate().open(1); } }\n";
+    for (name, more, main) in [
+        (
+            "a trait that may not be in scope, before Deref",
+            two,
+            "fn main() { D(any_gate()).open(1); }",
+        ),
+        (
+            "a bound that gives an associated type",
+            kind,
+            "fn go<X: K<T = Gate>>(x: X) { x.t().open(1); }\nfn main() { go(todo!()); }",
+        ),
+        (
+            "an impl for `dyn`",
+            dynamic,
+            "fn go(d: &dyn Go) { d.all(); }\nfn main() { go(todo!()); }",
+        ),
+        (
+            "a labeled block",
+            "",
+            "fn main() { let g = 'a: { if true { break 'a any_gate(); } todo!() }; g.open(1); }",
+        ),
+    ] {
+        assert_eq!(gate(more, main), Unresolved, "{name}");
+    }
+    let sized = "pub trait Sized2 { const N: bool = any_gate().open(3); }\n";
+    assert_eq!(gate(sized, "fn main() {}"), Reached);
+}
+
+#[test]
+fn what_stands_beside_code_of_another_build_is_read() {
+    // The gated part goes with its comments and attributes, and nothing after it does.
+    let planted = "#[cfg(feature = \"mut-z\")]";
+    for gated in [
+        "/// A doc.\n#[inline]\nGATE\n/// Another.\npub fn f(a: u64, b: u64) {}",
+        "verus! { GATE\nproof fn f(a: u64, b: u64) { let x = seq![1, 2]; } }",
+        "verus! { /// A doc.\nGATE\npub(crate) broadcast proof fn f(a: u64, b: u64) {} }",
+        "GATE\nconst A: [u64; 2] = [1, 2];",
+        "GATE\nimpl Shop { fn a(&self) {} fn b(&self) {} }",
+        "pub enum E { A, /// A doc.\nGATE\nB { x: u64, y: u64 } }",
+        "macro_rules! m { () => { GATE\nproof fn f(a: u64, b: u64) {} } }\nm!();",
+    ] {
+        let text = gated.replace("GATE", planted);
+        let go = "pub fn go() { any_gate().open(5); }";
+        for more in [format!("{text}\n{go}\n"), format!("{go}\n{text}\n")] {
+            assert_eq!(gate(&more, "fn main() { go(); }"), Reached, "{more}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_a_finding() {
+    let files = [
+        ("app/Cargo.toml", MANIFEST),
+        ("app/src/lib.rs", LIB),
+        (
+            "app/src/main.rs",
+            "mod bad;\nfn main() { app::any_gate().open(5); }\n",
+        ),
+        (
+            "app/src/bad.rs",
+            "pub fn go() { let = app::any_gate().open(5); }\n",
+        ),
+    ];
+    let d = check_snippet("planted_controls_reached", "", &files).unwrap();
+    let says = |d: &verus_lint_ast::Diagnostic| {
+        d.file.as_deref() == Some("app/src/bad.rs")
+            && d.message.starts_with("not read, so no call in it counts")
+    };
+    assert!(d.iter().any(says), "{d:#?}");
+}

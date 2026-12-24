@@ -183,8 +183,10 @@ pub struct Names<'a> {
     mode: FnMode,
     /// Test code counts: its functions, and what only tests depend on.
     tests: bool,
-    /// Per file, the lines of the `use` items that are not in the build asked about.
-    hidden: HashMap<&'a str, HashSet<u32>>,
+    /// Per file, its parts that are not in the build asked about.
+    hidden: Hidden<'a>,
+    /// Names of methods whose type is not known.
+    unowned: HashSet<&'a str>,
     /// Per crate, the crates outside the workspace that its code can name. `None`: not asked for, and a path that starts with
     /// a name nothing explains is taken to start in one.
     outside: Option<Vec<HashSet<String>>>,
@@ -274,6 +276,12 @@ fn homes<'a>(ctx: &WorkspaceCtx<'a>) -> HashMap<&'a str, String> {
     }
     out
 }
+
+/// A part of a file: from a line and column up to another, that one left out.
+pub type Span = ((u32, u32), (u32, u32));
+
+/// Parts of files, by the file's path; each file's in order.
+pub type Hidden<'a> = HashMap<&'a str, Vec<Span>>;
 
 /// A file's inline modules: first line, last line, name.
 type Inline<'a> = Vec<(u32, u32, &'a str)>;
@@ -598,9 +606,9 @@ impl<'a> Names<'a> {
         Self::of_mode(ctx, FnMode::Exec, false)
     }
 
-    /// As [`Self::new`], without the `use` items at the lines `hidden` lists for a file. A path starts outside the workspace only
+    /// As [`Self::new`], without what is declared in the parts `hidden` lists for a file. A path starts outside the workspace only
     /// when its first name is a library's or a crate its manifest depends on.
-    pub fn without(ctx: &WorkspaceCtx<'a>, hidden: HashMap<&'a str, HashSet<u32>>) -> Self {
+    pub fn without(ctx: &WorkspaceCtx<'a>, hidden: Hidden<'a>) -> Self {
         Self::index(ctx, FnMode::Exec, false, hidden, true)
     }
 
@@ -613,7 +621,7 @@ impl<'a> Names<'a> {
         ctx: &WorkspaceCtx<'a>,
         mode: FnMode,
         tests: bool,
-        hidden: HashMap<&'a str, HashSet<u32>>,
+        hidden: Hidden<'a>,
         strict: bool,
     ) -> Self {
         let deps = dep_names(ctx, tests);
@@ -636,6 +644,7 @@ impl<'a> Names<'a> {
             tests,
             hidden,
             homes: homes(ctx),
+            unowned: HashSet::new(),
             outside: strict.then(|| outside_crates(ctx)),
             gated: (ctx.ws)
                 .gated_module_files(&|_, m| !m.cfg_features.is_empty())
@@ -714,6 +723,9 @@ impl<'a> Names<'a> {
                 .insert(name.to_string());
         }
         for t in &f.types {
+            if !self.there(f, t.line, t.col) {
+                continue;
+            }
             let module = at(t.line);
             let k = self.types.len();
             let name_at = f.token_index((t.line, t.col));
@@ -760,7 +772,8 @@ impl<'a> Names<'a> {
             if matches!(
                 s.kind,
                 crate::parse::SiteKind::Const | crate::parse::SiteKind::Static
-            ) && let Some(tree) = site_type(f, s)
+            ) && self.there(f, s.line, s.col)
+                && let Some(tree) = site_type(f, s)
             {
                 let module = at(s.line);
                 let k = self.consts.len();
@@ -779,13 +792,8 @@ impl<'a> Names<'a> {
     /// The `use` items of one file; `at`: the module of a line.
     fn imports(&mut self, f: &'a ParsedFile, at: &impl Fn(u32) -> ModId) {
         let renamed: HashSet<(u32, u32)> = f.use_renames.iter().map(|r| (r.line, r.col)).collect();
-        let hidden = self
-            .hidden
-            .get(f.path.as_str())
-            .cloned()
-            .unwrap_or_default();
         for u in &f.use_paths {
-            if renamed.contains(&(u.line, u.col)) || hidden.contains(&u.line) {
+            if renamed.contains(&(u.line, u.col)) || !self.there(f, u.line, u.col) {
                 continue;
             }
             let m = self.modules.entry(at(u.line)).or_default();
@@ -797,7 +805,10 @@ impl<'a> Names<'a> {
             let name = path.rsplit("::").next().unwrap_or(path);
             m.uses.entry(name).or_default().push(path.to_string());
         }
-        for r in f.use_renames.iter().filter(|r| !hidden.contains(&r.line)) {
+        for r in &f.use_renames {
+            if !self.there(f, r.line, r.col) {
+                continue;
+            }
             let m = self.modules.entry(at(r.line)).or_default();
             let mut path = r.path.clone();
             if r.name != "self" {
@@ -970,6 +981,9 @@ impl<'a> Names<'a> {
             .iter()
             .filter(|g| g.mode == mode && (tests || !f.is_test_line(g.line)))
         {
+            if !self.there(f, info.line, info.col) {
+                continue;
+            }
             let module = (c, module_at(base, inline, info.line));
             let nested = nested(f, info);
             let of_type = info.impl_self.as_deref().filter(|_| !nested).and_then(|t| {
@@ -990,6 +1004,9 @@ impl<'a> Names<'a> {
             let sig = &f.tokens[f.token_index((info.line, info.col))..];
             let method = takes_self(sig);
             let vis = visibility(f, info, &module.1);
+            if method && of_type.is_none() && of_trait.is_none() {
+                self.unowned.insert(&info.name);
+            }
             let k = self.fns.len();
             if let Some(t) = of_type {
                 self.of_type.entry((t, &info.name)).or_default().push(k);
@@ -1039,6 +1056,9 @@ impl<'a> Names<'a> {
         inline: &[(u32, u32, &'a str)],
     ) {
         for i in f.trait_impls.iter().filter(|i| !f.is_test_line(i.line)) {
+            if !self.there(f, i.line, i.col) {
+                continue;
+            }
             let module = (c, module_at(base, inline, i.line));
             let (ty, ext) = i
                 .self_type
@@ -1145,6 +1165,23 @@ impl<'a> Names<'a> {
             || (f.file.feature_spans.iter()).any(|(a, b, _)| *a <= line && line <= *b)
             || f.file.attrs.iter().any(|a| a.inner && a.path == "cfg")
             || self.gated.contains(&f.file.path)
+    }
+
+    /// Is this place of `f` in the build asked about?
+    pub fn there(&self, f: &ParsedFile, line: u32, col: u32) -> bool {
+        let at = (line, col);
+        let spans = self.hidden.get(f.path.as_str());
+        !spans.is_some_and(|s| s.iter().any(|&(from, to)| from <= at && at < to))
+    }
+
+    /// Does a path start outside the workspace only when a manifest says so ([`Self::without`])?
+    pub const fn strict(&self) -> bool {
+        self.outside.is_some()
+    }
+
+    /// Is there a method `name` whose `impl` is for something the lint has no name of (`impl dyn Tr`, a type a macro makes)?
+    pub fn unowned(&self, name: &str) -> bool {
+        self.unowned.contains(name)
     }
 
     /// May code in `module` name function `k`?

@@ -50,6 +50,12 @@ pub struct Walk<'n, 'a> {
     pub needs: &'n Needs<'a>,
     /// The file.
     pub file: &'a ParsedFile,
+    /// Its text, without what is not in the build asked about.
+    pub source: &'n str,
+    /// A part of it that could not be read.
+    pub failed: Option<String>,
+    /// Reading what a macro is given: a word may be the name of a method.
+    pub loose: bool,
     /// Verus compiles its crate.
     pub verified: bool,
     /// `verus!` bodies may hold code Verus does not check.
@@ -70,6 +76,23 @@ pub struct Walk<'n, 'a> {
     pub caller: String,
     /// What was found.
     pub out: Vec<Place>,
+}
+
+/// How a call that is not settled is written.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// `f(..)`, or `x.f(..)` with `dot`: `n` arguments, when they can be counted.
+    Call { n: Option<usize>, dot: bool },
+    /// `T::f` that is not called, or a word that may name a method.
+    Path,
+    /// `f` that is not called.
+    Word,
+}
+
+/// The name of `id`, without its `r#`.
+fn plain_name(id: &proc_macro2::Ident) -> String {
+    let name = id.to_string();
+    name.strip_prefix("r#").unwrap_or(&name).to_string()
 }
 
 /// Macros of the standard library that take expressions: they bind no name they are given.
@@ -172,7 +195,7 @@ fn peel(ty: &Ty) -> Ty {
     t.clone()
 }
 
-impl<'n, 'a> Walk<'n, 'a> {
+impl<'n> Walk<'n, '_> {
     /// The source with the inside of every function body blank that holds none of `uses`, and that of every `verus!`
     /// body when Verus checks all of it; each other character stays at its place.
     fn needed_source(&self) -> String {
@@ -189,9 +212,9 @@ impl<'n, 'a> Walk<'n, 'a> {
         blank.sort_unstable();
         let mut blank = blank.into_iter();
         let mut next = blank.next();
-        let mut out = String::with_capacity(f.source.len());
+        let mut out = String::with_capacity(self.source.len());
         let (mut line, mut col) = (1u32, 1u32);
-        for c in f.source.chars() {
+        for c in self.source.chars() {
             // Spans nest and never cross, outer ones first: one that ends here or before is done.
             while next.is_some_and(|(_, close)| close <= (line, col)) {
                 next = blank.next();
@@ -226,7 +249,7 @@ impl<'n, 'a> Walk<'n, 'a> {
                 external: false,
             },
         );
-        Ok(())
+        self.failed.take().map_or(Ok(()), Err)
     }
 
     fn items(&mut self, items: &[Item], cx: Ctx) {
@@ -251,6 +274,12 @@ impl<'n, 'a> Walk<'n, 'a> {
                 self.env.self_ty = Ty::Bound(me.into_iter().collect(), me.is_none());
                 self.generics(&t.generics);
                 for it in &t.items {
+                    if let verus_syn::TraitItem::Const(c) = it
+                        && let Some((_, e)) = &c.default
+                        && self.every.is_some()
+                    {
+                        self.expr(e, None);
+                    }
                     if let verus_syn::TraitItem::Fn(f) = it {
                         self.function(
                             &f.attrs,
@@ -286,17 +315,7 @@ impl<'n, 'a> Walk<'n, 'a> {
                     .last()
                     .is_some_and(|s| s.ident == "verus") =>
             {
-                if self.inside
-                    && let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.mac.tokens.clone())
-                {
-                    self.items(
-                        &f.items,
-                        Ctx {
-                            in_verus: true,
-                            ..cx
-                        },
-                    );
-                }
+                self.verus_body(&m.mac.tokens, cx);
             }
             Item::Macro(m) if self.every.is_some() && !tests_only(&m.attrs) => {
                 // The definition of a macro runs nothing: each call of it is written out.
@@ -333,6 +352,24 @@ impl<'n, 'a> Walk<'n, 'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The items of a `verus!` body, when they may be asked for.
+    fn verus_body(&mut self, tokens: &TokenStream, cx: Ctx) {
+        let read = self
+            .inside
+            .then(|| verus_syn::parse2::<verus_syn::File>(tokens.clone()));
+        match read {
+            Some(Ok(f)) => self.items(
+                &f.items,
+                Ctx {
+                    in_verus: true,
+                    ..cx
+                },
+            ),
+            Some(Err(e)) => self.failed = Some(e.to_string()),
+            None => {}
         }
     }
 
@@ -506,7 +543,18 @@ impl<'n, 'a> Walk<'n, 'a> {
             last = match s {
                 Stmt::Local(l) if l.ghost.is_some() || tests_only(&l.attrs) => Ty::Unknown,
                 Stmt::Local(l) => {
+                    let gated =
+                        self.every.is_some() && l.attrs.iter().any(|a| a.path().is_ident("cfg"));
+                    let before = gated.then(|| self.locals.last().cloned()).flatten();
                     self.a_let(l);
+                    // Two `let`s of one name for two builds: which one there is is not known.
+                    if let (Some(before), Some(now)) = (before, self.locals.last_mut()) {
+                        for (name, ty) in before {
+                            if now.get(&name).is_some_and(|t| *t != ty) {
+                                now.insert(name, Ty::Unknown);
+                            }
+                        }
+                    }
                     Ty::Tuple(Vec::new())
                 }
                 Stmt::Item(i) => {
@@ -674,6 +722,7 @@ impl<'n, 'a> Walk<'n, 'a> {
                 .fields
                 .iter()
                 .enumerate()
+                .filter(|(_, f)| self.names.there(item.file, f.line, f.col))
                 .map(|(i, f)| {
                     (
                         f.name.clone().unwrap_or_else(|| i.to_string()),
@@ -687,6 +736,7 @@ impl<'n, 'a> Walk<'n, 'a> {
             .type_sites
             .iter()
             .filter(|s| s.kind == crate::parse::SiteKind::Field && s.owner == owner)
+            .filter(|s| self.names.there(item.file, s.line, s.col))
             .map(|s| {
                 let ty = super::names::site_type(item.file, s)
                     .map_or(Ty::Unknown, |t| read(self.names, &env, &t));
@@ -714,12 +764,16 @@ impl<'n, 'a> Walk<'n, 'a> {
                 }
                 Ty::Of(k, a) => {
                     let item = &self.names.types[*k];
-                    let hit = item.def.fields.iter().enumerate().find(|(i, f)| {
-                        f.name
-                            .as_deref()
-                            .map_or_else(|| i.to_string() == name, |n| n == name)
+                    let mut hits = item.def.fields.iter().enumerate().filter(|(i, f)| {
+                        self.names.there(item.file, f.line, f.col)
+                            && f.name
+                                .as_deref()
+                                .map_or_else(|| i.to_string() == name, |n| n == name)
                     });
-                    if let Some((_, f)) = hit {
+                    if let Some((_, f)) = hits.next() {
+                        if self.every.is_some() && hits.next().is_some() {
+                            return Ty::Unknown; // one for each of two builds
+                        }
                         let env = Env {
                             module: item.module.clone(),
                             self_ty: t.clone(),
@@ -760,7 +814,11 @@ impl<'n, 'a> Walk<'n, 'a> {
                 self.read(&c.ty)
             }
             Expr::Lit(l) => literal(&l.lit),
-            Expr::Block(b) => self.block(&b.block, expect),
+            Expr::Block(b) => {
+                let t = self.block(&b.block, expect);
+                // `break 'a x` may give another type than the end of the block, where that one is not known.
+                if b.label.is_some() { Ty::Unknown } else { t }
+            }
             Expr::Unsafe(b) => self.block(&b.block, expect),
             Expr::Const(b) => self.block(&b.block, expect),
             Expr::Async(b) => {
@@ -1016,7 +1074,9 @@ impl<'n, 'a> Walk<'n, 'a> {
                     .last()
                     .map(|s| s.ident.to_string())
                     .unwrap_or_default();
-                self.record_open(at, &name, None, why, true);
+                let alone = p.qself.is_none() && p.path.segments.len() == 1;
+                let shape = if alone { Shape::Word } else { Shape::Path };
+                self.record_open(at, &name, shape, why, true);
                 Ty::Unknown
             }
         }
@@ -1028,12 +1088,12 @@ impl<'n, 'a> Walk<'n, 'a> {
         let Some(last) = segs.last() else {
             return Found::Open("an empty path".into());
         };
-        let name = last.ident.to_string();
+        let name = plain_name(&last.ident);
         let first_arg = || args.and_then(|a| a.first()).cloned().unwrap_or(Ty::Unknown);
         if let Some(q) = &p.qself {
             return self.qualified(q, segs, &name, args);
         }
-        let idents: Vec<String> = segs.iter().map(|s| s.ident.to_string()).collect();
+        let idents: Vec<String> = segs.iter().map(|s| plain_name(&s.ident)).collect();
         if idents.len() >= 2 {
             let base = if idents[0] == "Self" {
                 Some(self.env.self_ty.clone())
@@ -1059,6 +1119,15 @@ impl<'n, 'a> Walk<'n, 'a> {
             .collect();
         if !fns.is_empty() {
             return Found::Fns(fns, Ty::Unknown);
+        }
+        let types = defs
+            .iter()
+            .filter(|d| matches!(d, Def::Type(_) | Def::OfType(..)));
+        if self.every.is_some() && types.count() > 1 {
+            return Found::Open(format!(
+                "`{}` is declared more than once",
+                idents.join("::")
+            ));
         }
         let generics = |s: &verus_syn::PathSegment| {
             written(&s.arguments)
@@ -1230,6 +1299,22 @@ impl<'n, 'a> Walk<'n, 'a> {
                     return self.blanket(name, &on);
                 }
                 Ty::Of(k, _) => {
+                    let own = |i: usize| self.names.fns[i].info.impl_trait.is_none();
+                    let mine = self.names.of_type.get(&(*k, name));
+                    let derefs = self.names.assoc.contains_key(&(*k, "Target".to_string()));
+                    if self.every.is_some()
+                        && derefs
+                        && !mine.is_some_and(|f| f.iter().any(|&i| own(i)))
+                    {
+                        let with = self.names.traits_with.get(name).into_iter().flatten();
+                        if with.copied().any(|t| self.names.impls[t].types.contains(k)) {
+                            // The trait's counts only where the trait is in scope.
+                            return Found::Open(
+                                "the receiver derefs, and a trait of its type has this method"
+                                    .into(),
+                            );
+                        }
+                    }
                     if let Some(f) = self.names.of_type.get(&(*k, name)) {
                         // An inherent function goes before a trait's.
                         let own: Vec<usize> = f
@@ -1318,6 +1403,8 @@ impl<'n, 'a> Walk<'n, 'a> {
             let mut with = with.copied();
             return if with.any(|t| self.names.impls[t].blanket || self.blind.contains(&t)) {
                 Found::Open("a trait with this method has an impl for a type parameter, or one that a macro writes".into())
+            } else if self.names.unowned(name) {
+                Found::Open("a method of this name is of a type the rule has no name of".into())
             } else {
                 Found::Outside(on.clone())
             };
@@ -1337,6 +1424,10 @@ impl<'n, 'a> Walk<'n, 'a> {
             return Ty::Unknown;
         };
         let f = &self.names.fns[k];
+        let output = |k: usize| &self.names.fns[k].info.output;
+        if self.every.is_some() && fns.iter().any(|&j| output(j) != output(k)) {
+            return Ty::Unknown;
+        }
         let Some(tree) = &f.info.output_tree else {
             return Ty::Tuple(Vec::new());
         };
@@ -1417,8 +1508,11 @@ impl<'n, 'a> Walk<'n, 'a> {
             Found::Open(why) => {
                 self.record_open(
                     at,
-                    &last.ident.to_string(),
-                    Some((args.len(), false)),
+                    &plain_name(&last.ident),
+                    Shape::Call {
+                        n: Some(args.len()),
+                        dot: false,
+                    },
                     why,
                     false,
                 );
@@ -1429,7 +1523,7 @@ impl<'n, 'a> Walk<'n, 'a> {
 
     fn method_call(&mut self, m: &verus_syn::ExprMethodCall, expect: Option<&Ty>) -> Ty {
         let on = self.expr(&m.receiver, None);
-        let name = m.method.to_string();
+        let name = plain_name(&m.method);
         let found = self.reach(&on, &name);
         let std_on = match &found {
             // An iterator of the workspace has the standard methods.
@@ -1482,7 +1576,11 @@ impl<'n, 'a> Walk<'n, 'a> {
                 self.returns(&fns, &on, &args, fish.as_deref())
             }
             Found::Open(why) => {
-                self.record_open(at, &name, Some((m.args.len(), true)), why, false);
+                let shape = Shape::Call {
+                    n: Some(m.args.len()),
+                    dot: true,
+                };
+                self.record_open(at, &name, shape, why, false);
                 Ty::Unknown
             }
             Found::Outside(_) => {
@@ -1659,7 +1757,7 @@ impl<'n, 'a> Walk<'n, 'a> {
     }
 
     /// The macros of the workspace that `m` may call: none by the path of a library, whatever its name.
-    fn ours(&self, m: &verus_syn::Macro) -> Vec<&'n Macro<'a>> {
+    fn ours(&self, m: &verus_syn::Macro) -> Vec<&'n Macro> {
         let (Some(all), Some(name)) = (self.every, m.path.segments.last()) else {
             return Vec::new();
         };
@@ -1668,6 +1766,12 @@ impl<'n, 'a> Walk<'n, 'a> {
         let here = m.path.segments.len() == 1 || ["crate", "self", "super"].contains(&&*first);
         if !here && !self.names.names_crate(c, &first) {
             return Vec::new();
+        }
+        if m.path.segments.len() == 1 {
+            let of = self.names.path(&self.env.module, &first);
+            if of.iter().any(|d| matches!(d, Def::Ext(_))) {
+                return Vec::new(); // `use tokio::select;`
+            }
         }
         all.named(&name.ident.to_string(), c)
     }
@@ -1701,9 +1805,12 @@ impl<'n, 'a> Walk<'n, 'a> {
             .into_iter()
             .filter_map(|d| d.text.parse().ok())
             .collect();
-        for b in bodies.iter().chain([&m.tokens]) {
+        for b in &bodies {
             self.tokens(b);
         }
+        let loose = std::mem::replace(&mut self.loose, true);
+        self.tokens(&m.tokens);
+        self.loose = loose;
         self.inside_macro = before;
     }
 
@@ -1711,24 +1818,30 @@ impl<'n, 'a> Walk<'n, 'a> {
     /// name is one the rule cannot settle.
     fn tokens(&mut self, ts: &TokenStream) {
         let trees: Vec<TokenTree> = ts.clone().into_iter().collect();
+        let punct = |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+        let args = |t: Option<&TokenTree>| match t {
+            Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis => {
+                Some(g.stream())
+            }
+            _ => None,
+        };
+        let mut skip = None;
         for (i, t) in trees.iter().enumerate() {
             let back = |n: usize| i.checked_sub(n).and_then(|j| trees.get(j));
-            let punct = |t: Option<&TokenTree>, c: &str| matches!(t, Some(TokenTree::Punct(p)) if c.contains(p.as_char()));
-            if self.every.is_some()
-                && let TokenTree::Ident(id) = t
-                && !matches!(trees.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
-                && !punct(trees.get(i + 1), "!:")
-                && !punct(back(1), "$.")
-                && !matches!(back(1), Some(TokenTree::Ident(k)) if k == "fn")
-            {
-                // A function may be passed on by its name alone.
-                let why = "it is in a macro the rule cannot read".to_string();
-                self.record_open(pos(id.span()), &id.to_string(), None, why, true);
+            let next = |n: usize| trees.get(i + n);
+            if let TokenTree::Group(g) = t {
+                if skip != Some(i) {
+                    self.tokens(&g.stream());
+                }
+                continue;
+            }
+            let TokenTree::Ident(id) = t else { continue };
+            if matches!(back(1), Some(TokenTree::Ident(k)) if k == "fn") {
+                continue;
             }
             if self.every.is_some()
-                && let TokenTree::Ident(id) = t
-                && punct(trees.get(i + 1), "!")
-                && let Some(TokenTree::Group(g)) = trees.get(i + 2)
+                && punct(next(1), '!')
+                && let Some(TokenTree::Group(g)) = next(2)
                 && let Ok(path) =
                     verus_syn::parse2::<verus_syn::Path>(TokenTree::Ident(id.clone()).into())
             {
@@ -1739,21 +1852,31 @@ impl<'n, 'a> Walk<'n, 'a> {
                     tokens: g.stream(),
                 };
                 if self.value_of_macro(&call, None).is_some() {
+                    skip = Some(i + 2);
                     continue;
                 }
             }
-            let TokenTree::Group(g) = t else { continue };
-            if g.delimiter() == proc_macro2::Delimiter::Parenthesis
-                && let Some(TokenTree::Ident(id)) = back(1)
-                && !matches!(back(2), Some(TokenTree::Ident(k)) if k == "fn")
-            {
-                let dot = matches!(back(2), Some(TokenTree::Punct(p)) if p.as_char() == '.');
+            let dot = punct(back(1), '.');
+            let path = punct(back(1), ':') && punct(back(2), ':');
+            let shape = if let Some(args) = args(next(1)) {
                 let list = verus_syn::punctuated::Punctuated::<Expr, verus_syn::Token![,]>::parse_terminated;
-                let shape = list.parse2(g.stream()).ok().map(|a| (a.len(), dot));
-                let why = "it is in a macro the rule cannot read".to_string();
-                self.record_open(pos(id.span()), &id.to_string(), shape, why, false);
-            }
-            self.tokens(&g.stream());
+                let n = list.parse2(args).ok().map(|a| a.len());
+                Shape::Call { n, dot }
+            } else if self.every.is_none() || punct(back(1), '$') {
+                continue;
+            } else if punct(next(1), ':') && punct(next(2), ':') && punct(next(3), '<') {
+                Shape::Call { n: None, dot } // `f::<T>(..)`
+            } else if punct(next(1), ':') || punct(next(1), '!') || dot {
+                continue; // a part of a path, a label, a macro, a field
+            } else if path || self.loose {
+                Shape::Path
+            } else {
+                // A function may be passed on by its name alone.
+                Shape::Word
+            };
+            let value = !matches!(shape, Shape::Call { .. });
+            let why = "it is in a macro the rule cannot read".to_string();
+            self.record_open(pos(id.span()), &plain_name(id), shape, why, value);
         }
     }
 
@@ -1866,43 +1989,28 @@ impl<'n, 'a> Walk<'n, 'a> {
 
     /// A call that is not settled: a finding when a function with a `requires` that this code can name fits it.
     /// `shape`: the number of arguments, and whether it is a method call.
-    fn record_open(
-        &mut self,
-        at: (u32, u32),
-        name: &str,
-        shape: Option<(usize, bool)>,
-        why: String,
-        value: bool,
-    ) {
+    fn record_open(&mut self, at: (u32, u32), name: &str, shape: Shape, why: String, value: bool) {
         let fits = |&f: &usize| {
             let item = &self.names.fns[f];
-            // A name alone is a free function.
-            let free = shape.is_some() || (item.of_type.is_none() && item.of_trait.is_none());
-            let seen = self.names.visible(f, &self.env.module);
-            let shape_fits = shape.is_none_or(|(n, dot)| {
-                if dot {
-                    item.method && item.arity == n + 1
-                } else {
-                    item.arity == n
+            let shape_fits = match shape {
+                Shape::Call { n, dot: true } => {
+                    item.method && n.is_none_or(|n| item.arity == n + 1)
                 }
-            });
-            shape_fits && seen && (free || self.every.is_none())
+                Shape::Call { n, dot: false } => n.is_none_or(|n| item.arity == n),
+                Shape::Path => true,
+                Shape::Word => {
+                    self.every.is_none() || (item.of_type.is_none() && item.of_trait.is_none())
+                }
+            };
+            shape_fits && self.names.visible(f, &self.env.module)
         };
-        let fns: Vec<usize> = self
-            .needs
-            .named(name)
-            .iter()
-            .copied()
+        let mut fns: Vec<usize> = (self.needs.named(name).iter().copied())
             .filter(fits)
             .collect();
         if self.every.is_some() {
-            let mut out: Vec<usize> = fns
-                .iter()
-                .flat_map(|&k| self.runs(k, &Ty::Unknown))
-                .collect();
-            out.sort_unstable();
-            out.dedup();
-            return self.record(at, &out, Some(why), value);
+            fns = (fns.iter().flat_map(|&k| self.runs(k, &Ty::Unknown))).collect();
+            fns.sort_unstable();
+            fns.dedup();
         }
         self.record(at, &fns, Some(why), value);
     }

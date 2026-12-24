@@ -3,7 +3,8 @@
 
 use super::Needs;
 use super::expand::{Macros, between};
-use super::names::Names;
+pub use super::names::Span;
+use super::names::{Hidden, Names};
 use super::types::{Env, Ty};
 use super::walk::{Place, Walk};
 use crate::parse::{FnMode, ParsedFile, TokKind, type_tree};
@@ -27,17 +28,19 @@ pub struct Calls<'a> {
 impl<'a> Calls<'a> {
     /// Settle the calls of every file of the workspace.
     ///
-    /// `hidden`: per file, the lines of the `use` items that are not in the build asked about.
-    pub fn new(ctx: &WorkspaceCtx<'a>, hidden: HashMap<&'a str, HashSet<u32>>) -> Self {
+    /// `hidden`: per file, its parts that are not in the build asked about.
+    pub fn new(ctx: &WorkspaceCtx<'a>, hidden: Hidden<'a>) -> Self {
+        // The text of each file that has such parts, without them; every other character stays at its place.
+        let texts = Texts::new(&ctx.ws.files, &hidden);
         let mut names = Names::without(ctx, hidden);
-        let macros = Macros::new(&ctx.ws.files, |c| ctx.crates()[c].name.clone());
-        let blind = enter_written(ctx, &mut names, &macros);
+        let macros = Macros::new(&ctx.ws.files, |c| ctx.crates()[c].name.clone(), &texts);
+        let blind = enter_written(ctx, &mut names, &macros, &texts);
         let needs = Needs::every(&names);
         let mut spoken: HashSet<&str> = needs.by_name.keys().copied().collect();
+        spoken.extend(macros.names());
         // A rename of a rename: until nothing is added.
         let renames = || ctx.ws.files.iter().flat_map(|f| &f.use_renames);
         while renames().any(|r| spoken.contains(r.name.as_str()) && spoken.insert(&r.rename)) {}
-        spoken.extend(macros.names());
         let read: Vec<(&'a str, Result<Vec<Place>, String>)> = ctx
             .ws
             .files
@@ -46,7 +49,7 @@ impl<'a> Calls<'a> {
             .filter_map(|f| {
                 Some((
                     f.path.as_str(),
-                    walk(f, &names, &needs, &spoken, (&macros, &blind))?,
+                    walk((f, texts.of(f)), &names, &needs, &spoken, (&macros, &blind))?,
                 ))
             })
             .collect();
@@ -73,12 +76,56 @@ impl<'a> Calls<'a> {
     }
 }
 
+/// The text of each file, without its parts that are not in the build asked about: every other character stays at its place.
+pub struct Texts<'a>(HashMap<&'a str, String>);
+
+impl<'a> Texts<'a> {
+    fn new(files: &'a [ParsedFile], hidden: &Hidden<'_>) -> Self {
+        let of = |f: &'a ParsedFile| {
+            let spans = hidden.get(f.path.as_str())?;
+            Some((f.path.as_str(), without(&f.source, spans)))
+        };
+        Self(files.par_iter().filter_map(of).collect())
+    }
+
+    /// That of `f`.
+    pub fn of<'t>(&'t self, f: &'t ParsedFile) -> &'t str {
+        self.0.get(f.path.as_str()).unwrap_or(&f.source)
+    }
+}
+
+/// `source` with its parts `spans` blank.
+fn without(source: &str, spans: &[Span]) -> String {
+    let (mut line, mut col) = (1u32, 1u32);
+    let mut open = spans.iter().peekable();
+    let mut until = (0, 0);
+    source
+        .chars()
+        .map(|c| {
+            let at = (line, col);
+            while let Some(&&(from, to)) = open.peek()
+                && from <= at
+            {
+                until = until.max(to);
+                open.next();
+            }
+            if c == '\n' {
+                (line, col) = (line + 1, 1);
+            } else if c != '\u{feff}' || at != (1, 1) {
+                col += 1;
+            }
+            if at < until && c != '\n' { ' ' } else { c }
+        })
+        .collect()
+}
+
 /// Enter the impls that the macros called among items write. Gives the traits of which there may be more: those that the text
 /// of a macro may implement whose call cannot be written out.
 fn enter_written<'a>(
     ctx: &WorkspaceCtx<'a>,
     names: &mut Names<'a>,
     macros: &Macros<'a>,
+    texts: &Texts<'_>,
 ) -> HashSet<usize> {
     let mut blind = HashSet::new();
     for f in ctx.ws.files.iter().filter(|f| !f.is_test_file) {
@@ -95,6 +142,7 @@ fn enter_written<'a>(
             if !called
                 || !macros.has(&toks[k].text)
                 || f.is_test_line(toks[k].line)
+                || !names.there(f, toks[k].line, toks[k].col)
                 || bodies.get(inside).is_some_and(|&(open, _)| open < at)
             {
                 continue;
@@ -104,7 +152,9 @@ fn enter_written<'a>(
             };
             let module = names.module_of(f);
             let of = macros.named(&toks[k].text, module.0);
-            let input = between(f, &toks[k + 2], &toks[close]).parse().ok();
+            let input = between(texts.of(f), &toks[k + 2], &toks[close])
+                .parse()
+                .ok();
             let written = match (&of[..], input) {
                 ([m], Some(input)) => m.expand(module.0, &input),
                 _ => None,
@@ -141,7 +191,7 @@ fn enter_written<'a>(
 
 /// The calls of one file; `None` when it names no function of the workspace.
 fn walk<'a>(
-    file: &'a ParsedFile,
+    (file, source): (&'a ParsedFile, &str),
     names: &Names<'a>,
     needs: &Needs<'a>,
     spoken: &HashSet<&str>,
@@ -167,6 +217,9 @@ fn walk<'a>(
         names,
         needs,
         file,
+        source,
+        failed: None,
+        loose: false,
         verified: false,
         inside: true,
         uses,

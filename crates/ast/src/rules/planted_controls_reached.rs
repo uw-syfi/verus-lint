@@ -46,14 +46,16 @@
 //! `serialize_with`, `skip_serializing_if`; each word of one names every function so called).
 //!
 //! **What a call means** is settled by the walk of rule `unchecked_requires` (its `calls.rs`), never by the bare name:
-//! * a path through imports, renames, globs, re-exports, aliases and crates, in the shipped build's `use` items;
+//! * a path through imports, renames, globs, re-exports, aliases and crates;
 //! * `x.f(..)` by the type of `x`, as far as it is written: parameters, `self`, fields, `let`s, patterns, the return
 //!   types of the workspace's functions, a table of standard methods, smart pointers and `Deref`. On a type outside the
 //!   workspace (`AtomicU64::load`) it is no function of ours;
 //! * on a type parameter, `impl Trait` or `dyn Trait`: that method of every impl of the trait;
 //! * a macro of the workspace is written out at each call, and what it writes is walked there. Its text alone runs nothing.
 //!
-//! A word that is no call and no value (a field, a label, a type) names no function.
+//! Code that a shipped build does not have is taken out of the text first, a macro's too, so neither an import nor a `let`,
+//! field or alias of another build says what a name means. Of two under a feature that a shipped build may have or not,
+//! neither counts. A word that is no call and no value (a field, a label, a type) names no function.
 //!
 //! **Unresolved.** Where the text does not settle a call, it counts for no function, and the finding of a function that
 //! only such calls lead to says so ("is not known to run"), with the call and the reason: the receiver's type is not
@@ -71,8 +73,10 @@
 //!
 //! What runs and may be refused as never run, without a word that a call is unresolved: a call whose name is not in the
 //! source (`paste!`, a file brought in by `include!`, from `OUT_DIR` or not); a `const fn` called in a type
-//! (`[u8; size()]`); one on a shipped line that a test- or planted-gated item shares (the parser's item
-//! spans are whole lines; rustfmt puts no two items on a line). List such a check in `roots` or `allow`.
+//! (`[u8; size()]`, `Of<{ size() }>`) or for an enum's discriminant; a call through a trait that is declared and
+//! implemented inside a function's body; one on a shipped line that a test- or planted-gated item shares (the parser's
+//! item spans are whole lines; rustfmt puts no two items on a line). List such a check in `roots` or `allow`. A file
+//! whose calls cannot be read is a finding of its own.
 //!
 //! **Rule `proof_reachable`** shares the graph, not the settling: ghost code has no such walk. There a mention is an
 //! identifier token, resolved by how it is written, erring toward reached:
@@ -116,7 +120,7 @@ use crate::rules::forbid_type_pattern::name_matches;
 use crate::rules::no_feature_cfg_in_verus::{match_delim, match_open, split_commas, verus_bodies};
 use crate::rules::paired_cfg::is_name;
 use crate::rules::premise_intro;
-use crate::rules::unchecked_requires::calls::Calls;
+use crate::rules::unchecked_requires::calls::{Calls, Span};
 use crate::workspace::{WorkspaceCtx, globset, listed};
 use anyhow::{Result, bail};
 use globset::GlobSet;
@@ -700,6 +704,26 @@ fn item_head(toks: &[Tok], mut at: usize) -> Option<(usize, bool, bool)> {
         }
     }
     Some((at, visibility, modifiers))
+}
+
+/// The `fn` of the function that starts at `at`, past its attributes and modifiers; `None`: something else starts there.
+fn fn_after(toks: &[Tok], mut at: usize) -> Option<usize> {
+    loop {
+        let t = toks.get(at)?;
+        let group = |k: usize| match_delim(toks, k).map(|c| c + 1);
+        at = if t.is_ident("fn") {
+            return Some(at);
+        } else if t.is_punct("#") {
+            group(at + 1)?
+        } else if t.kind == TokKind::Ident && MODIFIERS.contains(&ident(t)) {
+            let open = toks.get(at + 1).is_some_and(|n| n.is_punct("("));
+            if open { group(at + 1)? } else { at + 1 }
+        } else if t.kind == TokKind::Literal {
+            at + 1 // `extern "C"`
+        } else {
+            return None;
+        };
+    }
 }
 
 /// The last token of the item, statement, match arm or element an outer attribute at `from` (past
@@ -1459,28 +1483,85 @@ impl Rule {
         out
     }
 
-    /// What the calls of a shipped build mean.
-    fn calls<'a>(&self, ctx: &WorkspaceCtx<'a>) -> Calls<'a> {
+    /// What the calls of a shipped build mean; a file they cannot be read from is a finding.
+    fn calls<'a>(
+        &self,
+        ctx: &WorkspaceCtx<'a>,
+        pre: &Pre<'a>,
+        out: &mut Vec<Diagnostic>,
+    ) -> Calls<'a> {
         let hidden = (ctx.ws.files.par_iter())
-            .map(|f| (f.path.as_str(), self.hidden_uses(ctx, f)))
-            .filter(|(_, lines)| !lines.is_empty())
+            .map(|f| (f.path.as_str(), self.hidden(ctx, pre, f)))
+            .filter(|(_, spans)| !spans.is_empty())
             .collect();
-        Calls::new(ctx, hidden)
+        let calls = Calls::new(ctx, hidden);
+        for (file, e) in &calls.unread {
+            let says = format!("not read, so no call in it counts: {e}");
+            out.push(Diagnostic::at(file, 1, 1, says));
+        }
+        calls
     }
 
-    /// The lines of the `use` items of `file` that a shipped build does not have.
-    fn hidden_uses(&self, ctx: &WorkspaceCtx<'_>, file: &ParsedFile) -> HashSet<u32> {
+    /// The parts of `file` that a shipped build does not have, the text of its macros included: from the token
+    /// before each, so that its doc comments go too, to the one after it.
+    fn hidden(&self, ctx: &WorkspaceCtx<'_>, pre: &Pre<'_>, file: &ParsedFile) -> Vec<Span> {
         let krate = ctx.crate_of(file).map(|c| c.name.as_str());
         let test_feature = |x: &str| listed(&ctx.ws.test_features, krate, x) || self.is_dev(x);
-        let lines = self.line_gates(file, file.is_test_file, &test_feature);
-        let nodes = self.file_nodes(file, file.is_test_file, &test_feature);
-        let spans = self.key_spans(file, &nodes, &test_feature);
-        let uses = file.use_paths.iter().map(|u| u.line);
-        uses.chain(file.use_renames.iter().map(|r| r.line))
-            .filter(|&l| {
-                lines.at(l) != Gate::Shipped || spans.iter().any(|&(a, b)| a <= l && l <= b)
-            })
-            .collect()
+        let toks = &file.tokens;
+        let at = |k: usize| (toks.get(k)).map_or((u32::MAX, 0), |t| (t.line, t.col));
+        // The end of the token before `k`; one over several lines is left with what follows it.
+        let after = |k: usize| match k.checked_sub(1).map(|p| &toks[p]) {
+            Some(p) if !p.text.contains('\n') => {
+                let len = u32::try_from(p.text.chars().count()).unwrap_or(0);
+                (p.line, p.col + len)
+            }
+            Some(_) => at(k),
+            None => (0, 0),
+        };
+        if pre.gated_files.contains_key(file.path.as_str()) {
+            return vec![((0, 0), at(toks.len()))];
+        }
+        let nodes = self.file_nodes(file, false, &test_feature);
+        let mut out: Vec<Span> = (nodes.iter())
+            .filter(|n| n.planted || n.test)
+            .map(|n| (after(n.head), at(n.end + 1)))
+            .collect();
+        let of_fn = |k: usize| nodes.iter().any(|n| n.head <= k && k < n.start);
+        for hash in (0..toks.len()).filter(|&k| toks[k].is_punct("#") && !of_fn(k)) {
+            let Some(attr) = self.attr(toks, hash, &test_feature) else {
+                continue;
+            };
+            if attr.cfg.is_none_or(|v| Value::gate(v) == Gate::Shipped) {
+                continue;
+            }
+            let (first, last) = if attr.inner {
+                enclosing_group(toks, hash).unwrap_or((0, toks.len()))
+            } else {
+                // Back over the attributes before this one.
+                let mut first = hash;
+                while first > 0
+                    && toks[first - 1].is_punct("]")
+                    && let Some(open) = match_open(toks, first - 1)
+                    && open > 0
+                    && toks[open - 1].is_punct("#")
+                {
+                    first = open - 1;
+                }
+                let end = match fn_after(toks, attr.end + 1) {
+                    Some(at) => {
+                        let ends = |k: &usize| toks[*k].is_punct("{") || toks[*k].is_punct(";");
+                        (at..toks.len())
+                            .find(ends)
+                            .and_then(|k| match_delim(toks, k).or(Some(k)))
+                    }
+                    None => item_end(toks, attr.end + 1),
+                };
+                (first, end.unwrap_or(toks.len()))
+            };
+            out.push((after(first), at(last + 1)));
+        }
+        out.sort_unstable();
+        out
     }
 
     /// One file's nodes, mentions and facts.
@@ -2437,7 +2518,7 @@ impl AstRule for Rule {
             }
         };
         let pre = self.prepass(ctx);
-        let calls = (self.mode == Mode::Planted).then(|| self.calls(ctx));
+        let calls = (self.mode == Mode::Planted).then(|| self.calls(ctx, &pre, out));
         let mut graph = ctx
             .ws
             .files

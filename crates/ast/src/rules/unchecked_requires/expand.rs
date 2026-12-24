@@ -4,6 +4,7 @@
 //! (`$x:ty`) is read by the parser. A macro that needs more is not written out ([`Macro::expand`] gives `None`), nor is one
 //! whose own names could be taken for those of its arguments: the compiler keeps the two apart, the text does not.
 
+use super::calls::Texts;
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::rules::no_feature_cfg_in_verus::match_delim;
 use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
@@ -11,18 +12,22 @@ use std::collections::{HashMap, HashSet};
 use verus_syn::parse::{Parse, ParseStream, Parser};
 
 /// One `macro_rules!`.
-pub struct Macro<'a> {
+pub struct Macro {
     /// The crate that defines it, and that crate's name as a path writes it.
     pub crate_index: usize,
     /// See `crate_index`.
     pub crate_name: String,
     /// The text between its outer braces.
-    pub text: &'a str,
+    pub text: String,
 }
 
 /// The `macro_rules!` of the workspace's shipped code, by name.
 #[derive(Default)]
-pub struct Macros<'a>(HashMap<&'a str, Vec<Macro<'a>>>);
+pub struct Macros<'a> {
+    by_name: HashMap<&'a str, Vec<Macro>>,
+    /// The other names that a `use .. as` gives them.
+    renames: HashMap<&'a str, &'a str>,
+}
 
 /// What a fragment or a repetition of a rule took.
 #[derive(Clone)]
@@ -48,26 +53,26 @@ fn group(t: Option<&TokenTree>, d: Delimiter) -> Option<&Group> {
     }
 }
 
-/// The text between tokens `open` and `close` of `f`.
-pub fn between<'a>(f: &'a ParsedFile, open: &Tok, close: &Tok) -> &'a str {
+/// The text between tokens `open` and `close` of `source`.
+pub fn between<'s>(source: &'s str, open: &Tok, close: &Tok) -> &'s str {
     let at = |t: &Tok| -> usize {
         let mut from = 0;
         for _ in 1..t.line {
-            from += f.source[from..].find('\n').map_or(0, |n| n + 1);
+            from += source[from..].find('\n').map_or(0, |n| n + 1);
         }
         let col = t.col as usize - 1;
-        from + f.source[from..]
+        from + source[from..]
             .char_indices()
             .nth(col)
-            .map_or(f.source.len() - from, |(i, _)| i)
+            .map_or(source.len() - from, |(i, _)| i)
     };
-    f.source.get(at(open) + 1..at(close)).unwrap_or("")
+    source.get(at(open) + 1..at(close)).unwrap_or("")
 }
 
 impl<'a> Macros<'a> {
-    /// Every `macro_rules!` of `files` outside test code; `name` gives a crate's name.
-    pub fn new(files: &'a [ParsedFile], name: impl Fn(usize) -> String) -> Self {
-        let mut out: HashMap<&'a str, Vec<Macro<'a>>> = HashMap::new();
+    /// Every `macro_rules!` of `files` outside test code; `name` gives a crate's name, `texts` the files' text.
+    pub fn new(files: &'a [ParsedFile], name: impl Fn(usize) -> String, texts: &Texts<'_>) -> Self {
+        let mut out: HashMap<&'a str, Vec<Macro>> = HashMap::new();
         for f in files.iter().filter(|f| !f.is_test_file) {
             let Some(crate_index) = f.crate_index else {
                 continue;
@@ -83,27 +88,46 @@ impl<'a> Macros<'a> {
                     out.entry(&toks[k + 2].text).or_default().push(Macro {
                         crate_index,
                         crate_name: name(crate_index).replace('-', "_"),
-                        text: between(f, &toks[k + 3], &toks[close]),
+                        text: between(texts.of(f), &toks[k + 3], &toks[close]).to_string(),
                     });
                 }
             }
         }
-        Self(out)
+        let mut renames: HashMap<&'a str, &'a str> = HashMap::new();
+        let mut more = true;
+        while more {
+            more = false;
+            for r in files.iter().flat_map(|f| &f.use_renames) {
+                let known =
+                    out.contains_key(r.name.as_str()) || renames.contains_key(r.name.as_str());
+                if known && !out.contains_key(r.rename.as_str()) {
+                    more |= renames.insert(&r.rename, &r.name).is_none();
+                }
+            }
+        }
+        Self {
+            by_name: out,
+            renames,
+        }
     }
 
     /// Their names.
     pub fn names(&self) -> impl Iterator<Item = &'a str> {
-        self.0.keys().copied()
+        self.by_name.keys().chain(self.renames.keys()).copied()
     }
 
     /// Is one of them called `name`?
     pub fn has(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.by_name.contains_key(name) || self.renames.contains_key(name)
     }
 
     /// The macros called `name` that code of crate `c` may mean: its own before those of others.
-    pub fn named(&self, name: &str, c: usize) -> Vec<&Macro<'a>> {
-        let all = self.0.get(name).map_or(&[][..], Vec::as_slice);
+    pub fn named(&self, name: &str, c: usize) -> Vec<&Macro> {
+        let mut name = name;
+        for _ in 0..8 {
+            name = self.renames.get(name).copied().unwrap_or(name);
+        }
+        let all = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
         let own: Vec<_> = all.iter().filter(|m| m.crate_index == c).collect();
         if own.is_empty() {
             all.iter().collect()
@@ -113,7 +137,7 @@ impl<'a> Macros<'a> {
     }
 }
 
-impl Macro<'_> {
+impl Macro {
     /// May it write an impl of the trait `name`? By the words after an `impl` in its text: the name, or a parameter.
     pub fn implements(&self, name: &str) -> bool {
         self.text.split("impl").skip(1).any(|rest| {

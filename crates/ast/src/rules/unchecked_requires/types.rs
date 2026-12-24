@@ -261,7 +261,7 @@ pub fn projected(names: &Names<'_>, base: &Ty, name: &str) -> Ty {
             };
             read(names, &env, tree)
         }
-        Ty::Bound(traits, _) => {
+        Ty::Bound(traits, unread) => {
             let mut found = Vec::new();
             for &t in &with_supers(names, traits) {
                 let Some(bounds) = names.traits[t].assoc.get(name) else {
@@ -277,7 +277,7 @@ pub fn projected(names: &Names<'_>, base: &Ty, name: &str) -> Ty {
                         }
                     }
                 }
-                return Ty::Bound(found, open);
+                return Ty::Bound(found, open || *unread);
             }
             Ty::Unknown
         }
@@ -361,6 +361,8 @@ fn bound(names: &Names<'_>, env: &Env, bounds: &str, kids: &[Ty]) -> Ty {
     let (mut traits, mut open) = (Vec::new(), false);
     for b in top_level(bounds) {
         one_bound(names, &env.module, b, &mut traits, &mut open);
+        // `Tr<T = X>`: what is said of `T` is not kept.
+        open |= names.strict() && b.contains('=');
     }
     Ty::Bound(traits, open)
 }
@@ -419,7 +421,12 @@ pub fn parameter(names: &Names<'_>, env: &Env, bounds: &[(String, Vec<TypeTree>)
 }
 
 fn named(names: &Names<'_>, env: &Env, path: &str, ident: &str, args: &[Ty], depth: usize) -> Ty {
-    for d in names.path(&env.module, path) {
+    let defs = names.path(&env.module, path);
+    // Declared twice, for two builds: which one is not known.
+    if names.strict() && defs.iter().filter(|d| matches!(d, Def::Type(_))).count() > 1 {
+        return Ty::Unknown;
+    }
+    for d in defs {
         match d {
             Def::Type(k) => return of_type(names, k, args.to_vec(), depth),
             Def::Ext(n) => return Ty::Ext(n, args.to_vec()),
