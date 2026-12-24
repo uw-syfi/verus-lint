@@ -377,3 +377,23 @@ fn a_name_in_an_inline_module_or_through_self_is_found() {
     let mine = "verus! {\npub struct Q;\nimpl Q {\n    fn need_it(x: u64)\n        requires x > 1,\n    { }\n}\n}\nimpl Q { fn go() { Self::need_it(1); } }\n";
     assert_eq!(hits(&run(&[("a/src/lib.rs", mine)])), ["a/src/lib.rs:9"]);
 }
+
+#[test]
+fn a_line_and_column_stay_right_after_a_verus_body() {
+    let src = "verus! { fn é() { let _s = \"é\"; } }  fn f() { lib_a::need(1); }\nverus! {\nfn b() { }\n} /* é */ fn g() { lib_a::need(2); }\n";
+    let p = [("a/Cargo.toml", VERIFIED.replace("NAME", "lib-a"))];
+    let b = format!(
+        "{}[dependencies]\nlib-a = {{ path = \"../a\" }}\n",
+        VERIFIED.replace("NAME", "lib-b")
+    );
+    let files = [
+        ("a/Cargo.toml", p[0].1.as_str()),
+        ("b/Cargo.toml", b.as_str()),
+        ("a/src/lib.rs", LIB),
+        ("a/src/inner.rs", INNER),
+        ("b/src/lib.rs", src),
+    ];
+    let found = check_snippet("unchecked_requires", "", &files).expect("the rule runs");
+    let at: Vec<(u32, u32)> = found.iter().map(|d| (d.line, d.col)).collect();
+    assert_eq!(at, [(1, 55), (4, 28)], "{found:?}");
+}

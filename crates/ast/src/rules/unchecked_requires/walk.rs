@@ -7,6 +7,7 @@ use super::types::{
     projected, read, std_returns, with_supers,
 };
 use crate::parse::{ParsedFile, type_tree};
+use crate::rules::no_feature_cfg_in_verus::verus_bodies;
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::HashMap;
@@ -118,6 +119,33 @@ fn written(a: &PathArguments) -> Vec<&Type> {
     }
 }
 
+/// The source with the inside of every `verus!` body blank, each other character at its place.
+fn without_verus(f: &ParsedFile) -> String {
+    let at = |t: &crate::parse::Tok| (t.line, t.col);
+    let bodies = verus_bodies(&f.tokens).into_iter();
+    let mut bodies = bodies
+        .map(|(open, close)| (at(&f.tokens[open]), at(&f.tokens[close])))
+        .peekable();
+    let mut out = String::with_capacity(f.source.len());
+    let (mut line, mut col) = (1u32, 1u32);
+    for c in f.source.chars() {
+        while bodies
+            .peek()
+            .is_some_and(|&(_, close)| close <= (line, col))
+        {
+            bodies.next();
+        }
+        let blank = bodies.peek().is_some_and(|&(open, _)| open < (line, col));
+        out.push(if blank && c != '\n' { ' ' } else { c });
+        if c == '\n' {
+            (line, col) = (line + 1, 1);
+        } else if c != '\u{feff}' || !(line == 1 && col == 1) {
+            col += 1;
+        }
+    }
+    out
+}
+
 /// What a smart pointer holds, through as many as there are.
 fn peel(ty: &Ty) -> Ty {
     let mut t = ty;
@@ -133,12 +161,13 @@ fn peel(ty: &Ty) -> Ty {
 impl Walk<'_, '_> {
     /// Walk the whole file.
     pub fn file(&mut self) -> Result<(), String> {
-        let src = self
-            .file
-            .source
-            .strip_prefix('\u{feff}')
-            .unwrap_or(&self.file.source);
-        let f = verus_syn::parse_file(src).map_err(|e| e.to_string())?;
+        let text = if self.inside {
+            self.file.source.clone()
+        } else {
+            without_verus(self.file)
+        };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let f = verus_syn::parse_file(text).map_err(|e| e.to_string())?;
         self.items(
             &f.items,
             Ctx {
