@@ -319,24 +319,104 @@ fn a_constant_and_a_nested_plain_function_are_judged() {
     );
 }
 
-#[test]
-fn callers_verified_leaves_out_crates_verus_does_not_compile() {
+/// `level file: message` of the instance `keys` over one call from each of `a` (verified), `p` (plain) and `s` (plain).
+fn by_class(classes: &str, keys: &str) -> Vec<String> {
+    let a = VERIFIED.replace("NAME", "lib-a");
+    let dep = |n: &str| {
+        format!("[package]\nname = \"{n}\"\n[dependencies]\nlib-a = {{ path = \"../a\" }}\n")
+    };
+    let (p, q) = (dep("plain"), dep("shell"));
+    let lib = format!("{LIB}fn f() {{ need(3); }}\n");
     let call = "fn f() { lib_a::need(3); }\n";
     let files = [
-        ("a/src/lib.rs", LIB),
+        ("a/Cargo.toml", a.as_str()),
+        ("p/Cargo.toml", p.as_str()),
+        ("s/Cargo.toml", q.as_str()),
+        ("a/src/lib.rs", lib.as_str()),
         ("a/src/inner.rs", INNER),
-        ("b/src/lib.rs", call),
-        ("p/src/main.rs", call),
+        ("p/src/lib.rs", call),
+        ("s/src/lib.rs", call),
+        ("classes.toml", classes),
     ];
-    assert_eq!(
-        hits(&run_with("", &files)),
-        ["b/src/lib.rs:1", "p/src/main.rs:1"]
+    let found = check_snippet("unchecked_requires", keys, &files).expect("the rule runs");
+    let show = |d: crate::Diagnostic| {
+        format!(
+            "{} {}: {}",
+            d.level.word(),
+            d.file.unwrap_or_default(),
+            d.message
+        )
+    };
+    found.into_iter().map(show).collect()
+}
+
+const CLASSES: &str = "[ast.rules.crate-classes]\nkind = \"crate_classes\"\nlevel = \"note\"\nproposer = [\"p\"]\nshell = [\"s\"]\n";
+
+#[test]
+fn only_the_listed_classes_are_refused_and_the_others_stay_counted() {
+    let levels = |found: &[String], file: &str| -> Vec<String> {
+        let of = found
+            .iter()
+            .filter(|m| m.contains(&format!(" {file}/src/lib.rs: ")));
+        of.filter_map(|m| m.split(' ').next().map(str::to_string))
+            .collect()
+    };
+    let found = by_class(
+        CLASSES,
+        "classes = \"classes.toml\"\ncallers = [\"verified\", \"proposer\"]",
     );
-    assert_eq!(
-        hits(&run_with("callers = \"verified\"", &files)),
-        ["b/src/lib.rs:1"]
-    );
-    assert!(check_snippet("unchecked_requires", "callers = \"some\"", &[]).is_err());
+    assert_eq!(levels(&found, "a"), ["error"], "{found:?}");
+    assert_eq!(levels(&found, "p"), ["error"], "{found:?}");
+    assert_eq!(levels(&found, "s"), ["note"], "{found:?}");
+    let row = "note : calls Verus does not check, by the class of the calling crate: verified 1, proposer 1, trusted 0, \
+        shell 1; judged: verified, proposer, the others are notes";
+    assert!(found.iter().any(|m| m == row), "{found:?}");
+    // Without `callers` every call has the instance's level.
+    let found = by_class(CLASSES, "classes = \"classes.toml\"");
+    assert_eq!(levels(&found, "s"), ["error"], "{found:?}");
+}
+
+#[test]
+fn a_crate_with_no_single_class_and_a_missing_class_file_are_judged() {
+    let keys = "classes = \"classes.toml\"\ncallers = [\"verified\"]";
+    for classes in [
+        CLASSES.replace("shell = [\"s\"]", ""),
+        CLASSES.replace("shell = [\"s\"]", "shell = [\"s\"]\ntrusted = [\"s\"]"),
+    ] {
+        let found = by_class(&classes, keys);
+        assert!(
+            found.iter().any(|m| m.starts_with("error s/src/lib.rs")),
+            "{found:?}"
+        );
+        assert!(found.iter().any(|m| m.contains("no class 1")), "{found:?}");
+    }
+    for (classes, file) in [("", "classes.toml"), (CLASSES, "gone.toml")] {
+        let found = by_class(
+            classes,
+            &format!("classes = \"{file}\"\ncallers = [\"verified\"]"),
+        );
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("no class is known, so every call is judged")),
+            "{found:?}"
+        );
+        assert_eq!(
+            found.iter().filter(|m| m.starts_with("error")).count(),
+            4,
+            "{found:?}"
+        );
+    }
+    for keys in [
+        "callers = [\"verified\"]",
+        "classes = \"c\"\ncallers = [\"some\"]",
+        "callers = \"verified\"",
+    ] {
+        assert!(
+            check_snippet("unchecked_requires", keys, &[]).is_err(),
+            "{keys}"
+        );
+    }
 }
 
 #[test]

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.80
+
+- `unchecked_requires`: `classes = "<file>"` names the config file with the `crate_classes` instance, and the rule prints
+  how many of these calls each class makes. `callers` is now a list of classes (it was `"all"` or `"verified"`): calls from
+  crates of the other classes stay at level `note`. A crate with no single class is judged.
+
 ## 0.8.79
 
 - New rule `rule_names`: every name another enabled instance uses resolves in the workspace, read the way that
