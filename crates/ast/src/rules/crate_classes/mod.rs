@@ -40,9 +40,9 @@
 //! crate, package or item, never a glob, and an entry that decides nothing is a finding, so the exceptions only shrink.
 //!
 //! These two words are all it looks for: that a crate is verified says no more here. Other rules judge the rest:
-//! `tcb_boundary` (`assume`, `admit`, `assume_specification`, `axiom fn`), `attributes` (`verifier::external`),
-//! `unread_mod` and `declared_reads` (`include!` and other files a build reads). No rule judges where a package comes from
-//! (a fork, `[patch]`).
+//! `tcb_boundary` (`assume`, `admit`, `assume_specification`, `axiom fn`, `verifier::external`), `unread_mod` and
+//! `declared_reads` (`include!` and other files a build reads). No rule judges where a package comes from (a fork,
+//! `[patch]`).
 //!
 //! ```toml
 //! [ast.rules.crate-classes]
