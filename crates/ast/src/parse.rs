@@ -785,6 +785,8 @@ pub struct ModDecl {
     pub cfg_paths: Vec<String>,
     /// A `path` attribute here or on an enclosing inline module that this parser cannot settle.
     pub path_unclear: bool,
+    /// In the arguments of a macro other than `verus!`, which may put it anywhere or nowhere.
+    pub in_macro: bool,
     /// The inline modules around it, outermost first, each with its `#[path]` (a directory).
     pub inline: Vec<(String, Option<String>)>,
     /// Lines of the module's own (outer) attributes.
@@ -2427,6 +2429,8 @@ struct Collector {
     /// Closures by the position of their opening `|`: the call they are a direct argument of
     /// (`Ok`) or the local they are bound to (`Err`), recorded before the closure is visited.
     closure_ctx: Vec<((u32, u32), Result<String, String>)>,
+    /// In the arguments of a macro other than `verus!`.
+    in_macro: bool,
     /// The inline modules around this place, outermost first, each with its `#[path]`.
     inline: Vec<(String, Option<String>)>,
     /// Some module of `inline` has a `path` attribute that depends on a `cfg` or is no string.
@@ -3132,6 +3136,7 @@ impl<'ast> Visit<'ast> for Collector {
             path_attr: path_attr(&i.attrs),
             cfg_paths,
             path_unclear: unclear || self.inline_unclear,
+            in_macro: self.in_macro,
             inline: self.inline.clone(),
             attr_lines: i.attrs.iter().map(|a| pos(a.pound_token.span).0).collect(),
             line,
@@ -3626,7 +3631,9 @@ impl<'ast> Visit<'ast> for Collector {
             && !f.items.is_empty()
         {
             // An item macro whose body is items (`cfg_if! { .. }`-style): read the items in place.
+            let was = std::mem::replace(&mut self.in_macro, true);
             self.visit_file(&f);
+            self.in_macro = was;
         } else {
             // An expression macro (`vec![..]`, `assert_eq!(..)`): its arguments may build values.
             let mut facts = MacroFacts::default();

@@ -124,7 +124,7 @@ impl<'a> Walk<'a, '_> {
                 continue;
             }
             let f = &ws.files[i];
-            for m in f.mods.iter().filter(|m| m.external) {
+            for m in f.mods.iter().filter(|m| m.external && !m.in_macro) {
                 for (g, place) in self.files_of(f, m, &place) {
                     todo.push((self.index[g.path.as_str()], place));
                 }

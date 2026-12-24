@@ -285,139 +285,144 @@ fn a_crate_root_that_was_not_read() {
     );
 }
 
+/// Files as (path, text).
+type Files = &'static [(&'static str, &'static str)];
+
+/// Each legal form: what it is, the files that use it, and the file it names.
+const FORMS: &[(&str, Files, &str)] = &[
+    (
+        "x.rs beside lib.rs",
+        &[("a/src/lib.rs", "mod x;")],
+        "a/src/x.rs",
+    ),
+    ("x/mod.rs", &[("a/src/lib.rs", "mod x;")], "a/src/x/mod.rs"),
+    (
+        "under x/ from x.rs",
+        &[("a/src/lib.rs", "mod x;"), ("a/src/x.rs", "mod y;")],
+        "a/src/x/y.rs",
+    ),
+    (
+        "beside x/mod.rs",
+        &[("a/src/lib.rs", "mod x;"), ("a/src/x/mod.rs", "mod y;")],
+        "a/src/x/y.rs",
+    ),
+    (
+        "a raw name",
+        &[("a/src/lib.rs", "mod r#type;")],
+        "a/src/type.rs",
+    ),
+    (
+        "inside verus!",
+        &[("a/src/lib.rs", "verus! { mod x; }")],
+        "a/src/x.rs",
+    ),
+    (
+        "in an inline module",
+        &[("a/src/lib.rs", "mod o { pub mod x; }")],
+        "a/src/o/x.rs",
+    ),
+    (
+        "in an inline module of x.rs",
+        &[
+            ("a/src/lib.rs", "mod x;"),
+            ("a/src/x.rs", "mod o { mod y; }"),
+        ],
+        "a/src/x/o/y.rs",
+    ),
+    (
+        "#[path] beside x.rs",
+        &[
+            ("a/src/lib.rs", "mod x;"),
+            ("a/src/x.rs", "#[path = \"x_tests.rs\"] mod tests;"),
+        ],
+        "a/src/x_tests.rs",
+    ),
+    (
+        "a mod in a #[path] file",
+        &[
+            ("a/src/lib.rs", "#[path = \"d/x.rs\"] mod x;"),
+            ("a/src/d/x.rs", "mod y;"),
+        ],
+        "a/src/d/y.rs",
+    ),
+    (
+        "#[path] on an inline module",
+        &[("a/src/lib.rs", "#[path = \"d\"] mod o { mod x; }")],
+        "a/src/d/x.rs",
+    ),
+    (
+        "#[path] into another member",
+        &[
+            ("a/src/lib.rs", "#[path = \"../../b/src/x.rs\"] mod x;"),
+            ("b/Cargo.toml", "[package]\nname = \"b\""),
+        ],
+        "b/src/x.rs",
+    ),
+    (
+        "a cfg-gated module",
+        &[(
+            "a/src/lib.rs",
+            "#[cfg(all(feature = \"f\", not(test)))] mod x;",
+        )],
+        "a/src/x.rs",
+    ),
+    (
+        "a path in one configuration",
+        &[
+            (
+                "a/src/lib.rs",
+                "#[cfg_attr(feature = \"f\", path = \"y.rs\")] mod x;",
+            ),
+            ("a/src/x.rs", ""),
+        ],
+        "a/src/y.rs",
+    ),
+    (
+        "beside a test's root file",
+        &[("a/src/lib.rs", ""), ("a/tests/t.rs", "mod support;")],
+        "a/tests/support/mod.rs",
+    ),
+    (
+        "beside a binary's root file",
+        &[("a/src/bin/t.rs", "mod x;")],
+        "a/src/bin/x.rs",
+    ),
+    (
+        "beside a root the manifest names",
+        &[
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\n[[bin]]\nname = \"t\"\npath = \"src/t.rs\"",
+            ),
+            ("a/src/t.rs", "mod x;"),
+        ],
+        "a/src/x.rs",
+    ),
+    (
+        "beside the build script",
+        &[
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nbuild = \"build/b.rs\"",
+            ),
+            ("a/build/b.rs", "mod x;"),
+        ],
+        "a/build/x.rs",
+    ),
+    (
+        "an inline module a macro names",
+        &[(
+            "a/src/lib.rs",
+            "macro_rules! m { ($n:ident) => { mod $n { pub fn f() {} } } }\nmod x;",
+        )],
+        "a/src/x.rs",
+    ),
+];
+
 /// Every form passes, and each file it names is read under the path the compiler uses: `markers` finds all of them.
 #[test]
 fn every_legal_form_passes_and_is_read() {
-    let forms: &[(&str, &[(&str, &str)], &str)] = &[
-        (
-            "x.rs beside lib.rs",
-            &[("a/src/lib.rs", "mod x;")],
-            "a/src/x.rs",
-        ),
-        ("x/mod.rs", &[("a/src/lib.rs", "mod x;")], "a/src/x/mod.rs"),
-        (
-            "under x/ from x.rs",
-            &[("a/src/lib.rs", "mod x;"), ("a/src/x.rs", "mod y;")],
-            "a/src/x/y.rs",
-        ),
-        (
-            "beside x/mod.rs",
-            &[("a/src/lib.rs", "mod x;"), ("a/src/x/mod.rs", "mod y;")],
-            "a/src/x/y.rs",
-        ),
-        (
-            "a raw name",
-            &[("a/src/lib.rs", "mod r#type;")],
-            "a/src/type.rs",
-        ),
-        (
-            "inside verus!",
-            &[("a/src/lib.rs", "verus! { mod x; }")],
-            "a/src/x.rs",
-        ),
-        (
-            "in an inline module",
-            &[("a/src/lib.rs", "mod o { pub mod x; }")],
-            "a/src/o/x.rs",
-        ),
-        (
-            "in an inline module of x.rs",
-            &[
-                ("a/src/lib.rs", "mod x;"),
-                ("a/src/x.rs", "mod o { mod y; }"),
-            ],
-            "a/src/x/o/y.rs",
-        ),
-        (
-            "#[path] beside x.rs",
-            &[
-                ("a/src/lib.rs", "mod x;"),
-                ("a/src/x.rs", "#[path = \"x_tests.rs\"] mod tests;"),
-            ],
-            "a/src/x_tests.rs",
-        ),
-        (
-            "a mod in a #[path] file",
-            &[
-                ("a/src/lib.rs", "#[path = \"d/x.rs\"] mod x;"),
-                ("a/src/d/x.rs", "mod y;"),
-            ],
-            "a/src/d/y.rs",
-        ),
-        (
-            "#[path] on an inline module",
-            &[("a/src/lib.rs", "#[path = \"d\"] mod o { mod x; }")],
-            "a/src/d/x.rs",
-        ),
-        (
-            "#[path] into another member",
-            &[
-                ("a/src/lib.rs", "#[path = \"../../b/src/x.rs\"] mod x;"),
-                ("b/Cargo.toml", "[package]\nname = \"b\""),
-            ],
-            "b/src/x.rs",
-        ),
-        (
-            "a cfg-gated module",
-            &[(
-                "a/src/lib.rs",
-                "#[cfg(all(feature = \"f\", not(test)))] mod x;",
-            )],
-            "a/src/x.rs",
-        ),
-        (
-            "a path in one configuration",
-            &[
-                (
-                    "a/src/lib.rs",
-                    "#[cfg_attr(feature = \"f\", path = \"y.rs\")] mod x;",
-                ),
-                ("a/src/x.rs", ""),
-            ],
-            "a/src/y.rs",
-        ),
-        (
-            "beside a test's root file",
-            &[("a/src/lib.rs", ""), ("a/tests/t.rs", "mod support;")],
-            "a/tests/support/mod.rs",
-        ),
-        (
-            "beside a binary's root file",
-            &[("a/src/bin/t.rs", "mod x;")],
-            "a/src/bin/x.rs",
-        ),
-        (
-            "beside a root the manifest names",
-            &[
-                (
-                    "a/Cargo.toml",
-                    "[package]\nname = \"a\"\n[[bin]]\nname = \"t\"\npath = \"src/t.rs\"",
-                ),
-                ("a/src/t.rs", "mod x;"),
-            ],
-            "a/src/x.rs",
-        ),
-        (
-            "beside the build script",
-            &[
-                (
-                    "a/Cargo.toml",
-                    "[package]\nname = \"a\"\nbuild = \"build/b.rs\"",
-                ),
-                ("a/build/b.rs", "mod x;"),
-            ],
-            "a/build/x.rs",
-        ),
-        (
-            "an inline module a macro names",
-            &[(
-                "a/src/lib.rs",
-                "macro_rules! m { ($n:ident) => { mod $n { pub fn f() {} } } }\nmod x;",
-            )],
-            "a/src/x.rs",
-        ),
-    ];
-    for (form, files, named) in forms {
+    for (form, files, named) in FORMS {
         let mut all = files.to_vec();
         all.push((named, TRUSTED));
         let got = findings(&all, &[]);

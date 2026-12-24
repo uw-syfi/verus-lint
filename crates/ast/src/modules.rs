@@ -137,18 +137,17 @@ impl Place {
     }
 }
 
-/// The `mod` keywords (line, column) of `f` that are no parsed declaration and open no braces: a macro holds
-/// them, so what they declare is known only once it is expanded.
+/// The `mod` keywords (line, column) of `f` that a macro other than `verus!` holds and that open no braces:
+/// where the module's file is, and whether there is one, is known only once the macro is expanded.
 #[must_use]
 pub fn in_macros(f: &ParsedFile) -> Vec<(u32, u32)> {
     let t = &f.tokens;
+    let plain = |line: u32, col: u32| {
+        let mut here = f.mods.iter().filter(|m| (m.line, m.col) == (line, col));
+        here.any(|m| !m.in_macro)
+    };
     (0..t.len())
-        .filter(|&i| t[i].text == "mod")
-        .filter(|&i| {
-            !f.mods
-                .iter()
-                .any(|m| (m.line, m.col) == (t[i].line, t[i].col))
-        })
+        .filter(|&i| t[i].text == "mod" && !plain(t[i].line, t[i].col))
         .filter(|&i| {
             // `mod name {` and `mod $name {` have their code here.
             let name = i + 1 + usize::from(t.get(i + 1).is_some_and(|x| x.text == "$"));
