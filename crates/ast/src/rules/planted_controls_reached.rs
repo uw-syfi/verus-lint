@@ -1193,7 +1193,8 @@ fn macro_names(files: &[ParsedFile]) -> (HashSet<&str>, HashSet<&str>) {
 }
 
 /// The last token of the function whose `fn` is at `from`, in a macro body: the `}` of its body, or its `;`. A brace
-/// group that an expression of its clauses goes on after (`requires match x { .. } == y`) is no body.
+/// group that an expression of its clauses goes on after (`requires match x { .. } == y`), or that the body follows
+/// (`ensures match x { .. } { .. }`), is no body.
 fn macro_fn_end(toks: &[Tok], from: usize) -> Option<usize> {
     let mut k = from + 1;
     while k < toks.len() {
@@ -1202,7 +1203,7 @@ fn macro_fn_end(toks: &[Tok], from: usize) -> Option<usize> {
                 let close = match_delim(toks, k)?;
                 let goes_on = toks.get(close + 1).is_some_and(|t| {
                     [
-                        ",", ".", "&", "|", "=", "+", "-", "*", "/", "<", ">", "?", ")",
+                        ",", ".", "&", "|", "=", "+", "-", "*", "/", "<", ">", "?", ")", "{",
                     ]
                     .iter()
                     .any(|p| t.is_punct(p))
@@ -4270,6 +4271,11 @@ mod tests {
         let none = Vec::<String>::new();
         // A brace group in a clause is not the body.
         let text = "macro_rules! glue { () => {\n    fn a(x: u64) -> bool\n        requires match x { 0 => true, _ => false } == true,\n    \
+                    { window_ok(x) }\n    fn b() { a(1); }\n} }\n";
+        assert_eq!(with_glue(text, "glue!();\nfn main() {}\n").len(), 1);
+        assert_eq!(with_glue(text, "glue!();\nfn main() { b(); }\n"), none);
+        // Nor is one right before the body.
+        let text = "macro_rules! glue { () => {\n    fn a(x: u64) -> bool\n        ensures match x { 0 => true, _ => false }\n    \
                     { window_ok(x) }\n    fn b() { a(1); }\n} }\n";
         assert_eq!(with_glue(text, "glue!();\nfn main() {}\n").len(), 1);
         assert_eq!(with_glue(text, "glue!();\nfn main() { b(); }\n"), none);
