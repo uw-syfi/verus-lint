@@ -33,7 +33,7 @@ fn run_with(instance: &str, files: &[(&str, &str)]) -> Vec<String> {
 fn hits(found: &[String]) -> Vec<&str> {
     found
         .iter()
-        .filter(|m| m.contains("whose requires nobody checks here"))
+        .filter(|m| m.contains("Verus does not check its requires here"))
         .map(|m| m.split(": ").next().unwrap_or(m))
         .collect()
 }
@@ -69,7 +69,7 @@ fn a_plain_caller_in_the_same_crate_is_refused() {
     );
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(
-        found[0].contains("`need` (a/src/lib.rs:5)") && found[0].ends_with("x < 10"),
+        found[0].contains("(declared at a/src/lib.rs:5") && found[0].ends_with("x < 10"),
         "{found:?}"
     );
 }
@@ -299,7 +299,7 @@ fn a_function_the_caller_cannot_name_is_no_candidate() {
     assert!(
         found
             .iter()
-            .any(|m| m.starts_with("a/src/lib.rs:9: not settled")),
+            .any(|m| m.starts_with("a/src/lib.rs:9: ") && m.contains("not settled")),
         "{found:?}"
     );
 }
@@ -411,7 +411,7 @@ fn an_import_the_rule_cannot_follow_is_reported() {
     assert!(
         found
             .iter()
-            .any(|m| m.starts_with("p/src/main.rs:3: not settled") && m.contains("`need`")),
+            .any(|m| m.starts_with("p/src/main.rs:3: ") && m.contains("not settled") && m.contains("`need`")),
         "{found:?}"
     );
     assert_eq!(found.len(), 2, "{found:?}");
@@ -432,4 +432,12 @@ fn only_the_function_that_holds_the_use_is_judged_and_nested_ones_are_found() {
         "{found:?}"
     );
     assert_eq!(found.len(), 2, "{found:?}");
+}
+
+#[test]
+fn the_message_starts_with_what_a_gate_compares() {
+    let found = plain("lib_a::need(3); let t = unseen!(); t.row(1);");
+    let head = "p/src/main.rs:2: p/src/main.rs::f";
+    assert!(found.iter().any(|m| m.starts_with(&format!("{head} calls `need`: "))), "{found:?}");
+    assert!(found.iter().any(|m| m.starts_with(&format!("{head} may call `Table::row`: "))), "{found:?}");
 }

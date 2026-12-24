@@ -24,6 +24,8 @@
 //!   and its form: a finding that says so and lists those functions. A last finding counts these. Writing the
 //!   receiver's type (`let x: T = ..`) settles one.
 //!
+//! A message starts with `<file>::[<Type>::]<fn> calls <function>: `, so a gate can compare two revisions by it.
+//!
 //! A function that is named without being called (passed on as a value) counts at the place that names it.
 //!
 //! **Not seen.** A call whose callee's name is not in the source (`paste!`, `include!`); a `requires` a crate outside
@@ -349,38 +351,31 @@ impl Rule {
         f: &ParsedFile,
         p: &Place,
     ) -> Diagnostic {
-        let one = |&k: &usize| {
-            let g = &names.fns[k];
-            format!("`{}` ({}:{})", g.label(names), g.file.path, g.info.line)
-        };
-        let verb = if p.value { "names" } else { "calls" };
-        #[allow(clippy::option_if_let_else, reason = "two messages")]
-        let message = match &p.open {
-            None => {
-                let k = p.fns[0];
-                let trusted = names.fns[k]
-                    .info
-                    .attrs
-                    .iter()
-                    .any(|a| a == "verifier::external_body");
-                format!(
-                    "`{}`, which Verus does not check, {verb} {}{}, whose requires nobody checks here: {}",
-                    p.caller,
-                    p.fns.iter().map(one).collect::<Vec<_>>().join(", "),
-                    if trusted {
-                        ", an external_body function"
-                    } else {
-                        ""
-                    },
-                    needs.of(names, k).unwrap_or_default()
-                )
+        // The part before the first `: ` names no line, so a gate can compare two revisions by it.
+        let mut labels: Vec<String> = Vec::new();
+        for &k in &p.fns {
+            let label = format!("`{}`", names.fns[k].label(names));
+            if !labels.contains(&label) {
+                labels.push(label);
             }
-            Some(why) => format!(
-                "not settled: `{}`, which Verus does not check, {verb} something that may be {}: {why}",
-                p.caller,
-                p.fns.iter().map(one).collect::<Vec<_>>().join(", ")
-            ),
+        }
+        let labels = labels.join(", ");
+        let at = |&k: &usize| {
+            let g = &names.fns[k];
+            let trusted = g.info.attrs.iter().any(|a| a == "verifier::external_body");
+            let trusted = if trusted { ", an external_body" } else { "" };
+            format!("{}:{}{trusted}", g.file.path, g.info.line)
         };
+        let at = p.fns.iter().map(at).collect::<Vec<_>>().join(", ");
+        let (does, may) = if p.value { ("names", "name") } else { ("calls", "call") };
+        let head = format!("{}::{}", f.path, p.caller);
+        let message = p.open.as_ref().map_or_else(
+            || {
+                let clause = needs.of(names, p.fns[0]).unwrap_or_default();
+                format!("{head} {does} {labels}: Verus does not check its requires here (declared at {at}): {clause}")
+            },
+            |why| format!("{head} may {may} {labels}: not settled, {why} (declared at {at})"),
+        );
         let help = self.0.help.clone().unwrap_or_else(|| match p.open {
             None => "check the condition inside `verus!` and return a refusal by name, so that this code calls a function without a requires".into(),
             Some(_) => "write the receiver's type (`let x: T = ..`) or a full path, so that the rule can tell which function this is".into(),
