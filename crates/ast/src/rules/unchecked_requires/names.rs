@@ -497,7 +497,9 @@ impl<'a> Names<'a> {
             let outer: Vec<_> = inline
                 .iter()
                 .copied()
-                .filter(|&(x, y, z)| (x, z) != (a, name) && x <= a && a <= y)
+                .filter(|&(first, last, other)| {
+                    (first < a || other != name) && first <= a && a <= last
+                })
                 .collect();
             let m = (c, module_at(base, &outer, a));
             self.modules

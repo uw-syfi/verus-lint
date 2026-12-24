@@ -52,7 +52,6 @@ use crate::rules::no_feature_cfg_in_verus::{match_delim, verus_bodies};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
 use names::Names;
-use proc_macro2::{TokenStream, TokenTree};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -176,6 +175,7 @@ impl<'a> Needs<'a> {
     }
 
     /// What function `k` requires: its own clause, or the one its trait declares.
+    #[must_use]
     pub fn of(&self, names: &Names<'_>, k: usize) -> Option<&str> {
         self.of[k].as_deref().or_else(|| {
             let f = &names.fns[k];
@@ -189,17 +189,17 @@ impl<'a> Needs<'a> {
     }
 
     /// The functions called `name` with a clause.
+    #[must_use]
     pub fn named(&self, name: &str) -> &[usize] {
         self.by_name.get(name).map_or(&[], Vec::as_slice)
     }
 
-    /// Does `ts`, code of crate `c`, hold the name of one it can name?
-    pub fn named_in(&self, c: usize, ts: &TokenStream) -> bool {
-        ts.clone().into_iter().any(|t| match t {
-            TokenTree::Ident(i) => self.spoken[c].contains(i.to_string().as_str()),
-            TokenTree::Group(g) => self.named_in(c, &g.stream()),
-            _ => false,
-        })
+    /// Do `toks`, code of crate `c`, hold the name of one it can name?
+    #[must_use]
+    pub fn named_in(&self, c: usize, toks: &[Tok]) -> bool {
+        let spoken = &self.spoken[c];
+        toks.iter()
+            .any(|t| t.kind == TokKind::Ident && spoken.contains(t.text.as_str()))
     }
 }
 
@@ -376,6 +376,7 @@ impl Rule {
             format!("`{}` ({}:{})", g.label(names), g.file.path, g.info.line)
         };
         let verb = if p.value { "names" } else { "calls" };
+        #[allow(clippy::option_if_let_else, reason = "two messages")]
         let message = match &p.open {
             None => {
                 let k = p.fns[0];
@@ -410,17 +411,35 @@ impl Rule {
     }
 }
 
+/// Standard types whose associated functions code calls by a bare path.
+const STD_TYPES: &[&str] = &[
+    "Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "Arc", "Mutex", "Box", "Rc",
+    "RefCell", "Command", "Instant", "PathBuf", "Path", "File",
+];
+
+/// Can `f` hold code inside `verus!` that Verus does not check? Its crate is not compiled by Verus, or an attribute says
+/// `external..` or reads a `cfg` that Verus sets.
+fn takes_code_from_verus(f: &ParsedFile, verified: bool) -> bool {
+    !verified
+        || f.attrs.iter().any(|a| {
+            let nested = || {
+                a.cfg_attr.iter().any(|n| {
+                    n.path.contains("external")
+                        || n.arg_idents.iter().any(|i| i.contains("external"))
+                })
+            };
+            a.path.starts_with("cfg") && (a.args.contains("verus_") || nested())
+                || a.path.starts_with("verifier")
+                    && (a.path.contains("external") || a.args.contains("external"))
+        })
+}
+
 /// Could unverified code of `f`, in crate `c`, name one of the functions with a clause? A cheap test on the tokens
 /// before the file is parsed again: a name in a form that can be a use of a function, outside `verus!` (anywhere, in a
 /// file with an attribute that may take code from Verus, or in a crate it does not compile).
 fn may_name(f: &ParsedFile, needs: &Needs<'_>, c: usize, verified: bool) -> bool {
     let toks = &f.tokens;
-    let everywhere = !verified
-        || f.attrs.iter().any(|a| {
-            a.path.starts_with("cfg") && a.args.contains("verus_")
-                || a.path.starts_with("verifier")
-                    && (a.path.contains("external") || a.args.contains("external"))
-        });
+    let everywhere = takes_code_from_verus(f, verified);
     let checked = if everywhere {
         Vec::new()
     } else {
@@ -449,7 +468,10 @@ fn may_name(f: &ParsedFile, needs: &Needs<'_>, c: usize, verified: bool) -> bool
                 Some(p) if p.is_punct(".") => toks
                     .get(i + 1)
                     .is_some_and(|n| n.is_punct("(") || n.is_punct(":")),
-                Some(p) if p.is_punct(":") && i >= 2 && toks[i - 2].is_punct(":") => true,
+                Some(p) if p.is_punct(":") && i >= 2 && toks[i - 2].is_punct(":") => {
+                    // `Vec::new`: the standard type's own.
+                    !(i >= 3 && STD_TYPES.contains(&toks[i - 3].text.as_str()))
+                }
                 _ => needs.free.contains(toks[i].text.as_str()),
             };
             if used && !f.is_test_line(toks[i].line) {
@@ -493,6 +515,7 @@ impl AstRule for Rule {
                     needs: &needs,
                     file: f,
                     verified: verified[c],
+                    inside: takes_code_from_verus(f, verified[c]),
                     env: Env {
                         module: Names::module_of(ctx, f),
                         self_ty: Ty::Unknown,

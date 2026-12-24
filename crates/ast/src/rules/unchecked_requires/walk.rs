@@ -48,6 +48,8 @@ pub struct Walk<'n, 'a> {
     pub file: &'a ParsedFile,
     /// Verus compiles its crate.
     pub verified: bool,
+    /// `verus!` bodies may hold code Verus does not check.
+    pub inside: bool,
     /// Where types are read.
     pub env: Env,
     /// Local names, innermost scope last.
@@ -205,7 +207,9 @@ impl Walk<'_, '_> {
                     .last()
                     .is_some_and(|s| s.ident == "verus") =>
             {
-                if let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.mac.tokens.clone()) {
+                if self.inside
+                    && let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.mac.tokens.clone())
+                {
                     self.items(
                         &f.items,
                         Ctx {
@@ -333,10 +337,9 @@ impl Walk<'_, '_> {
             return;
         }
         // Nothing in the body is named like a function with a requires: no call to settle.
-        if !self
-            .needs
-            .named_in(self.env.module.0, &body.to_token_stream())
-        {
+        let (open, close) = (body.brace_token.span.open(), body.brace_token.span.close());
+        let toks = self.file.tokens_between(pos(open), pos(close));
+        if !self.needs.named_in(self.env.module.0, toks) {
             return;
         }
         let env = self.env.clone();
@@ -527,8 +530,8 @@ impl Walk<'_, '_> {
     }
 
     /// Bind the elements of a tuple pattern, `..` standing for the ones left out.
-    fn bind_row<'p>(&mut self, pats: impl IntoIterator<Item = &'p Pat>, parts: &[Ty]) {
-        let pats: Vec<&Pat> = pats.into_iter().collect();
+    fn bind_row<'p>(&mut self, row: impl IntoIterator<Item = &'p Pat>, parts: &[Ty]) {
+        let pats: Vec<&Pat> = row.into_iter().collect();
         let rest = pats.iter().position(|p| matches!(p, Pat::Rest(_)));
         for (i, p) in pats.iter().enumerate() {
             let at = match rest {
@@ -638,7 +641,11 @@ impl Walk<'_, '_> {
     }
 
     /// An expression: records its calls and gives its type. `expect`: the type its place wants.
-    #[allow(clippy::too_many_lines, reason = "one arm per expression form")]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        reason = "one arm per expression form"
+    )]
     pub fn expr(&mut self, e: &Expr, expect: Option<&Ty>) -> Ty {
         match e {
             Expr::Paren(p) => self.expr(&p.expr, expect),
@@ -791,9 +798,8 @@ impl Walk<'_, '_> {
                 ) {
                     return Ty::ext("bool", Vec::new());
                 }
-                match (l, r) {
-                    (Ty::Ext(n, a), _) => Ty::Ext(n, a),
-                    (Ty::Unknown, Ty::Ext(n, a)) => Ty::Ext(n, a),
+                match if l == Ty::Unknown { r } else { l } {
+                    t @ Ty::Ext(..) => t,
                     _ => Ty::Unknown,
                 }
             }
