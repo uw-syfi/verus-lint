@@ -18,6 +18,11 @@
 - `forbid_path_in_external_body_ensures`: also judges `axiom fn` and `assume_specification`. Parser:
   `AssumeSpecInfo::ensures`.
 
+## 0.8.77
+
+- `crate_classes`: a fourth class, `shell` (globs of crate directories): plain Rust that runs outside what is claimed, so
+  `trusted` means only code taken on trust.
+
 ## 0.8.76
 
 - New rule `plain_exec_fns`: the executable functions of verified crates (`verify = true`) that Verus does not check (a
