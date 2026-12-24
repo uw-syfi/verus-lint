@@ -3,8 +3,8 @@
 use super::Needs;
 use super::names::{Def, Names};
 use super::types::{
-    Env, OTHER, SMART, Ty, closure_takes, collected, of_type, parameter, params_of, projected,
-    read, std_returns, with_supers,
+    Env, OTHER, SMART, STD_BOUNDS, Ty, closure_takes, collected, of_type, parameter, params_of,
+    projected, read, std_returns, with_supers,
 };
 use crate::parse::{ParsedFile, type_tree};
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -117,7 +117,19 @@ fn written(a: &PathArguments) -> Vec<&Type> {
     }
 }
 
-impl<'a> Walk<'_, 'a> {
+/// What a smart pointer holds, through as many as there are.
+fn peel(ty: &Ty) -> Ty {
+    let mut t = ty;
+    while let Ty::Ext(n, a) = t
+        && SMART.contains(&n.as_str())
+        && !a.is_empty()
+    {
+        t = &a[0];
+    }
+    t.clone()
+}
+
+impl Walk<'_, '_> {
     /// Walk the whole file.
     pub fn file(&mut self) -> Result<(), String> {
         let src = self
@@ -247,7 +259,7 @@ impl<'a> Walk<'_, 'a> {
         for it in &i.items {
             match it {
                 verus_syn::ImplItem::Fn(f) => {
-                    self.function(&f.attrs, &f.sig, Some(&f.block), Some(&owner), cx)
+                    self.function(&f.attrs, &f.sig, Some(&f.block), Some(&owner), cx);
                 }
                 verus_syn::ImplItem::Const(c) if self.judged(cx, &c.attrs) => {
                     self.caller = format!("{owner}::{}", c.ident);
@@ -321,7 +333,10 @@ impl<'a> Walk<'_, 'a> {
             return;
         }
         // Nothing in the body is named like a function with a requires: no call to settle.
-        if !self.needs.named_in(&body.to_token_stream()) {
+        if !self
+            .needs
+            .named_in(self.env.module.0, &body.to_token_stream())
+        {
             return;
         }
         let env = self.env.clone();
@@ -462,7 +477,7 @@ impl<'a> Walk<'_, 'a> {
             Pat::Reference(r) => self.bind(&r.pat, ty),
             Pat::Or(o) => o.cases.iter().for_each(|c| self.bind(c, ty)),
             Pat::Tuple(t) => {
-                let ty = self.peel(ty);
+                let ty = peel(ty);
                 let parts = match &ty {
                     Ty::Tuple(p) => p.as_slice(),
                     _ => &[],
@@ -482,7 +497,7 @@ impl<'a> Walk<'_, 'a> {
                     .last()
                     .map(|s| s.ident.to_string())
                     .unwrap_or_default();
-                let on = self.peel(ty);
+                let on = peel(ty);
                 let parts = match (name.as_str(), &on) {
                     ("Some" | "Ok", _) => vec![on.unwrapped()],
                     ("Err", Ty::Ext(_, a)) => vec![a.get(1).cloned().unwrap_or(Ty::Unknown)],
@@ -496,7 +511,7 @@ impl<'a> Walk<'_, 'a> {
                 self.bind_row(&t.elems, &parts);
             }
             Pat::Struct(s) => {
-                let on = self.peel(ty);
+                let on = peel(ty);
                 let parts = self.parts(&s.path, &on);
                 for f in &s.fields {
                     let name = text(&f.member);
@@ -587,20 +602,8 @@ impl<'a> Walk<'_, 'a> {
             .collect()
     }
 
-    /// What a smart pointer (or a type that derefs) holds, through as many as there are.
-    fn peel(&self, ty: &Ty) -> Ty {
-        let mut t = ty.clone();
-        for _ in 0..8 {
-            t = match &t {
-                Ty::Ext(n, a) if SMART.contains(&n.as_str()) && !a.is_empty() => a[0].clone(),
-                _ => break,
-            };
-        }
-        t
-    }
-
     fn field(&self, base: &Ty, name: &str) -> Ty {
-        let mut t = self.peel(base);
+        let mut t = peel(base);
         for _ in 0..8 {
             match &t {
                 Ty::Tuple(p) => {
@@ -626,7 +629,7 @@ impl<'a> Walk<'_, 'a> {
                         };
                         return read(self.names, &env, &f.tree);
                     }
-                    t = self.peel(&projected(self.names, &t, "Target"));
+                    t = peel(&projected(self.names, &t, "Target"));
                 }
                 _ => return Ty::Unknown,
             }
@@ -645,7 +648,7 @@ impl<'a> Walk<'_, 'a> {
             Expr::Unary(u) => {
                 let t = self.expr(&u.expr, None);
                 if matches!(u.op, verus_syn::UnOp::Deref(_)) {
-                    self.peel(&t)
+                    peel(&t)
                 } else {
                     t
                 }
@@ -765,7 +768,7 @@ impl<'a> Walk<'_, 'a> {
             Expr::Index(i) => {
                 let on = self.expr(&i.expr, None);
                 self.expr(&i.index, None);
-                let on = self.peel(&on);
+                let on = peel(&on);
                 match &on {
                     Ty::Of(..) => projected(self.names, &on, "Output"),
                     _ => on.indexed(matches!(&*i.index, Expr::Range(_))),
@@ -810,12 +813,12 @@ impl<'a> Walk<'_, 'a> {
             Expr::Path(p) => self.value(p, expect),
             Expr::Call(c) => self.call(c, expect),
             Expr::MethodCall(m) => self.method_call(m, expect),
-            Expr::Infer(_) | Expr::Continue(_) => Ty::Unknown,
-            // Verus-only forms are ghost code; anything else the parser does not read is searched by name.
+            // What the parser does not read is searched by name.
             Expr::Verbatim(t) => {
                 self.tokens(t);
                 Ty::Unknown
             }
+            // `_`, `continue`, and the forms only Verus has, which are ghost code.
             _ => Ty::Unknown,
         }
     }
@@ -829,7 +832,7 @@ impl<'a> Walk<'_, 'a> {
 
     /// What iterating over `on` gives.
     fn item_of(&self, on: &Ty) -> Ty {
-        let on = self.peel(on);
+        let on = peel(on);
         on.item()
             .or_else_with(|| projected(self.names, &on, "Item"))
     }
@@ -927,21 +930,7 @@ impl<'a> Walk<'_, 'a> {
         let name = last.ident.to_string();
         let first_arg = || args.and_then(|a| a.first()).cloned().unwrap_or(Ty::Unknown);
         if let Some(q) = &p.qself {
-            let on = self.read(&q.ty);
-            if q.position > 0 {
-                let path: Vec<String> = segs
-                    .iter()
-                    .take(q.position)
-                    .map(|s| s.ident.to_string())
-                    .collect();
-                return match self.names.trait_named(&self.env.module, &path.join("::")) {
-                    Some(t) => self
-                        .of_traits(&[t], &name, &on)
-                        .unwrap_or(Found::Outside(Ty::Unknown)),
-                    None => Found::Outside(Ty::Unknown),
-                };
-            }
-            return self.associated(&on, &name, args);
+            return self.qualified(q, segs, &name, args);
         }
         let idents: Vec<String> = segs.iter().map(|s| s.ident.to_string()).collect();
         if idents.len() >= 2 {
@@ -1025,6 +1014,36 @@ impl<'a> Walk<'_, 'a> {
         Found::Open(format!("nothing named `{}` was found", idents.join("::")))
     }
 
+    /// `<T as Tr>::name` or `<T>::name`.
+    fn qualified(
+        &self,
+        q: &verus_syn::QSelf,
+        segs: &verus_syn::punctuated::Punctuated<verus_syn::PathSegment, verus_syn::Token![::]>,
+        name: &str,
+        args: Option<&[Ty]>,
+    ) -> Found {
+        let on = self.read(&q.ty);
+        if q.position == 0 {
+            return self.associated(&on, name, args);
+        }
+        let path: Vec<String> = segs
+            .iter()
+            .take(q.position)
+            .map(|s| s.ident.to_string())
+            .collect();
+        let path = path.join("::");
+        if let Some(t) = self.names.trait_named(&self.env.module, &path) {
+            let found = self.of_traits(&[t], name, &on);
+            return found.unwrap_or(Found::Outside(Ty::Unknown));
+        }
+        let defs = self.names.path(&self.env.module, &path);
+        if STD_BOUNDS.contains(&path.as_str()) || defs.iter().any(|d| matches!(d, Def::Ext(_))) {
+            Found::Outside(Ty::Unknown)
+        } else {
+            Found::Open(format!("no trait `{path}` was found"))
+        }
+    }
+
     /// `on` built by its tuple constructor `path` from `args`: open type arguments read off the fields.
     fn built(&self, on: Ty, path: &str, args: Option<&[Ty]>) -> Ty {
         let (Ty::Of(k, have), Some(args)) = (&on, args) else {
@@ -1067,7 +1086,7 @@ impl<'a> Walk<'_, 'a> {
                 Found::Outside(on.clone())
             }
             Ty::Ext(n, a)
-                if !SMART.contains(&n.as_str()) || self.names.traits_with.get(name).is_none() =>
+                if !SMART.contains(&n.as_str()) || !self.names.traits_with.contains_key(name) =>
             {
                 match self.reach(on, name) {
                     Found::Outside(_) => Found::Outside(outside_call(
@@ -1469,29 +1488,19 @@ impl<'a> Walk<'_, 'a> {
     fn tokens(&mut self, ts: &TokenStream) {
         let trees: Vec<TokenTree> = ts.clone().into_iter().collect();
         for (i, t) in trees.iter().enumerate() {
-            match t {
-                TokenTree::Group(g) => {
-                    if g.delimiter() == proc_macro2::Delimiter::Parenthesis
-                        && let Some(TokenTree::Ident(id)) =
-                            i.checked_sub(1).and_then(|j| trees.get(j))
-                        && !(i >= 2 && matches!(&trees[i - 2], TokenTree::Ident(k) if k == "fn"))
-                    {
-                        let dot = i >= 2
-                            && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == '.');
-                        let list = verus_syn::punctuated::Punctuated::<Expr, verus_syn::Token![,]>::parse_terminated;
-                        let shape = list.parse2(g.stream()).ok().map(|a| (a.len(), dot));
-                        self.record_open(
-                            pos(id.span()),
-                            &id.to_string(),
-                            shape,
-                            "it is in a macro the rule cannot read".into(),
-                            false,
-                        );
-                    }
-                    self.tokens(&g.stream());
-                }
-                _ => {}
+            let TokenTree::Group(g) = t else { continue };
+            let back = |n: usize| i.checked_sub(n).and_then(|j| trees.get(j));
+            if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                && let Some(TokenTree::Ident(id)) = back(1)
+                && !matches!(back(2), Some(TokenTree::Ident(k)) if k == "fn")
+            {
+                let dot = matches!(back(2), Some(TokenTree::Punct(p)) if p.as_char() == '.');
+                let list = verus_syn::punctuated::Punctuated::<Expr, verus_syn::Token![,]>::parse_terminated;
+                let shape = list.parse2(g.stream()).ok().map(|a| (a.len(), dot));
+                let why = "it is in a macro the rule cannot read".to_string();
+                self.record_open(pos(id.span()), &id.to_string(), shape, why, false);
             }
+            self.tokens(&g.stream());
         }
     }
 

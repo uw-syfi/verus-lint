@@ -176,8 +176,11 @@ fn file_module(dir: &str, path: &str) -> String {
     segs.join("::")
 }
 
+/// A file's inline modules: first line, last line, name.
+type Inline<'a> = Vec<(u32, u32, &'a str)>;
+
 /// The line spans of a file's inline modules, outermost first.
-fn inline_modules(f: &ParsedFile) -> Vec<(u32, u32, &str)> {
+fn inline_modules(f: &ParsedFile) -> Inline<'_> {
     f.mods
         .iter()
         .filter(|m| !m.external)
@@ -441,7 +444,7 @@ impl<'a> Names<'a> {
             .iter()
             .filter(|f| f.crate_index.is_some())
             .collect();
-        let places: Vec<(usize, String, Vec<(u32, u32, &'a str)>)> = files
+        let places: Vec<(usize, String, Inline<'a>)> = files
             .iter()
             .map(|f| {
                 let c = f.crate_index.unwrap_or(0);
@@ -562,6 +565,12 @@ impl<'a> Names<'a> {
                 self.consts.push((tree, module));
             }
         }
+        self.imports(f, &at);
+        lines
+    }
+
+    /// The `use` items of one file; `at`: the module of a line.
+    fn imports(&mut self, f: &'a ParsedFile, at: &impl Fn(u32) -> ModId) {
         let renamed: HashSet<(u32, u32)> = f.use_renames.iter().map(|r| (r.line, r.col)).collect();
         for u in &f.use_paths {
             if renamed.contains(&(u.line, u.col)) {
@@ -584,7 +593,6 @@ impl<'a> Names<'a> {
             }
             m.uses.entry(&r.rename).or_default().push(path.join("::"));
         }
-        lines
     }
 
     /// Each trait's supertraits and associated types, from the tokens of its declaration.
@@ -741,26 +749,27 @@ impl<'a> Names<'a> {
         inline: &[(u32, u32, &'a str)],
         traits: &[(u32, usize)],
     ) {
+        // The functions of one `impl` ask for the same names.
+        let mut selves: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
+        let mut impls: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
         for info in f
             .fns
             .iter()
             .filter(|g| g.mode == FnMode::Exec && !f.is_test_line(g.line))
         {
             let module = (c, module_at(base, inline, info.line));
-            let of_type = info
-                .impl_self
-                .as_deref()
-                .and_then(|s| self.self_type(&module, s).0);
+            let of_type = info.impl_self.as_deref().and_then(|t| {
+                let me = selves.entry((module.clone(), t));
+                *me.or_insert_with(|| self.self_type(&module, t).0)
+            });
             let of_trait = if info.in_trait {
-                traits
-                    .iter()
-                    .filter(|(l, _)| *l <= info.line)
-                    .max()
-                    .map(|&(_, k)| k)
+                let above = traits.iter().filter(|(l, _)| *l <= info.line);
+                above.max().map(|&(_, k)| k)
             } else {
-                info.impl_trait
-                    .as_deref()
-                    .and_then(|t| self.trait_named(&module, t))
+                info.impl_trait.as_deref().and_then(|t| {
+                    let known = impls.entry((module.clone(), t));
+                    *known.or_insert_with(|| self.trait_named(&module, t))
+                })
             };
             let sig = &f.tokens[f.token_index((info.line, info.col))..];
             let method = takes_self(sig);
@@ -856,7 +865,7 @@ impl<'a> Names<'a> {
     }
 
     /// The module of file `f`.
-    pub fn module_of(&self, ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> ModId {
+    pub fn module_of(ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> ModId {
         let c = f.crate_index.unwrap_or(0);
         (c, file_module(&ctx.crates()[c].dir, &f.path))
     }
@@ -865,12 +874,20 @@ impl<'a> Names<'a> {
     pub fn visible(&self, k: usize, module: &ModId) -> bool {
         let f = &self.fns[k];
         match &f.vis {
-            Vis::Open => {
-                self.reach[module.0].contains(&f.module.0)
-                    || self.reach[f.module.0].contains(&module.0)
-            }
+            Vis::Open => self.reaches(module.0, f.module.0),
             Vis::In(m) => f.module.0 == module.0 && within(&module.1, m),
         }
+    }
+
+    /// May some code of crate `c` name function `k`?
+    pub fn visible_in(&self, k: usize, c: usize) -> bool {
+        let f = &self.fns[k];
+        f.module.0 == c || f.vis == Vis::Open && self.reaches(c, f.module.0)
+    }
+
+    /// Does crate `c` depend on crate `on` (or is it the same)?
+    pub fn reaches(&self, c: usize, on: usize) -> bool {
+        self.reach[c].contains(&on)
     }
 
     /// What `path` (segments joined by `::`, no generic arguments) means in `module`. Empty: nothing
@@ -978,7 +995,7 @@ impl<'a> Names<'a> {
                         out.extend(self.own(t, name, depth));
                     }
                     Def::Type(k) if self.is_variant(*k, name) => {
-                        out.push(Def::OfType(*k, name.to_string()))
+                        out.push(Def::OfType(*k, name.to_string()));
                     }
                     _ => {}
                 }

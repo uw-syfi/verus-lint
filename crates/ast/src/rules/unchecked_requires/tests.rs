@@ -344,6 +344,6 @@ fn the_clause_is_shown_as_written() {
     let lib = "verus! {\npub fn m(v: &Vec<u64>, k: u64)\n    requires\n        v@.len() > 0 && *v == *v,\n        Map::<u64, u64>::empty() == g(k),\n        \
         forall|i: int| 0 <= i < v@.len() ==> #[trigger] v@[i] > -1,\n{ }\n}\nfn f() { m(&vec![1], 2); }\n";
     let found = run(&[("a/src/lib.rs", lib)]);
-    let end = "v@.len() > 0; *v == *v; Map::<u64, u64>::empty() == g(k); forall | i: int | 0 <= i < v@.len() ==> v@[i] > -1";
+    let end = "v@.len() > 0; *v == *v; Map::< u64, u64 >::empty() == g(k); forall | i: int | 0 <= i < v@.len() ==> v@[i] > -1";
     assert!(found.len() == 1 && found[0].ends_with(end), "{found:?}");
 }

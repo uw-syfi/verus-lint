@@ -9,15 +9,15 @@ pub enum Ty {
     /// Not known.
     Unknown,
     /// A struct or enum of the workspace and its type arguments.
-    Of(usize, Vec<Ty>),
+    Of(usize, Vec<Self>),
     /// A type outside the workspace, by its name; `Iter` is any iterator, `[]` an array or slice.
-    Ext(String, Vec<Ty>),
+    Ext(String, Vec<Self>),
     /// A tuple.
-    Tuple(Vec<Ty>),
+    Tuple(Vec<Self>),
     /// A type parameter, `impl Trait` or `dyn Trait`: the workspace traits it has, and whether a bound could not be read.
     Bound(Vec<usize>, bool),
     /// Something called: what it returns.
-    Fun(Box<Ty>),
+    Fun(Box<Self>),
 }
 
 impl Ty {
@@ -273,7 +273,7 @@ pub fn projected(names: &Names<'_>, base: &Ty, name: &str) -> Ty {
                         Some(k) => found.push(k),
                         None => {
                             open |= names.path(&names.traits[t].module, b).is_empty()
-                                && !STD_BOUNDS.contains(&b.as_str())
+                                && !STD_BOUNDS.contains(&b.as_str());
                         }
                     }
                 }
@@ -462,14 +462,14 @@ pub fn closure_takes(on: &Ty, m: &str, first: &Ty) -> Vec<Ty> {
     let Ty::Ext(n, _) = on else { return Vec::new() };
     let item = on.item();
     match (n.as_str(), m) {
-        ("Option", _) => vec![on.arg(0)],
-        ("Result", "map_err" | "unwrap_or_else" | "or_else" | "is_err_and" | "inspect_err") => {
+        (
+            "Result",
+            "map_err" | "unwrap_or_else" | "or_else" | "is_err_and" | "inspect_err" | "map_or_else",
+        ) => {
             vec![on.arg(1)]
         }
-        ("Result", "map_or_else") => vec![on.arg(1)],
-        ("Result", _) => vec![on.arg(0)],
+        ("Option" | "Entry" | "Result", _) => vec![on.arg(0)],
         ("HashMap" | "BTreeMap", _) => vec![on.arg(0), on.arg(1)],
-        ("Entry", _) => vec![on.arg(0)],
         (_, "fold" | "try_fold" | "scan") => vec![first.clone(), item],
         (
             _,
@@ -534,7 +534,7 @@ fn table(on: &Ty, m: &str, args: &[Ty], closure: &Ty, fish: Option<Ty>) -> Ty {
     match n {
         "Option" | "Result" => match m {
             "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-            | "get_or_insert" | "get_or_insert_with" | "insert" => on.arg(0),
+            | "get_or_insert" | "get_or_insert_with" | "insert" | "flatten" => on.arg(0),
             "ok_or" | "ok_or_else" => Ty::ext("Result", vec![on.arg(0), first.or(closure.clone())]),
             "ok" => Ty::option(on.arg(0)),
             "err" => Ty::option(on.arg(1)),
@@ -545,7 +545,6 @@ fn table(on: &Ty, m: &str, args: &[Ty], closure: &Ty, fish: Option<Ty>) -> Ty {
             "map_or" => first.filled(closure),
             "and" => first,
             "iter" | "iter_mut" | "into_iter" => Ty::iter(on.arg(0)),
-            "flatten" => on.arg(0),
             "zip" => Ty::option(Ty::Tuple(vec![on.arg(0), first.unwrapped()])),
             "transpose" => {
                 let inner = on.arg(0);
@@ -678,7 +677,6 @@ fn sequence(on: &Ty, m: &str, first: &Ty, closure: &Ty, fish: Option<Ty>) -> Ty 
         "split_first" | "split_last" => {
             Ty::option(Ty::Tuple(vec![item.clone(), Ty::ext("[]", vec![item])]))
         }
-        "split_off" => on.clone(),
         "concat" => item,
         "join" => match &item {
             Ty::Ext(n, _) if n == "str" || n == "String" => Ty::ext("String", Vec::new()),
@@ -700,7 +698,7 @@ fn sequence(on: &Ty, m: &str, first: &Ty, closure: &Ty, fish: Option<Ty>) -> Ty 
         "collect" => collected(fish, &item),
         "filter" | "skip" | "take" | "rev" | "chain" | "step_by" | "peekable" | "cloned"
         | "copied" | "inspect" | "skip_while" | "take_while" | "fuse" | "cycle" | "as_ref"
-        | "as_mut" => on.clone(),
+        | "as_mut" | "split_off" => on.clone(),
         _ => Ty::Unknown,
     }
 }

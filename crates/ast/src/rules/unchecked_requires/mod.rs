@@ -48,7 +48,7 @@ use crate::config::Level;
 use crate::diag::Diagnostic;
 use crate::parse::{FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
-use crate::rules::no_feature_cfg_in_verus::match_delim;
+use crate::rules::no_feature_cfg_in_verus::{match_delim, verus_bodies};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
 use names::Names;
@@ -99,8 +99,10 @@ pub struct Needs<'a> {
     of: Vec<Option<String>>,
     /// Functions with such a clause, by name.
     by_name: HashMap<&'a str, Vec<usize>>,
-    /// Those names, and every name a `use .. as` gives one of them.
-    spoken: HashSet<&'a str>,
+    /// Per crate: those of functions its code can name, and every name a `use .. as` gives one of them.
+    spoken: Vec<HashSet<&'a str>>,
+    /// Names of functions that are no methods or associated functions, and renames: a bare identifier may be one.
+    free: HashSet<&'a str>,
 }
 
 impl<'a> Needs<'a> {
@@ -130,16 +132,46 @@ impl<'a> Needs<'a> {
                 by_name.entry(f.info.name.as_str()).or_default().push(k);
             }
         }
-        let mut spoken: HashSet<&str> = by_name.keys().copied().collect();
-        let renames: Vec<_> = files.iter().flat_map(|f| &f.use_renames).collect();
-        // A rename of a rename: until nothing is added.
-        while renames.iter().fold(false, |more, r| {
-            (spoken.contains(r.name.as_str()) && spoken.insert(&r.rename)) || more
-        }) {}
+        let renames: Vec<_> = files
+            .iter()
+            .filter_map(|f| Some((f.crate_index?, &f.use_renames)))
+            .flat_map(|(c, r)| r.iter().map(move |r| (c, r)))
+            .collect();
+        let spoken = (0..verified.len()).map(|c| {
+            let mut set: HashSet<&str> = by_name
+                .iter()
+                .filter(|(_, fns)| fns.iter().any(|&k| names.visible_in(k, c)))
+                .map(|(n, _)| *n)
+                .collect();
+            // A rename of a rename: until nothing is added.
+            let mut more = true;
+            while more {
+                more = false;
+                for (at, r) in &renames {
+                    more |= names.reaches(c, *at)
+                        && set.contains(r.name.as_str())
+                        && set.insert(&r.rename);
+                }
+            }
+            set
+        });
+        let spoken = spoken.collect();
+        let mut free: HashSet<&str> = renames.iter().map(|(_, r)| r.rename.as_str()).collect();
+        free.extend(
+            by_name
+                .iter()
+                .filter(|(_, fns)| {
+                    fns.iter().any(|&k| {
+                        names.fns[k].info.impl_self.is_none() && !names.fns[k].info.in_trait
+                    })
+                })
+                .map(|(n, _)| *n),
+        );
         Self {
             of,
             by_name,
             spoken,
+            free,
         }
     }
 
@@ -161,11 +193,11 @@ impl<'a> Needs<'a> {
         self.by_name.get(name).map_or(&[], Vec::as_slice)
     }
 
-    /// Does `ts` hold the name of one?
-    pub fn named_in(&self, ts: &TokenStream) -> bool {
+    /// Does `ts`, code of crate `c`, hold the name of one it can name?
+    pub fn named_in(&self, c: usize, ts: &TokenStream) -> bool {
         ts.clone().into_iter().any(|t| match t {
-            TokenTree::Ident(i) => self.spoken.contains(i.to_string().as_str()),
-            TokenTree::Group(g) => self.named_in(&g.stream()),
+            TokenTree::Ident(i) => self.spoken[c].contains(i.to_string().as_str()),
+            TokenTree::Group(g) => self.named_in(c, &g.stream()),
             _ => false,
         })
     }
@@ -378,25 +410,55 @@ impl Rule {
     }
 }
 
-/// Could unverified code of `f` name one of the functions with a clause? (A cheap test before parsing it again.)
-fn may_name(f: &ParsedFile, needs: &Needs<'_>, verified: bool) -> bool {
-    let plain = |g: &crate::parse::FnInfo| {
-        !g.in_verus
-            || g.attrs
-                .iter()
-                .chain(&g.cfg_attrs)
-                .any(|a| a.starts_with("verifier::external"))
+/// Could unverified code of `f`, in crate `c`, name one of the functions with a clause? A cheap test on the tokens
+/// before the file is parsed again: a name in a form that can be a use of a function, outside `verus!` (anywhere, in a
+/// file with an attribute that may take code from Verus, or in a crate it does not compile).
+fn may_name(f: &ParsedFile, needs: &Needs<'_>, c: usize, verified: bool) -> bool {
+    let toks = &f.tokens;
+    let everywhere = !verified
+        || f.attrs.iter().any(|a| {
+            a.path.starts_with("cfg") && a.args.contains("verus_")
+                || a.path.starts_with("verifier")
+                    && (a.path.contains("external") || a.args.contains("external"))
+        });
+    let checked = if everywhere {
+        Vec::new()
+    } else {
+        verus_bodies(toks)
     };
-    let any = !verified
-        || f.fns.iter().any(plain)
-        || f.attrs
-            .iter()
-            .any(|a| a.path == "cfg" || a.path.starts_with("verifier"))
-        || !f.macros.is_empty();
-    any && f
-        .tokens
-        .iter()
-        .any(|t| t.kind == TokKind::Ident && needs.spoken.contains(t.text.as_str()))
+    let mut spans = checked.iter().peekable();
+    let mut i = 0;
+    while i < toks.len() {
+        if let Some(&&(open, close)) = spans.peek()
+            && i >= open
+        {
+            spans.next();
+            i = close.max(i) + 1;
+            continue;
+        }
+        // An import names, it does not use.
+        if toks[i].is_ident("use") {
+            i = (i..toks.len())
+                .find(|&j| toks[j].is_punct(";"))
+                .unwrap_or(toks.len());
+        } else if toks[i].kind == TokKind::Ident && needs.spoken[c].contains(toks[i].text.as_str())
+        {
+            let before = i.checked_sub(1).map(|j| &toks[j]);
+            let used = match before {
+                Some(p) if p.is_ident("fn") => false,
+                Some(p) if p.is_punct(".") => toks
+                    .get(i + 1)
+                    .is_some_and(|n| n.is_punct("(") || n.is_punct(":")),
+                Some(p) if p.is_punct(":") && i >= 2 && toks[i - 2].is_punct(":") => true,
+                _ => needs.free.contains(toks[i].text.as_str()),
+            };
+            if used && !f.is_test_line(toks[i].line) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 impl AstRule for Rule {
@@ -422,7 +484,7 @@ impl AstRule for Rule {
             .filter_map(|f| {
                 let c = f.crate_index?;
                 if self.0.callers == Callers::Verified && !verified[c]
-                    || !may_name(f, &needs, verified[c])
+                    || !may_name(f, &needs, c, verified[c])
                 {
                     return None;
                 }
@@ -432,7 +494,7 @@ impl AstRule for Rule {
                     file: f,
                     verified: verified[c],
                     env: Env {
-                        module: names.module_of(ctx, f),
+                        module: Names::module_of(ctx, f),
                         self_ty: Ty::Unknown,
                         params: Vec::new(),
                     },
