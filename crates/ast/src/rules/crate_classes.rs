@@ -1,13 +1,14 @@
 //! `crate_classes`: every crate of the workspace is in exactly one class.
 //!
-//! A workspace that mixes verified and plain Rust has three kinds of crate, and which one a crate is decides what may
+//! A workspace that mixes verified and plain Rust has four kinds of crate, and which one a crate is decides what may
 //! be believed about its code:
 //!
 //! * **verified**: Verus checks it. Read from the manifest (`[package.metadata.verus] verify = true`), so it is
 //!   written once, and a new verified crate is in the class from its first commit;
 //! * **proposer** (`proposer`, globs of crate directories): plain Rust whose output is data a verified check judges;
-//! * **trusted or shell** (`trusted`, globs of crate directories): plain Rust that is taken on trust, or that runs
-//!   outside what is claimed.
+//! * **trusted** (`trusted`, globs of crate directories): plain Rust that is taken on trust;
+//! * **shell** (`shell`, globs of crate directories): plain Rust that runs outside what is claimed (a server's front, a
+//!   tool, a test harness).
 //!
 //! A trusted crate may hold verified files too: name it in `trusted_verified` (exact directories), and its class stays
 //! trusted although its manifest says `verify = true`.
@@ -20,7 +21,8 @@
 //! [ast.rules.crate-classes]
 //! kind = "crate_classes"
 //! proposer = ["models/*"]
-//! trusted = ["tcb/*", "server"]
+//! trusted = ["tcb/*"]
+//! shell = ["server"]
 //! trusted_verified = ["tcb/records"]
 //! ```
 
@@ -34,7 +36,7 @@ use serde::Deserialize;
 /// Rule id.
 pub const ID: &str = "crate_classes";
 /// One-line summary.
-pub const SUMMARY: &str = "every crate is verified, a proposer, or trusted (exactly one)";
+pub const SUMMARY: &str = "every crate is verified, a proposer, trusted or shell (exactly one)";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +46,8 @@ struct Params {
     #[serde(default)]
     trusted: Vec<String>,
     #[serde(default)]
+    shell: Vec<String>,
+    #[serde(default)]
     trusted_verified: Vec<String>,
     help: Option<String>,
 }
@@ -52,6 +56,7 @@ struct Rule {
     p: Params,
     proposer: GlobSet,
     trusted: GlobSet,
+    shell: GlobSet,
 }
 
 /// Build the rule.
@@ -62,10 +67,12 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
     let proposer = globset(&p.proposer).map_err(|e| anyhow!("rule `{ID}`: proposer: {e}"))?;
     let trusted = globset(&p.trusted).map_err(|e| anyhow!("rule `{ID}`: trusted: {e}"))?;
+    let shell = globset(&p.shell).map_err(|e| anyhow!("rule `{ID}`: shell: {e}"))?;
     Ok(Box::new(Rule {
         p,
         proposer,
         trusted,
+        shell,
     }))
 }
 
@@ -83,6 +90,9 @@ impl Rule {
         if trusted {
             out.push("trusted");
         }
+        if self.shell.is_match(&c.dir) {
+            out.push("shell");
+        }
         out
     }
 
@@ -91,6 +101,7 @@ impl Rule {
         for (key, set, globs) in [
             ("proposer", &self.proposer, &self.p.proposer),
             ("trusted", &self.trusted, &self.p.trusted),
+            ("shell", &self.shell, &self.p.shell),
         ] {
             let mut live = vec![false; globs.len()];
             for i in crates.iter().flat_map(|c| set.matches(&c.dir)) {
@@ -132,15 +143,15 @@ impl AstRule for Rule {
         for c in ctx.crates() {
             let classes = self.classes(c);
             let wrong = match classes.len() {
-                0 => "in no class (verified, proposer or trusted)".to_string(),
+                0 => "in no class (verified, proposer, trusted or shell)".to_string(),
                 1 => continue,
                 _ => format!("in {} classes: {}", classes.len(), classes.join(", ")),
             };
             out.push(
                 Diagnostic::workspace(format!("{}: crate `{}` is {wrong}", c.dir, c.name)).help(
                     self.p.help.clone().unwrap_or_else(|| {
-                        "give the crate exactly one: verify = true in its manifest, or one entry in `proposer` or \
-                         `trusted` (a trusted crate with verified files also goes in `trusted_verified`)"
+                        "give the crate exactly one: verify = true in its manifest, or one entry in `proposer`, \
+                         `trusted` or `shell` (a trusted crate with verified files also goes in `trusted_verified`)"
                             .into()
                     }),
                 ),
@@ -155,13 +166,14 @@ mod tests {
     use crate::check_snippet;
 
     const CFG: &str =
-        "proposer = [\"models/*\"]\ntrusted = [\"tcb/*\"]\ntrusted_verified = [\"tcb/records\"]\n";
+        "proposer = [\"models/*\"]\ntrusted = [\"tcb/*\"]\nshell = [\"server\"]\ntrusted_verified = [\"tcb/records\"]\n";
     const VERIFY: &str = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n";
     const PLAIN: &str = "[package]\nname = \"p\"\n";
 
-    const GOOD: [(&str, &str); 4] = [
+    const GOOD: [(&str, &str); 5] = [
         ("engine/Cargo.toml", VERIFY),
         ("models/lm/Cargo.toml", PLAIN),
+        ("server/Cargo.toml", PLAIN),
         ("tcb/ffi/Cargo.toml", PLAIN),
         ("tcb/records/Cargo.toml", VERIFY),
     ];
@@ -184,7 +196,7 @@ mod tests {
         let files = [&GOOD[..], &[("tools/new/Cargo.toml", PLAIN)]].concat();
         assert_eq!(
             run(CFG, &files),
-            ["tools/new: crate `p` is in no class (verified, proposer or trusted)"]
+            ["tools/new: crate `p` is in no class (verified, proposer, trusted or shell)"]
         );
     }
 
@@ -208,15 +220,22 @@ mod tests {
             run(&both, &GOOD),
             ["models/lm: crate `p` is in 2 classes: proposer, trusted"]
         );
+        let both = CFG.replace("\"server\"", "\"server\", \"tcb/ffi\"");
+        assert_eq!(
+            run(&both, &GOOD),
+            ["tcb/ffi: crate `p` is in 2 classes: trusted, shell"]
+        );
     }
 
     #[test]
     fn an_entry_that_decides_nothing_is_named() {
         let cfg = CFG
             .replace("\"models/*\"", "\"models/*\", \"gone/*\"")
+            .replace("\"server\"", "\"server\", \"old-server\"")
             .replace("\"tcb/records\"", "\"tcb/records\", \"tcb/ffi\"");
         let d = run(&cfg, &GOOD);
-        assert_eq!(d.len(), 2, "{d:#?}");
+        assert_eq!(d.len(), 3, "{d:#?}");
+        assert!(d.contains(&"shell entry `old-server`: matches no crate".to_string()));
         assert!(d.contains(&"proposer entry `gone/*`: matches no crate".to_string()));
         assert!(
             d.iter()
