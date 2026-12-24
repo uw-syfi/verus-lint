@@ -983,7 +983,13 @@ impl<'a> Names<'a> {
             } else {
                 self.import(m, p, depth + 1)
             };
-            if found.is_empty() {
+            // An import that leads nowhere is outside only when its path starts outside: one of the workspace is an item
+            // the rule cannot see (a macro writes it), and stays unexplained.
+            let head = p.split("::").next().unwrap_or(p);
+            let ours = ["crate", "self", "super"].contains(&head)
+                || self.deps[m.0].contains_key(head)
+                || module.subs.contains(head);
+            if found.is_empty() && !ours {
                 out.push(Def::Ext(p.rsplit("::").next().unwrap_or(p).to_string()));
             }
             out.extend(found);

@@ -397,3 +397,39 @@ fn a_line_and_column_stay_right_after_a_verus_body() {
     let at: Vec<(u32, u32)> = found.iter().map(|d| (d.line, d.col)).collect();
     assert_eq!(at, [(1, 54), (4, 27)], "{found:?}");
 }
+
+#[test]
+fn an_import_the_rule_cannot_follow_is_reported() {
+    let lib = format!("{LIB}make!(hidden);\n");
+    let src =
+        "use lib_a::inner::need;\nuse std::thread::spawn as take;\nfn f() { need(1); take(1); }\n";
+    let found = run(&[
+        ("a/src/lib.rs", &lib),
+        ("a/src/inner.rs", INNER),
+        ("p/src/main.rs", src),
+    ]);
+    assert!(
+        found
+            .iter()
+            .any(|m| m.starts_with("p/src/main.rs:3: not settled") && m.contains("`need`")),
+        "{found:?}"
+    );
+    assert_eq!(found.len(), 2, "{found:?}");
+}
+
+#[test]
+fn only_the_function_that_holds_the_use_is_judged_and_nested_ones_are_found() {
+    let src = "struct A;\nimpl A {\n    fn x(&self) { fn y() { let _g = || lib_a::need(1); } y(); }\n    fn z(&self) { let need = 1; let _ = need; }\n}\n\
+        trait D { fn d(&self) { lib_a::Table::new().row(2); } fn e(&self) { } }\n";
+    let found = run(&[
+        ("a/src/lib.rs", LIB),
+        ("a/src/inner.rs", INNER),
+        ("p/src/main.rs", src),
+    ]);
+    assert_eq!(
+        hits(&found),
+        ["p/src/main.rs:3", "p/src/main.rs:6"],
+        "{found:?}"
+    );
+    assert_eq!(found.len(), 2, "{found:?}");
+}

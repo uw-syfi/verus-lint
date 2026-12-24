@@ -179,14 +179,6 @@ impl<'a> Needs<'a> {
     pub fn named(&self, name: &str) -> &[usize] {
         self.by_name.get(name).map_or(&[], Vec::as_slice)
     }
-
-    /// Do `toks`, code of crate `c`, hold the name of one it can name?
-    #[must_use]
-    pub fn named_in(&self, c: usize, toks: &[Tok]) -> bool {
-        let spoken = &self.spoken[c];
-        toks.iter()
-            .any(|t| t.kind == TokKind::Ident && spoken.contains(t.text.as_str()))
-    }
 }
 
 /// `toks` as text a person reads, triggers left out.
@@ -414,16 +406,18 @@ fn takes_code_from_verus(f: &ParsedFile, verified: bool) -> bool {
         })
 }
 
-/// Could unverified code of `f`, in crate `c`, call or name one of the functions with a clause? A test on the tokens
-/// before the file is parsed again: a use of a name outside `verus!` (anywhere, in a file with an attribute that may
-/// take code from Verus, or in a crate it does not compile) that means such a function, or that nothing in reach explains.
-fn may_name(
+/// Where unverified code of a file may call or name one of the functions with a clause: each use of a name outside
+/// `verus!` (anywhere, in a file with an attribute that may take code from Verus, or in a crate it does not compile)
+/// that means such a function, or that nothing in reach explains. A test on the tokens: only the function bodies that
+/// hold one are parsed again.
+fn uses(
     file: &ParsedFile,
     names: &Names<'_>,
     needs: &Needs<'_>,
     module: &ModId,
     verified: bool,
-) -> bool {
+) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
     let toks = &file.tokens;
     let krate = module.0;
     let checked = if takes_code_from_verus(file, verified) {
@@ -487,12 +481,12 @@ fn may_name(
                 }
             };
             if used {
-                return true;
+                out.push((tok.line, tok.col));
             }
         }
         i += 1;
     }
-    false
+    out
 }
 
 /// The path ending at the identifier `toks[i]`, when every segment before it is a plain name; `None`: another form
@@ -568,9 +562,11 @@ impl AstRule for Rule {
             .filter_map(|f| {
                 let c = f.crate_index?;
                 let module = Names::module_of(ctx, f);
-                if self.0.callers == Callers::Verified && !verified[c]
-                    || !may_name(f, &names, &needs, &module, verified[c])
-                {
+                if self.0.callers == Callers::Verified && !verified[c] {
+                    return None;
+                }
+                let uses = uses(f, &names, &needs, &module, verified[c]);
+                if uses.is_empty() {
                     return None;
                 }
                 let mut w = Walk {
@@ -579,6 +575,7 @@ impl AstRule for Rule {
                     file: f,
                     verified: verified[c],
                     inside: takes_code_from_verus(f, verified[c]),
+                    uses,
                     env: Env {
                         module,
                         self_ty: Ty::Unknown,

@@ -51,6 +51,8 @@ pub struct Walk<'n, 'a> {
     pub verified: bool,
     /// `verus!` bodies may hold code Verus does not check.
     pub inside: bool,
+    /// Where it may call or name a function with a clause.
+    pub uses: Vec<(u32, u32)>,
     /// Where types are read.
     pub env: Env,
     /// Local names, innermost scope last.
@@ -119,33 +121,6 @@ fn written(a: &PathArguments) -> Vec<&Type> {
     }
 }
 
-/// The source with the inside of every `verus!` body blank, each other character at its place.
-fn without_verus(f: &ParsedFile) -> String {
-    let at = |t: &crate::parse::Tok| (t.line, t.col);
-    let bodies = verus_bodies(&f.tokens).into_iter();
-    let mut bodies = bodies
-        .map(|(open, close)| (at(&f.tokens[open]), at(&f.tokens[close])))
-        .peekable();
-    let mut out = String::with_capacity(f.source.len());
-    let (mut line, mut col) = (1u32, 1u32);
-    for c in f.source.chars() {
-        while bodies
-            .peek()
-            .is_some_and(|&(_, close)| close <= (line, col))
-        {
-            bodies.next();
-        }
-        let blank = bodies.peek().is_some_and(|&(open, _)| open < (line, col));
-        out.push(if blank && c != '\n' { ' ' } else { c });
-        if c == '\n' {
-            (line, col) = (line + 1, 1);
-        } else if c != '\u{feff}' || !(line == 1 && col == 1) {
-            col += 1;
-        }
-    }
-    out
-}
-
 /// What a smart pointer holds, through as many as there are.
 fn peel(ty: &Ty) -> Ty {
     let mut t = ty;
@@ -159,13 +134,48 @@ fn peel(ty: &Ty) -> Ty {
 }
 
 impl Walk<'_, '_> {
+    /// The source with the inside of every function body blank that holds none of `uses`, and that of every `verus!`
+    /// body when Verus checks all of it; each other character stays at its place.
+    fn needed_source(&self) -> String {
+        let f = self.file;
+        let at = |t: &crate::parse::Tok| (t.line, t.col);
+        let bodies = f.fns.iter().filter_map(|g| g.body_span);
+        let mut blank: Vec<_> = bodies
+            .filter(|&(open, close)| !self.used_in(open, close))
+            .collect();
+        if !self.inside {
+            let bodies = verus_bodies(&f.tokens).into_iter();
+            blank.extend(bodies.map(|(open, close)| (at(&f.tokens[open]), at(&f.tokens[close]))));
+        }
+        blank.sort_unstable();
+        let mut blank = blank.into_iter();
+        let mut next = blank.next();
+        let mut out = String::with_capacity(f.source.len());
+        let (mut line, mut col) = (1u32, 1u32);
+        for c in f.source.chars() {
+            // Spans nest and never cross, outer ones first: one that ends here or before is done.
+            while next.is_some_and(|(_, close)| close <= (line, col)) {
+                next = blank.next();
+            }
+            let hidden = next.is_some_and(|(open, _)| open < (line, col));
+            out.push(if hidden && c != '\n' { ' ' } else { c });
+            if c == '\n' {
+                (line, col) = (line + 1, 1);
+            } else if c != '\u{feff}' || (line, col) != (1, 1) {
+                col += 1;
+            }
+        }
+        out
+    }
+
+    /// Is one of `uses` between two positions?
+    fn used_in(&self, open: (u32, u32), close: (u32, u32)) -> bool {
+        self.uses.iter().any(|&u| open < u && u < close)
+    }
+
     /// Walk the whole file.
     pub fn file(&mut self) -> Result<(), String> {
-        let text = if self.inside {
-            self.file.source.clone()
-        } else {
-            without_verus(self.file)
-        };
+        let text = self.needed_source();
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let f = verus_syn::parse_file(text).map_err(|e| e.to_string())?;
         self.items(
@@ -364,10 +374,9 @@ impl Walk<'_, '_> {
         if ghost || !self.judged(cx, attrs) || self.file.is_test_line(pos(sig.fn_token.span).0) {
             return;
         }
-        // Nothing in the body is named like a function with a requires: no call to settle.
+        // Nothing in the body can be a function with a requires: no call to settle.
         let (open, close) = (body.brace_token.span.open(), body.brace_token.span.close());
-        let toks = self.file.tokens_between(pos(open), pos(close));
-        if !self.needs.named_in(self.env.module.0, toks) {
+        if !self.used_in(pos(open), pos(close)) {
             return;
         }
         let env = self.env.clone();
