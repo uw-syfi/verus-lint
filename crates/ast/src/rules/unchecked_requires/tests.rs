@@ -347,3 +347,33 @@ fn the_clause_is_shown_as_written() {
     let end = "v@.len() > 0; *v == *v; Map::< u64, u64 >::empty() == g(k); forall | i: int | 0 <= i < v@.len() ==> v@[i] > -1";
     assert!(found.len() == 1 && found[0].ends_with(end), "{found:?}");
 }
+
+#[test]
+fn a_name_in_an_inline_module_or_through_self_is_found() {
+    let src = "mod m {\n    use lib_a::need as want;\n    fn f() { want(1); }\n}\nmod n {\n    use lib_a::*;\n    fn g(k: fn(fn(u64))) { k(need) }\n}\n\
+        type T = lib_a::Table;\nfn h(t: &T) { T::row(t, 1); }\n";
+    let found = run(&[
+        ("a/src/lib.rs", LIB),
+        ("a/src/inner.rs", INNER),
+        ("p/src/main.rs", src),
+    ]);
+    assert_eq!(
+        hits(&found),
+        ["p/src/main.rs:3", "p/src/main.rs:7", "p/src/main.rs:10"],
+        "{found:?}"
+    );
+    for src in [
+        "use lib_a::Table;\nfn f(t: &Table) { t.row(1); }\n",
+        "fn f() { lib_a::Table::new().row::<>(1); }\n",
+        "verus! { fn a() { } }\nfn f() { lib_a::Table::new().row(1); }\nverus! { fn b() { } }\n",
+    ] {
+        let found = run(&[
+            ("a/src/lib.rs", LIB),
+            ("a/src/inner.rs", INNER),
+            ("p/src/main.rs", src),
+        ]);
+        assert_eq!(hits(&found).len(), 1, "{src}: {found:?}");
+    }
+    let mine = "verus! {\npub struct Q;\nimpl Q {\n    fn need_it(x: u64)\n        requires x > 1,\n    { }\n}\n}\nimpl Q { fn go() { Self::need_it(1); } }\n";
+    assert_eq!(hits(&run(&[("a/src/lib.rs", mine)])), ["a/src/lib.rs:9"]);
+}

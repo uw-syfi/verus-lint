@@ -530,16 +530,16 @@ impl Walk<'_, '_> {
     }
 
     /// Bind the elements of a tuple pattern, `..` standing for the ones left out.
-    fn bind_row<'p>(&mut self, row: impl IntoIterator<Item = &'p Pat>, parts: &[Ty]) {
+    fn bind_row<'p>(&mut self, row: impl IntoIterator<Item = &'p Pat>, types: &[Ty]) {
         let pats: Vec<&Pat> = row.into_iter().collect();
         let rest = pats.iter().position(|p| matches!(p, Pat::Rest(_)));
         for (i, p) in pats.iter().enumerate() {
             let at = match rest {
-                Some(r) if i > r => (parts.len() + i).checked_sub(pats.len()),
+                Some(r) if i > r => (types.len() + i).checked_sub(pats.len()),
                 _ => Some(i),
             };
             let ty = at
-                .and_then(|i| parts.get(i))
+                .and_then(|i| types.get(i))
                 .cloned()
                 .unwrap_or(Ty::Unknown);
             self.bind(p, &ty);

@@ -419,6 +419,11 @@ const PRELUDE: &[&str] = &[
     "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
 ];
 
+/// Is `name` one of the standard prelude's types?
+pub fn is_plain(name: &str) -> bool {
+    PRELUDE.contains(&name)
+}
+
 impl<'a> Names<'a> {
     /// Index the workspace's shipped code.
     pub fn new(ctx: &WorkspaceCtx<'a>) -> Self {
@@ -870,6 +875,14 @@ impl<'a> Names<'a> {
     pub fn module_of(ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> ModId {
         let c = f.crate_index.unwrap_or(0);
         (c, file_module(&ctx.crates()[c].dir, &f.path))
+    }
+
+    /// The inline modules of file `f` of module `base`.
+    pub fn inline_of(&self, f: &ParsedFile, base: &ModId) -> Vec<ModId> {
+        let inline = inline_modules(f);
+        let at = |line: u32| (base.0, module_at(&base.1, &inline, line));
+        let all = inline.iter().map(|&(first, ..)| at(first));
+        all.filter(|m| self.modules.contains_key(m)).collect()
     }
 
     /// May code in `module` name function `k`?

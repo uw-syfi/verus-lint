@@ -1,6 +1,6 @@
 //! The types the rule can tell, and what methods of standard types return.
 
-use super::names::{Def, ModId, Names};
+use super::names::{Def, ModId, Names, is_plain};
 use crate::parse::TypeTree;
 
 /// A type, as far as it is known. References are dropped (a method call looks through them).
@@ -427,8 +427,8 @@ fn named(names: &Names<'_>, env: &Env, path: &str, ident: &str, args: &[Ty], dep
             _ => {}
         }
     }
-    if path.contains("::") || PLAIN.contains(&ident) {
-        return if PLAIN.contains(&ident) {
+    if path.contains("::") || is_plain(ident) {
+        return if is_plain(ident) {
             Ty::Ext(ident.to_string(), args.to_vec())
         } else {
             Ty::Unknown
@@ -436,12 +436,6 @@ fn named(names: &Names<'_>, env: &Env, path: &str, ident: &str, args: &[Ty], dep
     }
     Ty::Unknown
 }
-
-/// Names of the standard prelude and primitive types.
-const PLAIN: &[&str] = &[
-    "Vec", "String", "Option", "Result", "Box", "str", "bool", "char", "u8", "u16", "u32", "u64",
-    "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
-];
 
 /// Type `k` with `args`, aliases followed.
 pub fn of_type(names: &Names<'_>, k: usize, args: Vec<Ty>, depth: usize) -> Ty {

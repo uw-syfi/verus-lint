@@ -51,7 +51,7 @@ use crate::registry::{AstRule, Scope, params};
 use crate::rules::no_feature_cfg_in_verus::{match_delim, verus_bodies};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
-use names::Names;
+use names::{Def, ModId, Names};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -100,8 +100,6 @@ pub struct Needs<'a> {
     by_name: HashMap<&'a str, Vec<usize>>,
     /// Per crate: those of functions its code can name, and every name a `use .. as` gives one of them.
     spoken: Vec<HashSet<&'a str>>,
-    /// Names of functions that are no methods or associated functions, and renames: a bare identifier may be one.
-    free: HashSet<&'a str>,
 }
 
 impl<'a> Needs<'a> {
@@ -155,22 +153,10 @@ impl<'a> Needs<'a> {
             set
         });
         let spoken = spoken.collect();
-        let mut free: HashSet<&str> = renames.iter().map(|(_, r)| r.rename.as_str()).collect();
-        free.extend(
-            by_name
-                .iter()
-                .filter(|(_, fns)| {
-                    fns.iter().any(|&k| {
-                        names.fns[k].info.impl_self.is_none() && !names.fns[k].info.in_trait
-                    })
-                })
-                .map(|(n, _)| *n),
-        );
         Self {
             of,
             by_name,
             spoken,
-            free,
         }
     }
 
@@ -411,12 +397,6 @@ impl Rule {
     }
 }
 
-/// Standard types whose associated functions code calls by a bare path.
-const STD_TYPES: &[&str] = &[
-    "Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "Arc", "Mutex", "Box", "Rc",
-    "RefCell", "Command", "Instant", "PathBuf", "Path", "File",
-];
-
 /// Can `f` hold code inside `verus!` that Verus does not check? Its crate is not compiled by Verus, or an attribute says
 /// `external..` or reads a `cfg` that Verus sets.
 fn takes_code_from_verus(f: &ParsedFile, verified: bool) -> bool {
@@ -434,17 +414,26 @@ fn takes_code_from_verus(f: &ParsedFile, verified: bool) -> bool {
         })
 }
 
-/// Could unverified code of `f`, in crate `c`, name one of the functions with a clause? A cheap test on the tokens
-/// before the file is parsed again: a name in a form that can be a use of a function, outside `verus!` (anywhere, in a
-/// file with an attribute that may take code from Verus, or in a crate it does not compile).
-fn may_name(f: &ParsedFile, needs: &Needs<'_>, c: usize, verified: bool) -> bool {
+/// Could unverified code of `f`, in crate `c`, call or name one of the functions with a clause? A test on the tokens
+/// before the file is parsed again: a use of a name outside `verus!` (anywhere, in a file with an attribute that may
+/// take code from Verus, or in a crate it does not compile) that means such a function, or that nothing in reach explains.
+fn may_name(
+    f: &ParsedFile,
+    names: &Names<'_>,
+    needs: &Needs<'_>,
+    module: &ModId,
+    verified: bool,
+) -> bool {
     let toks = &f.tokens;
-    let everywhere = takes_code_from_verus(f, verified);
-    let checked = if everywhere {
+    let c = module.0;
+    let checked = if takes_code_from_verus(f, verified) {
         Vec::new()
     } else {
         verus_bodies(toks)
     };
+    let mut modules = vec![module.clone()];
+    modules.extend(names.inline_of(f, module));
+    let mut settled: HashMap<String, bool> = HashMap::new();
     let mut spans = checked.iter().peekable();
     let mut i = 0;
     while i < toks.len() {
@@ -455,32 +444,105 @@ fn may_name(f: &ParsedFile, needs: &Needs<'_>, c: usize, verified: bool) -> bool
             i = close.max(i) + 1;
             continue;
         }
+        let t = &toks[i];
         // An import names, it does not use.
-        if toks[i].is_ident("use") {
+        if t.is_ident("use") {
             i = (i..toks.len())
                 .find(|&j| toks[j].is_punct(";"))
                 .unwrap_or(toks.len());
-        } else if toks[i].kind == TokKind::Ident && needs.spoken[c].contains(toks[i].text.as_str())
+        } else if t.kind == TokKind::Ident
+            && needs.spoken[c].contains(t.text.as_str())
+            && !f.is_test_line(t.line)
         {
-            let before = i.checked_sub(1).map(|j| &toks[j]);
-            let used = match before {
+            let called = toks.get(i + 1).is_some_and(|n| n.is_punct("("));
+            let used = match i.checked_sub(1).map(|j| &toks[j]) {
                 Some(p) if p.is_ident("fn") => false,
-                Some(p) if p.is_punct(".") => toks
-                    .get(i + 1)
-                    .is_some_and(|n| n.is_punct("(") || n.is_punct(":")),
-                Some(p) if p.is_punct(":") && i >= 2 && toks[i - 2].is_punct(":") => {
-                    // `Vec::new`: the standard type's own.
-                    !(i >= 3 && STD_TYPES.contains(&toks[i - 3].text.as_str()))
+                Some(p) if p.is_punct(".") => {
+                    let turbofish = toks.get(i + 1).is_some_and(|n| n.is_punct(":"));
+                    let bare = called && toks.get(i + 2).is_some_and(|n| n.is_punct(")"));
+                    turbofish
+                        || called
+                            && needs.named(&t.text).iter().any(|&k| {
+                                let g = &names.fns[k];
+                                g.method && (g.arity == 1) == bare && names.visible_in(k, c)
+                            })
                 }
-                _ => needs.free.contains(toks[i].text.as_str()),
+                Some(p) if p.is_punct(":") && i >= 2 && toks[i - 2].is_punct(":") => {
+                    let path = path_to(toks, i);
+                    path.is_none_or(|p| {
+                        *settled
+                            .entry(p)
+                            .or_insert_with_key(|p| means_one(names, needs, &modules, p, true))
+                    })
+                }
+                _ => {
+                    let key = if called {
+                        format!("{}()", t.text)
+                    } else {
+                        t.text.clone()
+                    };
+                    *settled
+                        .entry(key)
+                        .or_insert_with(|| means_one(names, needs, &modules, &t.text, called))
+                }
             };
-            if used && !f.is_test_line(toks[i].line) {
+            if used {
                 return true;
             }
         }
         i += 1;
     }
     false
+}
+
+/// The path ending at the identifier `toks[i]`, when every segment before it is a plain name; `None`: another form
+/// (`<T>::f`, `V::<T>::f`, `$t::f`).
+fn path_to(toks: &[Tok], i: usize) -> Option<String> {
+    let mut segs = vec![toks[i].text.as_str()];
+    let mut at = i;
+    while at >= 2 && toks[at - 1].is_punct(":") && toks[at - 2].is_punct(":") {
+        let before = at.checked_sub(3).map(|j| &toks[j])?;
+        if before.kind != TokKind::Ident || at >= 4 && toks[at - 4].is_punct("$") {
+            return None;
+        }
+        segs.push(&before.text);
+        at -= 3;
+    }
+    segs.reverse();
+    Some(segs.join("::"))
+}
+
+/// Does `path`, in one of `modules`, mean a function with a clause? A path that nothing explains does when `called`.
+fn means_one(
+    names: &Names<'_>,
+    needs: &Needs<'_>,
+    modules: &[ModId],
+    path: &str,
+    called: bool,
+) -> bool {
+    let any = |fns: Option<&Vec<usize>>| {
+        fns.into_iter()
+            .flatten()
+            .any(|&k| needs.of(names, k).is_some())
+    };
+    modules.iter().any(|m| {
+        let defs = names.path(m, path);
+        let std_type = path.split("::").next().is_some_and(names::is_plain);
+        defs.is_empty() && called && !std_type
+            || defs.iter().any(|d| match d {
+                Def::Fn(k) => needs.of(names, *k).is_some(),
+                Def::OfType(k, n) => {
+                    let ty = names.unalias(*k);
+                    let own = names.of_type.get(&(ty, n.as_str()));
+                    any(own) || own.is_none() && !names.is_variant(ty, n)
+                }
+                Def::OfTrait(t, n) => {
+                    let own = names.of_trait.get(&(*t, n.as_str()));
+                    any(own) || own.is_none()
+                }
+                _ => false,
+            })
+    })
 }
 
 impl AstRule for Rule {
@@ -505,8 +567,9 @@ impl AstRule for Rule {
             .into_par_iter()
             .filter_map(|f| {
                 let c = f.crate_index?;
+                let module = Names::module_of(ctx, f);
                 if self.0.callers == Callers::Verified && !verified[c]
-                    || !may_name(f, &needs, c, verified[c])
+                    || !may_name(f, &names, &needs, &module, verified[c])
                 {
                     return None;
                 }
@@ -517,7 +580,7 @@ impl AstRule for Rule {
                     verified: verified[c],
                     inside: takes_code_from_verus(f, verified[c]),
                     env: Env {
-                        module: Names::module_of(ctx, f),
+                        module,
                         self_ty: Ty::Unknown,
                         params: Vec::new(),
                     },
