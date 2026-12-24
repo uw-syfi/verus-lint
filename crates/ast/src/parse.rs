@@ -520,6 +520,10 @@ pub struct TypeDef {
 
 /// One field of a struct, named (`pub a: u64`) or positional (`pub u64` in a tuple struct).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one field"
+)]
 pub struct StructField {
     /// The name; `None` for a positional field.
     pub name: Option<String>,
