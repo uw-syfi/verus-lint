@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.82
+
+- New rule `closed_surface`: a facade crate shows only functions and closed types. Refused are a `pub trait`, a `pub enum`, a
+  generic parameter on a `pub` item or an `impl`, `impl Trait` and `dyn` in an interface, a `pub` field, an impl or derive of a
+  trait outside `traits`, a re-export outside `reexport`, a `cfg` outside `cfg`, a macro outside `macros`, and `#[path]`.
+
 ## 0.8.81
 
 - `unchecked_requires`: `pending = ["<crate dir>"]` turns the rule on crate by crate. Calls from a crate it names stay at

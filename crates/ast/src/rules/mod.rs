@@ -7,6 +7,7 @@ pub mod allow_reason_items;
 pub mod asserted_causes;
 pub mod attributes;
 pub mod capability_hygiene;
+pub mod closed_surface;
 pub mod crate_classes;
 pub mod crate_hygiene;
 pub mod declared_premises;
@@ -314,6 +315,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             capability_hygiene::SUMMARY,
             capability_hygiene::factory,
             capability_hygiene::NAMES,
+        ),
+        (
+            closed_surface::ID,
+            closed_surface::SUMMARY,
+            closed_surface::factory,
+            &[],
         ),
         (
             public_surface::ID,
