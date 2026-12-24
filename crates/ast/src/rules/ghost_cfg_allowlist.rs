@@ -7,7 +7,7 @@
 //!
 //! 1. a ghost-only import: `#[cfg(verus_keep_ghost)]` (or `cfg(all(verus_keep_ghost, <guard>))`,
 //!    `cfg(any(verus_keep_ghost, <feature>))`) on a `use` / `pub use` / `pub(..) use` item, with
-//!    only `allow(..)`, `expect(..)` or allow-only `cfg_attr` attributes in between;
+//!    only `allow(..)`, `expect(..)`, `doc(..)` or allow-only `cfg_attr` attributes in between;
 //! 2. a lint relaxation: `#[cfg_attr(verus_keep_ghost, allow(..))]` or
 //!    `#[cfg_attr(not(verus_keep_ghost), allow(..), ..)]`, inner or outer, where the `allow`s name
 //!    no flag;
@@ -15,7 +15,9 @@
 //!    `::core::compile_error!(..)` (the fully qualified path, which no macro can shadow), where
 //!    `<feature>` is `feature = "<f>"` or `any(feature = "<f>", ..)`.
 //!
-//! A `<feature>` names one of `guard_features` (`*` at either end matches any prefix or suffix);
+//! A `<feature>` names one of `guard_features` (`*` at either end matches any prefix or suffix), alone or with one
+//! more cfg that only narrows it: `all(feature = "<f>", <name> = "..")`, how a planted control named by a compiler
+//! cfg is written (rule `paired_cfg`);
 //! a `<guard>` is a `<feature>` or `not(<feature>)`. A flag inside a macro body (other than
 //! `verus!` and `compile_error!`), in `cfg!`, or in any other attribute is refused. A file may not
 //! shadow the unshadowable macros (`unshadowable`, default `compile_error`) with `macro_rules!`
@@ -149,8 +151,29 @@ impl Rule {
         &self.0.flags[0]
     }
 
-    /// `feature = "<f>"` with `<f>` in `guard_features`.
+    /// A [`Self::is_guard_feature`], or `all(<it>, <name> = "..")`: true only in a build with that feature.
     fn is_feature(&self, toks: &[Tok]) -> bool {
+        let n = toks.len();
+        let pair = n >= 9
+            && ident(&toks[0], "all")
+            && text(&toks[1], "(")
+            && text(&toks[n - 1], ")")
+            && split_top_commas(&toks[2..n - 1]).is_some_and(|a| match a.as_slice() {
+                [guard, [name, eq, value]] => {
+                    self.is_guard_feature(guard)
+                        && name.kind == TokKind::Ident
+                        && !name.is_ident("feature")
+                        && !self.0.flags.iter().any(|f| name.is_ident(f))
+                        && text(eq, "=")
+                        && value.str_value().is_some()
+                }
+                _ => false,
+            });
+        pair || self.is_guard_feature(toks)
+    }
+
+    /// `feature = "<f>"` with `<f>` in `guard_features`.
+    fn is_guard_feature(&self, toks: &[Tok]) -> bool {
         toks.len() == 3
             && ident(&toks[0], "feature")
             && text(&toks[1], "=")
@@ -313,12 +336,15 @@ impl Rule {
         None
     }
 
-    /// `allow(..)`, `expect(..)` or an allow-only `cfg_attr`.
+    /// `allow(..)`, `expect(..)`, `doc(..)` or an allow-only `cfg_attr`.
     fn is_inert_attr(&self, inner: &[Tok]) -> bool {
         if inner.is_empty() {
             return false;
         }
-        if ident(&inner[0], "allow") || ident(&inner[0], "expect") {
+        if ["allow", "expect", "doc"]
+            .iter()
+            .any(|a| ident(&inner[0], a))
+        {
             return inner.len() >= 3
                 && text(&inner[1], "(")
                 && match_delim(inner, 1) == Some(inner.len() - 1);
@@ -521,6 +547,7 @@ mod tests {
             #[cfg(verus_keep_ghost)]\npub(crate) use vstd::seq::Seq;\n\
             #[cfg(all(verus_keep_ghost, not(feature = \"mut-x\")))]\nuse vstd::set::Set;\n\
             #[cfg(any(feature = \"mutant\", verus_keep_ghost))]\n#[allow(unused_imports)]\npub use vstd::map::Map;\n\
+            #[cfg(verus_keep_ghost)]\n#[doc(hidden)]\n/// Text.\n#[doc = \"text\"]\npub use vstd::seq_lib::*;\n\
             #[cfg_attr(verus_keep_ghost, allow(missing_docs))]\nmod enums {}\n\
             #[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\n::core::compile_error!(\"planted\");\n\
             #[cfg(all(any(feature = \"mut-a\", feature = \"mutant\"), not(verus_keep_ghost)))]\n::core::compile_error!(\"planted\");\n\
@@ -584,6 +611,10 @@ mod tests {
                 "#[cfg_attr(not(verus_keep_ghost), allow(verus_keep_ghost))]\nfn f() {}\n",
             ),
             (
+                "flag_in_a_doc_attribute",
+                "m!(#[doc verus_keep_ghost]);\n#[cfg(verus_keep_ghost)]\n#[doc(verus_keep_ghost)]\nuse foo::bar;\n",
+            ),
+            (
                 "rename_compile_error",
                 "use core::panic as compile_error;\n",
             ),
@@ -595,6 +626,47 @@ mod tests {
                 "{name}: no finding of the rule: {d:#?}"
             );
         }
+    }
+
+    /// A control named by a compiler cfg beside the guard feature counts as that feature, with `mutant` alone listed.
+    #[test]
+    fn a_control_by_cfg_counts_as_its_guard_feature() {
+        let run = |src: &str| {
+            let files = [("a/src/lib.rs", src)];
+            check_snippet(
+                "ghost_cfg_allowlist",
+                "guard_features = [\"mutant\"]",
+                &files,
+            )
+            .unwrap()
+        };
+        let good = "all(feature = \"mutant\", coral_mut = \"mut-x\")";
+        let wrapped = "all(feature = \"mutant\", coral_mut = \"mut-x\",)";
+        for src in [
+            format!("#[cfg(all(verus_keep_ghost, not({good})))]\nuse vstd::set::Set;\n"),
+            format!("#[cfg(all(verus_keep_ghost, not({wrapped})))]\nuse vstd::set::Set;\n"),
+            format!("#[cfg(all(verus_keep_ghost, {good}))]\nuse vstd::set::Set;\n"),
+            format!("#[cfg(any({good}, verus_keep_ghost))]\nuse vstd::set::Set;\n"),
+            format!("#[cfg(all({good}, not(verus_keep_ghost)))]\n::core::compile_error!(\"x\");\n"),
+        ] {
+            assert!(run(&src).is_empty(), "{src}: {:#?}", run(&src));
+        }
+        for guard in [
+            "coral_mut = \"mut-x\"",
+            "all(coral_mut = \"mut-x\")",
+            "all(feature = \"other\", coral_mut = \"mut-x\")",
+            "any(feature = \"mutant\", coral_mut = \"mut-x\")",
+            "all(feature = \"mutant\", coral_mut)",
+            "all(feature = \"mutant\", not(coral_mut = \"mut-x\"))",
+            "all(feature = \"mutant\", feature = \"other\")",
+            "all(feature = \"mutant\", coral_mut = \"mut-x\", unix)",
+        ] {
+            let src = format!("#[cfg(all(verus_keep_ghost, not({guard})))]\nuse vstd::set::Set;\n");
+            assert_eq!(run(&src).len(), 1, "{src}");
+        }
+        // The other shapes stay refused around it.
+        let src = format!("#[cfg(all(verus_keep_ghost, not({good})))]\nfn f() {{}}\n");
+        assert_eq!(run(&src).len(), 1);
     }
 
     #[test]

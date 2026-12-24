@@ -11,7 +11,8 @@
 //! * a `#[cfg(..)]` or `#[cfg_attr(..)]` on it, or on an item holding it (an `impl`, a `mod`),
 //!   naming a control feature (a `cfg_attr` that applies only lint levels or docs changes no code and
 //!   does not count) (`features`, globs with `*` at either end; default `mut-*`), as on the
-//!   shipped twin `#[cfg(not(feature = "mut-x"))] fn check(..)`;
+//!   shipped twin `#[cfg(not(feature = "mut-x"))] fn check(..)`, or a control by the compiler cfg
+//!   `cfg_key`, whose value is the control's name: `all(feature = "mutant", <cfg_key> = "mut-x")`;
 //! * such a `cfg`, `cfg_attr` or `cfg!(..)` in its signature or body (a statement, an expression or
 //!   an item it switches), unless it sits in a nested function, which carries it instead; or
 //! * with `sites`, being an expected refusal site: verus-mutants files (each path a `.toml` file or
@@ -21,7 +22,7 @@
 //!   A site with `by = "compiler"` does not count: the compiler refuses it, and it is often a
 //!   function only the planted build has. A site that names no function of its file is a finding.
 //!
-//! **Code that runs.** A `cfg` is read with every control feature, `test`, every `[ast]
+//! **Code that runs.** A `cfg` is read with every control feature and `cfg_key` predicate, `test`, every `[ast]
 //! test_features` feature and every `dev_features` feature (globs: features only development builds
 //! turn on) off. Code it removes then is test code when turning the test and development options on
 //! keeps it (`#[cfg(test)]`, `any(feature = "test-support", feature = "mut-x")`), and planted code
@@ -89,6 +90,9 @@
 //! * `allow`: `[{ file, item, reason }]`, the per-function baseline (`item` is `f` for a free
 //!   function, `Type::f` or `Trait::f` for a method; `reason` says why, non-empty). An entry that
 //!   keeps out no finding is itself a finding, so an entry goes once its function runs or is gone.
+//! * `cfg_key`: the name of a compiler cfg (`--cfg 'planted="mut-x"'`). A predicate `<cfg_key> =
+//!   ".."` is a planted control named by its value, off in a shipped and in a test build. With it,
+//!   `features` may be empty; the feature written beside it belongs in `dev_features`.
 //! * `dev_features`: globs of features only development builds turn on (`dev-*`, `hw-smoke`): code
 //!   gated on them alone is read like test code.
 //! * `help`: replaces the help line.
@@ -109,6 +113,7 @@ use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::forbid_type_pattern::name_matches;
 use crate::rules::no_feature_cfg_in_verus::{match_delim, match_open, split_commas, verus_bodies};
+use crate::rules::paired_cfg::is_name;
 use crate::rules::premise_intro;
 use crate::workspace::{WorkspaceCtx, globset, listed};
 use anyhow::{Result, bail};
@@ -126,6 +131,7 @@ pub const SUMMARY: &str = "an exec function a planted control guards is run by c
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
     NameParam::new("features", NameKind::Feature),
+    NameParam::new("cfg_key", NameKind::Words),
     NameParam::new("dev_features", NameKind::Feature),
     NameParam::new("sites", NameKind::Path),
     NameParam::new("roots", NameKind::Fn),
@@ -153,6 +159,7 @@ struct Witness {
 struct Params {
     #[serde(default = "default_features")]
     features: Vec<String>,
+    cfg_key: Option<String>,
     #[serde(default)]
     sites: Vec<String>,
     #[serde(default)]
@@ -195,7 +202,7 @@ struct Rule {
 /// Build the rule.
 ///
 /// # Errors
-/// Unknown or malformed parameters, an empty `features`, a bad `test_callers` glob, or an `allow`
+/// Unknown or malformed parameters, an empty `features` without a `cfg_key`, a bad `test_callers` glob, or an `allow`
 /// entry without a reason.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     build(ID, t, Mode::Planted)
@@ -204,8 +211,14 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 /// Build either rule (`id` names it in errors).
 pub(crate) fn build(id: &str, t: &toml::Table, mode: Mode) -> Result<Box<dyn AstRule>> {
     let p: Params = params(id, t)?;
-    if p.features.is_empty() {
-        bail!("rule `{id}`: `features` must be non-empty");
+    match &p.cfg_key {
+        None if p.features.is_empty() => {
+            bail!("rule `{id}`: `features` must be non-empty, or `cfg_key` set");
+        }
+        Some(k) if !is_name(k) || k == "feature" || k == "test" => {
+            bail!("rule `{id}`: `cfg_key` must name a compiler cfg, not `{k}`");
+        }
+        _ => {}
     }
     if let Some(a) = p.allow.iter().find(|a| a.reason.trim().is_empty()) {
         bail!(
@@ -1151,6 +1164,45 @@ impl Rule {
         self.p.dev_features.iter().any(|g| name_matches(feature, g))
     }
 
+    /// Is the token the name of the compiler cfg whose value names a control?
+    fn is_cfg_key(&self, t: &Tok) -> bool {
+        self.p.cfg_key.as_deref().is_some_and(|k| t.is_ident(k))
+    }
+
+    /// The line spans of what a predicate on `cfg_key` keeps out of the shipped build. The parser records such spans
+    /// only for predicates on features alone ([`ParsedFile::feature_spans`]); a `use` item is judged by its line.
+    fn key_spans(
+        &self,
+        file: &ParsedFile,
+        nodes: &[Node<'_>],
+        test_feature: &dyn Fn(&str) -> bool,
+    ) -> Vec<(u32, u32)> {
+        let toks = &file.tokens;
+        if !toks.iter().any(|t| self.is_cfg_key(t)) {
+            return Vec::new();
+        }
+        let mut out: Vec<(u32, u32)> = nodes
+            .iter()
+            .filter(|n| {
+                (n.planted || n.test) && toks[n.head..n.start].iter().any(|t| self.is_cfg_key(t))
+            })
+            .map(|n| (toks[n.head].line, toks[n.end].line))
+            .collect();
+        for at in (0..toks.len()).filter(|&k| toks[k].is_punct("#")) {
+            let Some(attr) = self.attr(toks, at, test_feature) else {
+                continue;
+            };
+            let shipped = attr.cfg.is_none_or(|v| Value::gate(v) == Gate::Shipped);
+            if attr.inner || shipped || !toks[at..attr.end].iter().any(|t| self.is_cfg_key(t)) {
+                continue;
+            }
+            if let Some(last) = item_end(toks, attr.end + 1) {
+                out.push((toks[at].line, toks[last].line));
+            }
+        }
+        out
+    }
+
     /// The value of the predicate `toks`, and the control features it names. `test_feature`: is a
     /// feature in `[ast] test_features` for this file's crate?
     fn eval(
@@ -1194,6 +1246,16 @@ impl Rule {
             return Value {
                 shipped: Tri::False,
                 test: Tri::True,
+            };
+        }
+        if self.is_cfg_key(first)
+            && toks.get(1).is_some_and(|t| t.is_punct("="))
+            && let Some(v) = toks.get(2).and_then(Tok::str_value)
+        {
+            named.insert(v.to_string());
+            return Value {
+                shipped: Tri::False,
+                test: Tri::False,
             };
         }
         if first.is_ident("feature")
@@ -1256,7 +1318,7 @@ impl Rule {
                 });
                 for piece in pieces.into_iter().filter(|_| !lint_only) {
                     for (at, tok) in piece.iter().enumerate() {
-                        if tok.is_ident("feature") {
+                        if tok.is_ident("feature") || self.is_cfg_key(tok) {
                             self.eval(&piece[at..], test_feature, &mut attr.controls);
                         }
                     }
@@ -1402,6 +1464,12 @@ impl Rule {
             || module_gate == Some(Gate::Test);
         let lines = self.line_gates(file, file_test, &test_feature);
         let mut nodes = self.file_nodes(file, file_test, &test_feature);
+        let key_spans = self.key_spans(file, &nodes, &test_feature);
+        // Is the `use` item at the line in the shipped build?
+        let shipped_use = |line: u32| {
+            lines.at(line) == Gate::Shipped
+                && !key_spans.iter().any(|&(a, b)| a <= line && line <= b)
+        };
         let ghost = ghost_tokens(toks);
         // The closing token of each opening one, and the groups open at the walk's token.
         let mut close_of = vec![usize::MAX; toks.len()];
@@ -1429,18 +1497,14 @@ impl Rule {
         let renames: HashMap<&'a str, &'a str> = file
             .use_renames
             .iter()
-            .filter(|r| lines.at(r.line) == Gate::Shipped)
+            .filter(|r| shipped_use(r.line))
             .map(|r| (r.rename.as_str(), r.name.as_str()))
             .collect();
         // What a bare `f` can name here: the file's free functions, its `use` imports, a glob.
         let local_free: HashSet<&'a str> = file.fns.iter().map(|x| x.name.as_str()).collect();
         let mut imported: HashMap<&'a str, Vec<Option<&'a str>>> = HashMap::new();
         let mut glob = false;
-        for u in file
-            .use_paths
-            .iter()
-            .filter(|u| lines.at(u.line) == Gate::Shipped)
-        {
+        for u in file.use_paths.iter().filter(|u| shipped_use(u.line)) {
             let segs: Vec<&'a str> = u.path.split("::").collect();
             match segs.as_slice() {
                 [.., "*"] => glob = true,
@@ -1553,7 +1617,7 @@ impl Rule {
                     }
                     at += 1;
                 }
-                if visible && lines.at(tok.line) == Gate::Shipped {
+                if visible && shipped_use(tok.line) {
                     let item = &toks[from + 1..at.min(toks.len())];
                     for (k, t) in item.iter().enumerate() {
                         let next = item.get(k + 1);
@@ -3036,6 +3100,108 @@ mod tests {
             d.len() == 1 && d[0].contains("::window_ok: ") && d[0].contains("nothing calls it"),
             "{d:#?}"
         );
+    }
+
+    /// The one form of a control named by a compiler cfg, for the control `$name`.
+    fn by_key(name: &str) -> String {
+        format!("all(feature = \"mutant\", coral_mut = \"{name}\")")
+    }
+
+    const KEYED: &str = "cfg_key = \"coral_mut\"\nfeatures = []\ndev_features = [\"mutant\"]\n";
+
+    /// `src` with each `feature = "mut-x"` written as [`by_key`] writes it.
+    fn keyed(src: &str) -> String {
+        let mut out = String::new();
+        let mut rest = src;
+        while let Some((a, b)) = rest.split_once("feature = \"mut-") {
+            let (name, tail) = b.split_once('"').unwrap();
+            out += a;
+            out += &by_key(&format!("mut-{name}"));
+            rest = tail;
+        }
+        out + rest
+    }
+
+    #[test]
+    fn a_control_by_cfg_key_gives_the_findings_of_a_control_by_feature() {
+        const NONE: &str = "fn main() {}\n";
+        // The call sites that decide: the shipped twin, a planted `use`, a planted caller, a planted module's file.
+        let two = "pub mod a { pub fn check(u: u64) -> bool { cfg!(not(feature = \"mut-a\")) } }\n\
+                   pub mod b { pub fn check(u: u64) -> bool { cfg!(not(feature = \"mut-b\")) } }\n";
+        let import = "#[cfg(not(feature = \"mut-use\"))]\nuse coral::limits::a::check;\n\
+                      #[cfg(feature = \"mut-use\")]\nuse coral::limits::b::check;\nfn main() { check(1); }\n";
+        let rename = "#[cfg(feature = \"mut-use\")]\nuse coral::limits::window_ok as w;\nfn main() { w(1); }\n";
+        let in_fn = "#[cfg(feature = \"mut-use\")]\nfn planted() {\n    use coral::limits::window_ok as w;\n}\nfn main() { w(1); }\n";
+        let in_mod = "#[cfg(feature = \"mut-use\")]\nmod planted {\n    use coral::limits::window_ok as w;\n}\nfn main() { w(1); }\n";
+        let twins = "#[cfg(not(feature = \"mut-window\"))]\npub fn window_ok(u: u64) -> bool { u > 4 }\n\
+                     #[cfg(feature = \"mut-window\")]\npub fn window_ok(u: u64) -> bool { true }\n\
+                     #[cfg(any(test, feature = \"mut-forge\"))]\nfn planted_forge() { window_ok(1); }\n";
+        let on_impl = "#[cfg_attr(feature = \"mut-c\", verifier::external_body)]\npub fn trusted() -> bool { true }\n\
+                       #[cfg(not(feature = \"mut-impl\"))]\nimpl W {\n    pub fn check(&self) -> bool { true }\n}\n";
+        let file = "#![cfg(feature = \"mut-file\")]\npub fn calls() { window_ok(1); }\n";
+        let trees: [(&[(&str, &str)], usize); 9] = [
+            (&[(LIB, CHECK), (MAIN, NONE)], 1),
+            (
+                &[
+                    (LIB, CHECK),
+                    (MAIN, "fn main() { coral::limits::window_ok(5); }\n"),
+                ],
+                0,
+            ),
+            (&[(LIB, two), (MAIN, import)], 1),
+            (&[(LIB, CHECK), (MAIN, rename)], 1),
+            (&[(LIB, CHECK), (MAIN, in_fn)], 1),
+            (&[(LIB, CHECK), (MAIN, in_mod)], 1),
+            (&[(LIB, twins), (MAIN, NONE)], 1),
+            (&[(LIB, on_impl), (MAIN, NONE)], 2),
+            (
+                &[(LIB, CHECK), ("boot/src/planted.rs", file), (MAIN, NONE)],
+                1,
+            ),
+        ];
+        for (files, want) in trees {
+            let old = run(files, "dev_features = [\"mutant\"]\n");
+            let new: Vec<(&str, String)> = files.iter().map(|(p, s)| (*p, keyed(s))).collect();
+            let new: Vec<(&str, &str)> = new.iter().map(|(p, s)| (*p, s.as_str())).collect();
+            assert_eq!(old.len(), want, "{files:#?} {old:#?}");
+            assert_eq!(run(&new, KEYED), old, "{new:#?}");
+            // Without `cfg_key` the new form names no control, and the lists of the old form say nothing of it.
+            assert!(
+                run(&new, "dev_features = [\"mutant\"]\n").is_empty(),
+                "{new:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_only_the_control_switch_gates_calls_nothing() {
+        // `mutant` without a control is no shipped build either: its code is no caller, and it is no control itself.
+        let lib = keyed(CHECK);
+        let main = "#[cfg(feature = \"mutant\")]\nfn helper() { coral::limits::window_ok(1); }\nfn main() { helper(); }\n";
+        let d = run(&[(LIB, &lib), (MAIN, main)], KEYED);
+        assert!(
+            d.len() == 1 && d[0].contains("only test code calls it"),
+            "{d:#?}"
+        );
+        let main = main.replace("mutant", "fast");
+        let d = run(&[(LIB, &lib), (MAIN, &main)], KEYED);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn a_bad_cfg_key_is_refused() {
+        for inst in [
+            "cfg_key = \"\"\n",
+            "cfg_key = \"feature\"\n",
+            "cfg_key = \"test\"\n",
+            "cfg_key = \"a b\"\n",
+            "cfg_key = 1\n",
+        ] {
+            assert!(
+                check_snippet("planted_controls_reached", inst, &[(LIB, CHECK)]).is_err(),
+                "{inst}"
+            );
+        }
     }
 
     #[test]

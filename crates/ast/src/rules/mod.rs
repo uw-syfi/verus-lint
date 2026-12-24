@@ -38,6 +38,7 @@ pub mod no_trivial_spec_body;
 pub mod no_unused_spec_param;
 pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
+pub mod paired_cfg;
 pub mod pinned_uninterp_keys;
 pub mod plain_beside_trusted;
 pub mod plain_exec_fns;
@@ -77,7 +78,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 58] = [
+    let all: [BuiltIn; 59] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -317,6 +318,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             ghost_cfg_allowlist::SUMMARY,
             ghost_cfg_allowlist::factory,
             ghost_cfg_allowlist::NAMES,
+        ),
+        (
+            paired_cfg::ID,
+            paired_cfg::SUMMARY,
+            paired_cfg::factory,
+            paired_cfg::NAMES,
         ),
         (
             capability_hygiene::ID,

@@ -713,6 +713,23 @@ mod tests {
     }
 
     #[test]
+    fn the_cfg_of_planted_controls_must_be_code() {
+        let rules = "[ast.rules.run]\nkind = \"planted_controls_reached\"\ncfg_key = \"coral_mut\"\nfeatures = []\ndev_features = [\"mutant\"]\n\
+                     [ast.rules.form]\nkind = \"paired_cfg\"\nkey = \"coral_mut\"\nwith = 'feature = \"mutant\"'\nvalues = \"mut-[a-z]+\"\n";
+        let src = format!(
+            "{SRC}#[cfg(all(feature = \"mutant\", coral_mut = \"mut-a\"))]\nfn planted() {{}}\n"
+        );
+        assert_eq!(found(rules, &src), NONE);
+        let got = found(&rules.replace("coral_mut", "coral_mutt"), &src);
+        assert!(
+            got.len() == 2
+                && got[0].contains("`key` names `coral_mutt`, which is nowhere in the code")
+                && got[1].contains("`cfg_key` names `coral_mutt`, which is nowhere in the code"),
+            "{got:#?}"
+        );
+    }
+
+    #[test]
     fn an_absent_entry_the_rule_does_not_use_is_refused() {
         let got = found(&ensures("[\"served\"]", "absent = [\"step_done\"]"), SRC);
         assert_eq!(
