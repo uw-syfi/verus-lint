@@ -11,7 +11,8 @@
 - Each built-in rule says which of its parameters hold names (`pub const NAMES`). A project rule says so with
   `RuleRegistry::register_with_names`; `rule_names` refuses an instance of a rule that never did.
 - `capability_hygiene`: a type in `tracked_types` is itself a capability (a struct or an enum: no `pub` field, no
-  `Copy`, `Clone` or `Default`); before, only a struct that holds one was. `ghost_state_listed` globs files in which
+  `Copy`, `Clone` or `Default`); before, only a struct that holds one was. `open_carriers = true` (default
+  false) allows `pub` fields on a struct that only carries a listed type and has no type invariant. `ghost_state_listed` globs files in which
   each `pub` struct with ghost state that is not `pub` is named in `tracked_types` or `exempt`.
 - `forbid_path_in_external_body_ensures`: also judges `axiom fn` and `assume_specification`. Parser:
   `AssumeSpecInfo::ensures`.

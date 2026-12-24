@@ -4,10 +4,13 @@
 //! with one of `type_invariant_attrs` (default `verifier::type_invariant`), or when one of its
 //! fields holds a `tracked_types` type inside one of `tracked_wrappers` (default `Tracked`):
 //! `Tracked<DevWritePerm>`, `Tracked<Option<HostPerm>>`. A `tracked_types` type of the workspace (a struct or an enum)
-//! is itself a capability, whatever it holds. A capability has no `pub` field (a
-//! caller could build or edit one without the invariant) and neither derives nor implements any
-//! of `forbid_traits` (default `Copy`, `Clone`, `Default`: a copy duplicates the authority, a
-//! default forges it). `exempt` names shared-read tokens that may be copied by design.
+//! is itself a capability, whatever it holds. A capability has no `pub` field (a caller could build or edit one
+//! without the invariant) and neither derives nor implements any of `forbid_traits` (default `Copy`, `Clone`,
+//! `Default`: a copy duplicates the authority, a default forges it). `exempt` names shared-read tokens that may be
+//! copied by design.
+//!
+//! With `open_carriers = true` (default false) a struct that only carries a listed type, and has no type invariant,
+//! may have `pub` fields: a caller must hold the capability it carries to build one. It is still never copied.
 //!
 //! Two kinds of struct carry no authority, so copying one keeps its invariant and grants
 //! nothing:
@@ -103,6 +106,8 @@ struct Params {
     exempt: Vec<String>,
     #[serde(default)]
     ghost_state_listed: Vec<String>,
+    #[serde(default)]
+    open_carriers: bool,
     #[serde(default = "default_forbid")]
     forbid_traits: Vec<String>,
     #[serde(default = "default_value")]
@@ -349,14 +354,20 @@ impl AstRule for Rule {
         let help = "a capability is moved, never copied or built from parts: keep fields private, \
                     drop the derive or impl (or make every field a plain value)";
         for (path, krate, t) in structs {
-            let tracked = self.0.tracked_types.contains(&t.name)
-                || t.fields.iter().any(|x| self.tracked_perm(&x.tree));
-            if !(tracked || inv.contains(&(krate, t.name.as_str())))
-                || self.0.exempt.contains(&t.name)
-            {
+            let carries = t.fields.iter().any(|x| self.tracked_perm(&x.tree));
+            let listed = self.0.tracked_types.contains(&t.name);
+            let tracked = carries || listed;
+            let invariant = inv.contains(&(krate, t.name.as_str()));
+            if !(tracked || invariant) || self.0.exempt.contains(&t.name) {
                 continue;
             }
-            for (k, fl) in t.fields.iter().enumerate().filter(|(_, x)| x.public) {
+            let open = self.0.open_carriers && carries && !invariant;
+            for (k, fl) in t
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| !open && x.public)
+            {
                 let shown = fl.name.clone().unwrap_or_else(|| k.to_string());
                 out.push(
                     Diagnostic::at(
@@ -453,6 +464,29 @@ mod tests {
             m.iter()
                 .any(|x| x.contains("`DevWritePerm` must not expose `pub` field `n`")),
             "{m:?}"
+        );
+    }
+
+    #[test]
+    fn an_open_carrier_may_have_pub_fields_and_is_never_copied() {
+        let src = "verus! {\n#[derive(Clone)]\npub struct Held { pub p: Tracked<Seq<&HostPerm>> }\n\
+                   pub struct Bound { pub p: Tracked<HostPerm> }\n\
+                   impl Bound { #[verifier::type_invariant] spec fn inv(self) -> bool { true } }\n\
+                   pub tracked struct HostPerm { pub ghost n: nat }\n}\n";
+        let at = |open: &str| {
+            let inst = format!("{INST}\n{open}");
+            let d =
+                check_snippet("capability_hygiene", &inst, &[("core/a/src/a.rs", src)]).unwrap();
+            d.into_iter().map(|d| d.message).collect::<Vec<_>>()
+        };
+        assert_eq!(at("").len(), 4, "{:?}", at(""));
+        assert_eq!(
+            at("open_carriers = true"),
+            [
+                "capability struct `Held` must not implement `Clone`",
+                "capability struct `Bound` must not expose `pub` field `p`",
+                "capability struct `HostPerm` must not expose `pub` field `n`",
+            ]
         );
     }
 
