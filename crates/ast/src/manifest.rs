@@ -48,7 +48,7 @@ pub fn under(dir: &str, path: &str) -> String {
 }
 
 /// `path` from directory `dir`, with `.` and `..` taken out; `None` when it leaves the workspace.
-fn resolve(dir: &str, path: &str) -> Option<String> {
+pub fn resolve(dir: &str, path: &str) -> Option<String> {
     if path.starts_with('/') {
         return None;
     }

@@ -18,8 +18,9 @@
 //! `tests` do not narrow it, so no crate is left out unsaid.
 //!
 //! With a `tiers` table the rule also judges what each crate uses, by its normal and build dependencies (every spelling
-//! Cargo reads: renamed, `workspace = true`, `[target.*]`, optional). A file of another crate that `#[path]` compiles into
-//! it is such a use too. Test dependencies are not judged.
+//! Cargo reads: renamed, `workspace = true`, `[target.*]`, optional). A file of another crate that it compiles as its own is
+//! such a use too: by `#[path]`, or as the `path` of `[lib]` or `[[bin]]` or the build script. Test dependencies are not
+//! judged.
 //!
 //! | A crate that is | may use |
 //! | --- | --- |
@@ -37,6 +38,11 @@
 //!
 //! A verified or an assembly crate also holds no `external_body` and no `unsafe`, tests included. Every entry names one
 //! crate, package or item, never a glob, and an entry that decides nothing is a finding, so the exceptions only shrink.
+//!
+//! These two words are all it looks for: that a crate is verified says no more here. Other rules judge the rest:
+//! `tcb_boundary` (`assume`, `admit`, `assume_specification`, `axiom fn`), `attributes` (`verifier::external`),
+//! `unread_mod` and `declared_reads` (`include!` and other files a build reads). No rule judges where a package comes from
+//! (a fork, `[patch]`).
 //!
 //! ```toml
 //! [ast.rules.crate-classes]

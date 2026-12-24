@@ -1,7 +1,7 @@
 //! The `tiers` table of `crate_classes`: which crate may use which, and what a verified crate may not hold.
 
 use crate::diag::Diagnostic;
-use crate::manifest::{Source, dependencies, read, under};
+use crate::manifest::{Source, dependencies, read, resolve, under};
 use crate::modules::Place;
 use crate::parse::FnMode;
 use crate::pattern::Pattern;
@@ -12,6 +12,7 @@ use anyhow::{Result, bail};
 use globset::GlobSet;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use toml::{Table, Value};
 
 /// What no verified crate holds.
 const TRUSTED_WORDS: [&str; 2] = ["external_body", "unsafe"];
@@ -119,6 +120,22 @@ impl Tier {
 /// `entry` is a glob, so it names no one crate.
 fn is_glob(entry: &str) -> bool {
     entry.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+/// `path` of a target's table.
+fn path(target: &Value) -> Option<&str> {
+    target.get("path").and_then(Value::as_str)
+}
+
+/// The files the manifest `doc` names as the root of a library, a program or the build script, each with its key.
+fn targets(doc: &Table) -> Vec<(&'static str, &str)> {
+    let lib = doc.get("lib").and_then(path).map(|p| ("[lib] path", p));
+    let bins = doc.get("bin").and_then(Value::as_array);
+    let bins = bins.into_iter().flatten().filter_map(path);
+    let build = doc.get("package").and_then(|p| p.get("build"));
+    let build = build.and_then(Value::as_str).map(|p| ("package.build", p));
+    let bins = bins.map(|p| ("[[bin]] path", p));
+    lib.into_iter().chain(bins).chain(build).collect()
 }
 
 /// One run over a workspace.
@@ -287,7 +304,7 @@ impl<'a> Run<'a> {
                 .or_insert_with(|| (what.to_string(), vec![]));
             places.push(at);
         }
-        for (dir, at) in self.mounted(c) {
+        for (dir, at) in self.mounted(c, &doc) {
             if let Some(what) = self.used(c, tier, &dir) {
                 let (_, places) = found
                     .entry(dir)
@@ -327,32 +344,37 @@ impl<'a> Run<'a> {
         (!tier.may_use(to)).then(|| to.word())
     }
 
-    /// The crates whose files `c` compiles as its own by `#[path]`, outside test code, each with the place: that needs no
-    /// line in the manifest.
-    fn mounted(&self, c: &CrateInfo) -> Vec<(String, String)> {
-        let mut out = Vec::new();
+    /// The crates whose files `c` compiles as its own, outside test code, each with the place that says so: the `path` of a
+    /// library or a program in its manifest `doc`, its build script, or a `#[path]`. No dependency line names them.
+    fn mounted(&self, c: &CrateInfo, doc: &Table) -> Vec<(String, String)> {
+        let mut places: Vec<(String, String)> = targets(doc)
+            .into_iter()
+            .filter_map(|(key, path)| Some((resolve(&c.dir, path)?, format!("`{key}`"))))
+            .collect();
         let files = self.ctx.crate_files_all(c);
         for f in files.filter(|f| !f.is_test_file && !self.tests.contains(f.path.as_str())) {
             for m in f.mods.iter().filter(|m| m.external && !m.cfg_test) {
                 if f.is_test_line(m.line) {
                     continue;
                 }
-                for file in Place::by_name(&f.path).candidates(m).unwrap_or_default() {
-                    let holds = |c: &&CrateInfo| {
-                        let rest = file.path.strip_prefix(&c.dir);
-                        c.dir.is_empty() || rest.is_some_and(|r| r.starts_with('/'))
-                    };
-                    let home = self.ctx.crates().iter().filter(holds);
-                    if let Some(home) = home.max_by_key(|c| c.dir.len())
-                        && home.dir != c.dir
-                    {
-                        let at = format!("`#[path]` at {}:{}", f.path, m.line);
-                        out.push((home.dir.clone(), at));
-                    }
-                }
+                let files = Place::by_name(&f.path).candidates(m).unwrap_or_default();
+                let at = format!("`#[path]` at {}:{}", f.path, m.line);
+                places.extend(files.into_iter().map(|file| (file.path, at.clone())));
             }
         }
-        out
+        let home = |path: &str| {
+            let holds = |c: &&CrateInfo| {
+                let rest = path.strip_prefix(&c.dir);
+                c.dir.is_empty() || rest.is_some_and(|r| r.starts_with('/'))
+            };
+            let crates = self.ctx.crates().iter().filter(holds);
+            crates.max_by_key(|c| c.dir.len()).map(|c| c.dir.clone())
+        };
+        places
+            .into_iter()
+            .filter_map(|(path, at)| Some((home(&path)?, at)))
+            .filter(|(dir, _)| *dir != c.dir)
+            .collect()
     }
 
     /// Every trusted word in any file of `c`, tests included.

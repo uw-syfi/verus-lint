@@ -310,6 +310,53 @@ fn a_file_of_another_crate_mounted_by_path_is_an_edge() {
 }
 
 #[test]
+fn a_target_whose_file_is_another_crates_is_an_edge() {
+    let cases = [
+        (
+            "[lib]\npath = \"../tcb/ffi/src/lib.rs\"\n",
+            "`tcb/ffi`, a trusted crate (`[lib] path`)",
+        ),
+        (
+            "[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\n[[bin]]\nname = \"b\"\npath = \"src/../../server/src/lib.rs\"\n",
+            "`server`, a shell (`[[bin]] path`)",
+        ),
+    ];
+    for (more, says) in cases {
+        one(
+            &judge(TIERS, &tree(&[("engine", more)])),
+            &["engine/Cargo.toml", says],
+        );
+    }
+    let build = |to: &str| {
+        let mut files = tree(&[]);
+        let own = files
+            .iter_mut()
+            .find(|(p, _)| p == "engine/Cargo.toml")
+            .unwrap();
+        own.1 = own
+            .1
+            .replace("[package]\n", &format!("[package]\nbuild = \"{to}\"\n"));
+        judge(TIERS, &files)
+    };
+    one(
+        &build("../model/build.rs"),
+        &["`model`, a proposer (`package.build`)"],
+    );
+    // Its own files, a verified crate's, and a test's.
+    assert_eq!(build("build/main.rs"), Vec::<String>::new());
+    for more in [
+        "[lib]\npath = \"src/lib.rs\"\n",
+        "[[bin]]\nname = \"a\"\npath = \"../core/src/lib.rs\"\n",
+        "[[test]]\nname = \"a\"\npath = \"../server/src/lib.rs\"\n",
+    ] {
+        assert_eq!(
+            judge(TIERS, &tree(&[("engine", more)])),
+            Vec::<String>::new()
+        );
+    }
+}
+
+#[test]
 fn two_tables_with_one_edge_are_one_finding() {
     let more = "key.workspace = true\n[build-dependencies]\nkey.workspace = true\n";
     one(

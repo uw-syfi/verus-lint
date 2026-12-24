@@ -3,7 +3,7 @@
 ## 0.8.92
 
 - `crate_classes`: a `tiers` table says which crate may use which, by its normal and build dependencies (renamed,
-  `workspace = true`, `[target.*]` and optional ones too) and by files it mounts from them with `#[path]`. A verified crate uses verified, `ground` and `data` crates and
+  `workspace = true`, `[target.*]` and optional ones too) and by files of theirs it compiles as its own (`#[path]`, a target's `path`, the build script). A verified crate uses verified, `ground` and `data` crates and
   holds no `external_body` and no `unsafe`; a trusted crate, or an `assembly` crate (a verified one that picks a trusted
   one), also uses those and the packages `outside` lists for it; none of them uses a proposer or a shell. A ground crate
   has no executable function. `exceptions` names each breach of today, an edge or an item, with the task that removes
