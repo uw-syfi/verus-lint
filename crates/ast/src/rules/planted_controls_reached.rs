@@ -43,8 +43,13 @@
 //! `proc_macro_derive` or `proc_macro_attribute`, and a method of an impl of a trait the workspace
 //! does not define (the compiler or a dependency calls `drop`, `fmt`, `next` or `from` unnamed).
 //! Run code is the body, signature and own outer attributes of a function that runs, and code
-//! outside every function (a `const`, `static`, `macro_rules!` body, an attribute of a non-function
+//! outside every function (a `const`, `static`, an attribute of a non-function
 //! item: any identifier there, not only calls; a `use` item and a `mod` name do not count). A
+//! `macro_rules!` body outside every function is read where the macro is used: its words count once
+//! run code names the macro (`m!` or `m` handed to another macro), and a function written in it is
+//! run code once run code also mentions a function of its name. In an impl of a trait the workspace
+//! does not define, as an entry point above, or with a name the macro is given (`fn $f`), it is run
+//! code as soon as the macro is used. A
 //! mention is an identifier token, resolved by how it is written:
 //! * `f` alone (a call, or `f` passed as a value): the file's own free functions `f` and the
 //!   functions its `use` items import as `f` (resolved as `Q::f` by the import's path); with neither,
@@ -75,8 +80,9 @@
 //! checks: a run function's `.check` runs every trait method `check` and every inherent `check` its
 //! crate can name; a free `check` named under a glob
 //! import or in a macro body runs every free `check`; `Q::check` runs every `check` of a module named
-//! `Q`; any identifier outside every function counts (a struct field, a constant nothing reads), and
-//! so does a closure parameter, `for` or `match` binding named like a function; a call under
+//! `Q`; a function written in a used macro runs with any mention of its name, whatever type it is
+//! called on, and a macro is used by any mention of its name; any identifier outside every function
+//! counts (a struct field, a constant nothing reads), and so does a closure parameter, `for` or `match` binding named like a function; a call under
 //! `if cfg!(feature = "mut-x") { .. }` counts; a method of an impl of a trait outside the workspace is
 //! an entry point and never judged; a `main` in `examples/`, `benches/`, `build.rs` or a `.rs` file
 //! no module declares is an entry point.
@@ -881,6 +887,8 @@ struct Node<'a> {
     controls: BTreeSet<String>,
     /// Mentions its own tokens make (a nested function's are its own).
     mentions: HashSet<Mention<'a>>,
+    /// The workspace's macros its own tokens name.
+    macros: HashSet<&'a str>,
     /// The trait whose body holds it.
     trait_name: Option<&'a str>,
     /// The module names it lives under (its inline `mod`'s, else its file's), and its crate's name
@@ -973,8 +981,65 @@ impl Node<'_> {
     }
 }
 
+/// What stands in front of a function's `fn`.
+#[derive(Default)]
+struct FnFront {
+    /// Index of the first token of its outer attributes and modifiers (its `fn` without any).
+    head: usize,
+    entry: bool,
+    test: bool,
+    planted: bool,
+    controls: BTreeSet<String>,
+}
+
+/// What the impl around a function implements.
+#[derive(Default, Clone, Copy)]
+enum ImplOf<'a> {
+    /// No trait, or there is no impl.
+    #[default]
+    Nothing,
+    Trait(&'a str),
+    /// A trait the macro is given.
+    Given,
+}
+
+/// A function written in a `macro_rules!` body.
+#[derive(Default)]
+struct MacroFn<'a> {
+    /// Its name; `None` when the macro is given it (`fn $f`).
+    name: Option<&'a str>,
+    /// An entry point by its own attributes or modifiers, or `main`.
+    entry: bool,
+    of: ImplOf<'a>,
+    /// Test or planted code: it runs nothing.
+    skip: bool,
+    mentions: HashSet<Mention<'a>>,
+    macros: HashSet<&'a str>,
+}
+
+/// A `macro_rules!` body outside every function, read where the macro is used (rule
+/// `planted_controls_reached`).
+#[derive(Default)]
+struct MacroBody<'a> {
+    /// What it mentions outside its functions.
+    mentions: HashSet<Mention<'a>>,
+    macros: HashSet<&'a str>,
+    fns: Vec<MacroFn<'a>>,
+}
+
+/// Where a function of a macro body stands: its first and last token.
+struct MacroFnSpan<'a> {
+    first: usize,
+    last: usize,
+    found: MacroFn<'a>,
+}
+
 /// Facts of the whole workspace the per-file pass reads.
 struct Pre<'a> {
+    /// Names of the `macro_rules!` macros (rule `planted_controls_reached`).
+    macros: HashSet<&'a str>,
+    /// Names of the functions written in their bodies.
+    macro_fns: HashSet<&'a str>,
     /// Names of exec functions and of re-export renames: the only names worth recording.
     known: HashSet<&'a str>,
     /// Per file path: its module names (its file's, `#[path]` names, its crate's at a crate root).
@@ -992,6 +1057,10 @@ struct Graph<'a> {
     nodes: Vec<Node<'a>>,
     /// Mentions outside every function in shipped code.
     top: HashSet<Mention<'a>>,
+    /// The workspace's macros that shipped code outside every function names.
+    top_macros: HashSet<&'a str>,
+    /// Name -> the bodies of the shipped macros so named.
+    macros: HashMap<&'a str, Vec<MacroBody<'a>>>,
     /// Names mentioned in test code.
     in_tests: HashSet<&'a str>,
     /// Trait names the workspace defines.
@@ -1013,6 +1082,10 @@ impl Graph<'_> {
     fn merge(mut self, other: Self) -> Self {
         self.nodes.extend(other.nodes);
         self.top.extend(other.top);
+        self.top_macros.extend(other.top_macros);
+        for (name, bodies) in other.macros {
+            self.macros.entry(name).or_default().extend(bodies);
+        }
         for (name, ms) in other.groups {
             self.groups.entry(name).or_default().extend(ms);
         }
@@ -1100,6 +1173,78 @@ fn mention(toks: &[Tok], at: usize) -> Mention<'_> {
         return Mention::Path(ident(q), name);
     }
     Mention::Bare(name)
+}
+
+/// The names of the `macro_rules!` macros, and of the functions written in their bodies.
+fn macro_names(files: &[ParsedFile]) -> (HashSet<&str>, HashSet<&str>) {
+    let (mut macros, mut fns) = (HashSet::new(), HashSet::new());
+    for f in files {
+        let toks = &f.tokens;
+        for (open, close) in macro_bodies(toks) {
+            macros.insert(ident(&toks[open - 1]));
+            fns.extend(
+                (open..close)
+                    .filter(|&k| toks[k].is_ident("fn") && toks[k + 1].kind == TokKind::Ident)
+                    .map(|k| ident(&toks[k + 1])),
+            );
+        }
+    }
+    (macros, fns)
+}
+
+/// The last token of the function whose `fn` is at `from`, in a macro body: the `}` of its body, or its `;`. A brace
+/// group that an expression of its clauses goes on after (`requires match x { .. } == y`), or that the body follows
+/// (`ensures match x { .. } { .. }`), is no body.
+fn macro_fn_end(toks: &[Tok], from: usize) -> Option<usize> {
+    let mut k = from + 1;
+    while k < toks.len() {
+        match toks[k].kind {
+            TokKind::Open => {
+                let close = match_delim(toks, k)?;
+                let goes_on = toks.get(close + 1).is_some_and(|t| {
+                    [
+                        ",", ".", "&", "|", "=", "+", "-", "*", "/", "<", ">", "?", ")", "{",
+                    ]
+                    .iter()
+                    .any(|p| t.is_punct(p))
+                });
+                if toks[k].is_punct("{") && !goes_on {
+                    return Some(close);
+                }
+                k = close;
+            }
+            TokKind::Close => return Some(k.saturating_sub(1)),
+            _ if toks[k].is_punct(";") => return Some(k),
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// What the impl whose `{` is at `open` implements, `impl` at `from`.
+fn impl_of(toks: &[Tok], from: usize, open: usize) -> ImplOf<'_> {
+    let mut depth = 0usize;
+    let mut last: Option<usize> = None;
+    for k in from + 1..open {
+        let t = &toks[k];
+        match t.kind {
+            TokKind::Open => depth += 1,
+            TokKind::Close => depth = depth.saturating_sub(1),
+            _ if t.is_punct("<") => depth += 1,
+            _ if t.is_punct(">") && !toks[k - 1].is_punct("-") => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            // `for<'a>` is a bound, not the end of the trait.
+            _ if t.is_ident("for") && !toks.get(k + 1).is_some_and(|n| n.is_punct("<")) => {
+                return last
+                    .filter(|&l| !toks[l - 1].is_punct("$"))
+                    .map_or(ImplOf::Given, |l| ImplOf::Trait(ident(&toks[l])));
+            }
+            TokKind::Ident => last = Some(k),
+            _ => {}
+        }
+    }
+    ImplOf::Nothing
 }
 
 /// The token ranges `(open, close)` of every `macro_rules!` body.
@@ -1400,6 +1545,7 @@ impl Rule {
                         || self.p.roots.iter().any(|r| name_matches(&info.name, r))),
                 controls: BTreeSet::new(),
                 mentions: HashSet::new(),
+                macros: HashSet::new(),
                 trait_name: None,
                 modules: Vec::new(),
                 nested: false,
@@ -1410,45 +1556,111 @@ impl Rule {
                     .map(|n| (n, start, end))
                     .collect(),
             };
-            // Back over modifiers (`pub(crate)`, `extern "C"`) and outer attributes.
-            let mut head = start;
-            while head > 0 {
-                let tok = &toks[head - 1];
-                if tok.kind == TokKind::Ident && MODIFIERS.contains(&ident(tok)) {
-                    node.entry |= self.mode == Mode::Planted && tok.is_ident("extern");
-                    head -= 1;
-                } else if tok.kind == TokKind::Literal {
-                    head -= 1;
-                } else if tok.is_punct(")") {
-                    match match_open(toks, head - 1) {
-                        Some(open) => head = open,
-                        None => break,
-                    }
-                } else if tok.is_punct("]")
-                    && let Some(open) = match_open(toks, head - 1)
-                    && open > 0
-                    && toks[open - 1].is_punct("#")
-                {
-                    head = open - 1;
-                    if let Some(attr) = self.attr(toks, head, test_feature) {
-                        let (entry, test) = marker(toks, head, attr.end);
-                        node.entry |= self.mode == Mode::Planted && entry;
-                        node.test |= test;
-                        match attr.cfg.map(Value::gate) {
-                            Some(Gate::Test) => node.test = true,
-                            Some(Gate::Planted) => node.planted = true,
-                            _ => {}
-                        }
-                        node.controls.extend(attr.controls);
-                    }
-                } else {
-                    break;
-                }
-            }
-            node.head = head;
+            let front = self.fn_front(toks, start, test_feature);
+            node.head = front.head;
+            node.entry |= self.mode == Mode::Planted && front.entry;
+            node.test |= front.test;
+            node.planted |= front.planted;
+            node.controls.extend(front.controls);
             out.push(node);
         }
         out.sort_by_key(|n| (n.head, std::cmp::Reverse(n.end)));
+        out
+    }
+
+    /// What stands in front of the `fn` at `start`: modifiers (`pub(crate)`, `extern "C"`) and outer attributes.
+    fn fn_front(&self, toks: &[Tok], start: usize, test_feature: &dyn Fn(&str) -> bool) -> FnFront {
+        let mut front = FnFront {
+            head: start,
+            ..FnFront::default()
+        };
+        while front.head > 0 {
+            let head = front.head;
+            let tok = &toks[head - 1];
+            if tok.kind == TokKind::Ident && MODIFIERS.contains(&ident(tok)) {
+                front.entry |= tok.is_ident("extern");
+                front.head -= 1;
+            } else if tok.kind == TokKind::Literal {
+                front.head -= 1;
+            } else if tok.is_punct(")") {
+                match match_open(toks, head - 1) {
+                    Some(open) => front.head = open,
+                    None => break,
+                }
+            } else if tok.is_punct("]")
+                && let Some(open) = match_open(toks, head - 1)
+                && open > 0
+                && toks[open - 1].is_punct("#")
+            {
+                front.head = open - 1;
+                if let Some(attr) = self.attr(toks, front.head, test_feature) {
+                    let (entry, test) = marker(toks, front.head, attr.end);
+                    front.entry |= entry;
+                    front.test |= test;
+                    match attr.cfg.map(Value::gate) {
+                        Some(Gate::Test) => front.test = true,
+                        Some(Gate::Planted) => front.planted = true,
+                        _ => {}
+                    }
+                    front.controls.extend(attr.controls);
+                }
+            } else {
+                break;
+            }
+        }
+        front
+    }
+
+    /// The functions written in the macro body between tokens `open` and `close`, by position.
+    fn macro_fns<'a>(
+        &self,
+        toks: &'a [Tok],
+        (open, close): (usize, usize),
+        test_feature: &dyn Fn(&str) -> bool,
+    ) -> Vec<MacroFnSpan<'a>> {
+        let mut out: Vec<MacroFnSpan<'a>> = Vec::new();
+        let mut impls: Vec<(usize, usize, ImplOf<'a>)> = Vec::new();
+        let mut k = open + 1;
+        while k < close {
+            if toks[k].is_ident("impl")
+                && (toks[k - 1].kind != TokKind::Ident
+                    || toks[k - 1].is_ident("unsafe")
+                    || toks[k - 1].is_ident("default"))
+                && !toks[k - 1].is_punct(">")
+                && !toks[k - 1].is_punct(":")
+                && let Some(body) = (k + 1..close)
+                    .find(|&b| toks[b].is_punct("{") || toks[b].is_punct(";"))
+                    .filter(|&b| toks[b].is_punct("{"))
+                && let Some(end) = match_delim(toks, body)
+            {
+                impls.push((body, end, impl_of(toks, k, body)));
+            }
+            let given = toks[k + 1].is_punct("$");
+            if toks[k].is_ident("fn")
+                && (given || toks[k + 1].kind == TokKind::Ident)
+                && let Some(last) = macro_fn_end(toks, k).filter(|&e| e < close)
+            {
+                let front = self.fn_front(toks, k, test_feature);
+                let name = (!given).then(|| ident(&toks[k + 1]));
+                out.push(MacroFnSpan {
+                    first: front.head.max(open + 1),
+                    last,
+                    found: MacroFn {
+                        name,
+                        entry: front.entry || name == Some("main"),
+                        of: impls
+                            .iter()
+                            .filter(|i| i.0 < k && last <= i.1)
+                            .max_by_key(|i| i.0)
+                            .map_or(ImplOf::Nothing, |i| i.2),
+                        skip: front.test || front.planted,
+                        ..MacroFn::default()
+                    },
+                });
+                k = last;
+            }
+            k += 1;
+        }
         out
     }
 
@@ -1514,6 +1726,16 @@ impl Rule {
             }
         }
         let macro_bodies = macro_bodies(toks);
+        // Rule `planted_controls_reached`: the bodies outside every function, each with its functions.
+        let mut bodies: Vec<(usize, usize, MacroBody<'a>, Vec<MacroFnSpan<'a>>)> = Vec::new();
+        if self.mode == Mode::Planted {
+            for &(open, close) in &macro_bodies {
+                if !nodes.iter().any(|n| n.head <= open && close <= n.end) {
+                    let fns = self.macro_fns(toks, (open, close), &test_feature);
+                    bodies.push((open, close, MacroBody::default(), fns));
+                }
+            }
+        }
         // Names this file's visible `use` items re-export, and whether one is a glob.
         let mut reexports: (HashSet<&'a str>, bool) = (HashSet::new(), false);
         // Items (not functions) a control `cfg` switches: (first token, last token, controls, gate).
@@ -1826,7 +2048,27 @@ impl Rule {
                 .collect();
             found.extend(translated);
             found.retain(|m| fc.pre.known.contains(m.name()));
-            if !found.is_empty() {
+            // The macros it names: any mention, since a macro can be handed to another one.
+            let mut macros: Vec<&'a str> = Vec::new();
+            let defined =
+                at >= 2 && toks[at - 1].is_punct("!") && toks[at - 2].is_ident("macro_rules");
+            if tok.kind == TokKind::Ident && !(ghost[at] || in_pattern || defined) {
+                let name = ident(tok);
+                macros.extend(
+                    std::iter::once(name)
+                        .chain(renames.get(name).copied())
+                        .chain(
+                            fc.pre
+                                .reexport_renames
+                                .get(name)
+                                .into_iter()
+                                .flatten()
+                                .copied(),
+                        )
+                        .filter(|n| fc.pre.macros.contains(n)),
+                );
+            }
+            if !found.is_empty() || !macros.is_empty() {
                 let in_region = region.filter(|(u, _)| at <= *u).map(|(_, g)| g);
                 let gate = [
                     file_gate,
@@ -1841,6 +2083,28 @@ impl Rule {
                 let in_macro = macro_bodies
                     .iter()
                     .any(|&(open, close)| open < at && at < close);
+                // Outside every function, a macro body's words are the body's, or of a function in it.
+                let body = if owner.is_none() {
+                    bodies.iter_mut().find(|b| b.0 < at && at < b.1)
+                } else {
+                    None
+                };
+                let (words, names) = match (owner, body) {
+                    (Some(o), _) => {
+                        let node = &mut nodes[o];
+                        (&mut node.mentions, &mut node.macros)
+                    }
+                    (None, Some((_, _, body, fns))) => {
+                        match fns.iter_mut().find(|f| f.first <= at && at <= f.last) {
+                            Some(f) => (&mut f.found.mentions, &mut f.found.macros),
+                            None => (&mut body.mentions, &mut body.macros),
+                        }
+                    }
+                    (None, None) => (&mut graph.top, &mut graph.top_macros),
+                };
+                if !test && !planted {
+                    names.extend(macros);
+                }
                 for m in found {
                     if test {
                         graph.in_tests.insert(m.name());
@@ -1866,17 +2130,18 @@ impl Rule {
                             if out.is_empty() && glob {
                                 out.push(m);
                             }
+                            // A macro used in this file may have defined it here.
+                            if out.is_empty() && fc.pre.macro_fns.contains(n) {
+                                out.push(Mention::InFile(file.path.as_str(), n));
+                            }
                             out
                         }
                         m => vec![m],
                     };
                     for m in scoped {
                         match (owner, self.mode) {
-                            (Some(o), _) => {
-                                nodes[o].mentions.insert(m);
-                            }
-                            (None, Mode::Planted) => {
-                                graph.top.insert(m);
+                            (Some(_), _) | (None, Mode::Planted) => {
+                                words.insert(m);
                             }
                             // Outside every function, only a group or macro body and a `broadcast
                             // use` reach a proof function; a root never comes from there.
@@ -1957,6 +2222,7 @@ impl Rule {
             }
             if !node.runs() {
                 node.mentions.clear();
+                node.macros.clear();
             }
         }
         if !file_test {
@@ -1975,6 +2241,16 @@ impl Rule {
                     .or_default()
                     .extend(a.target_idents.iter().map(String::as_str));
             }
+        }
+        for (open, _, mut body, fns) in bodies {
+            // `macro_rules ! NAME {`: the name stands before the body.
+            let name = ident(&toks[open - 1]);
+            body.fns = fns
+                .into_iter()
+                .map(|f| f.found)
+                .filter(|f| !f.skip)
+                .collect();
+            graph.macros.entry(name).or_default().push(body);
         }
         graph.nodes = nodes;
         graph
@@ -2040,8 +2316,22 @@ impl Rule {
     }
 }
 
+/// What a walk over the run code has still to look at.
+enum Step<'a> {
+    Node(usize),
+    /// A mention, and the crate of the function that makes it (`None`: outside every function).
+    Mention(Mention<'a>, Option<usize>),
+    /// A macro that run code uses, by name.
+    Macro(&'a str),
+    /// A function in a macro body: the macro, which of the bodies so named, and which function.
+    InMacro(&'a str, usize, usize),
+}
+
 /// Which nodes run, and the resolution of mentions to nodes.
 struct Reach<'g, 'a> {
+    /// The macros that run code uses, and the functions in their bodies that run.
+    macros_used: HashSet<&'a str>,
+    macro_fns_ran: HashSet<(&'a str, usize, usize)>,
     graph: &'g Graph<'a>,
     /// Name -> nodes that can run.
     by_name: HashMap<&'a str, Vec<usize>>,
@@ -2061,6 +2351,8 @@ impl<'g, 'a> Reach<'g, 'a> {
             }
         }
         Self {
+            macros_used: HashSet::new(),
+            macro_fns_ran: HashSet::new(),
             graph,
             by_name,
             memo: HashMap::new(),
@@ -2146,45 +2438,77 @@ impl<'g, 'a> Reach<'g, 'a> {
     /// `planted_controls_reached` only).
     fn run_from(&mut self, starts: &[usize]) -> Vec<bool> {
         let graph = self.graph;
+        self.macros_used.clear();
+        self.macro_fns_ran.clear();
         let mut ran = vec![false; graph.nodes.len()];
-        let mut queue: Vec<usize> = Vec::new();
-        for &k in starts {
-            if !ran[k] {
-                ran[k] = true;
-                queue.push(k);
-            }
-        }
-        for &m in &graph.top {
-            for &k in self.resolve(m) {
-                if !ran[k] {
-                    ran[k] = true;
-                    queue.push(k);
-                }
-            }
-        }
+        let mut todo: Vec<Step<'a>> = starts.iter().map(|&k| Step::Node(k)).collect();
+        todo.extend(graph.top.iter().map(|&m| Step::Mention(m, None)));
+        todo.extend(graph.top_macros.iter().map(|&m| Step::Macro(m)));
         // Rule `proof_reachable`: groups and macros used, and files whose `broadcast use` items
         // a reached function has brought in.
         let mut groups_done: HashSet<&'a str> = HashSet::new();
         let mut files_done: HashSet<&'a str> = HashSet::new();
-        while let Some(caller) = queue.pop() {
-            let node = &graph.nodes[caller];
-            let mut todo: Vec<Mention<'a>> = node.mentions.iter().copied().collect();
-            if let Some(uses) = graph.file_uses.get(node.file.path.as_str())
-                && files_done.insert(node.file.path.as_str())
-            {
-                todo.extend(uses.iter().copied());
-            }
-            let from = node.file.crate_index;
-            while let Some(m) = todo.pop() {
-                if let Some(body) = graph.groups.get(m.name())
-                    && groups_done.insert(m.name())
-                {
-                    todo.extend(body.iter().copied());
+        // Rule `planted_controls_reached`: the names run code has mentioned, the functions in macros used
+        // that wait for a mention of their name, and those that run.
+        let mut said: HashSet<&'a str> = HashSet::new();
+        let mut waiting: HashMap<&'a str, Vec<(&'a str, usize, usize)>> = HashMap::new();
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Node(k) => {
+                    if std::mem::replace(&mut ran[k], true) {
+                        continue;
+                    }
+                    let node = &graph.nodes[k];
+                    let from = node.file.crate_index;
+                    todo.extend(node.mentions.iter().map(|&m| Step::Mention(m, from)));
+                    todo.extend(node.macros.iter().map(|&m| Step::Macro(m)));
+                    if let Some(uses) = graph.file_uses.get(node.file.path.as_str())
+                        && files_done.insert(node.file.path.as_str())
+                    {
+                        todo.extend(uses.iter().map(|&m| Step::Mention(m, from)));
+                    }
                 }
-                for k in self.resolve_in(m, from) {
-                    if !ran[k] {
-                        ran[k] = true;
-                        queue.push(k);
+                Step::Mention(m, from) => {
+                    if let Some(body) = graph.groups.get(m.name())
+                        && groups_done.insert(m.name())
+                    {
+                        todo.extend(body.iter().map(|&m| Step::Mention(m, from)));
+                    }
+                    let called = self.resolve_in(m, from);
+                    todo.extend(called.into_iter().filter(|&k| !ran[k]).map(Step::Node));
+                    if said.insert(m.name()) {
+                        for (name, body, f) in waiting.remove(m.name()).unwrap_or_default() {
+                            todo.push(Step::InMacro(name, body, f));
+                        }
+                    }
+                }
+                Step::Macro(name) => {
+                    if !self.macros_used.insert(name) {
+                        continue;
+                    }
+                    for (b, body) in graph.macros.get(name).into_iter().flatten().enumerate() {
+                        todo.extend(body.mentions.iter().map(|&m| Step::Mention(m, None)));
+                        todo.extend(body.macros.iter().map(|&m| Step::Macro(m)));
+                        for (f, func) in body.fns.iter().enumerate() {
+                            let outside = match func.of {
+                                ImplOf::Nothing => false,
+                                ImplOf::Trait(t) => !graph.traits.contains(t),
+                                ImplOf::Given => true,
+                            };
+                            match func.name {
+                                Some(n) if !func.entry && !outside && !said.contains(n) => {
+                                    waiting.entry(n).or_default().push((name, b, f));
+                                }
+                                _ => todo.push(Step::InMacro(name, b, f)),
+                            }
+                        }
+                    }
+                }
+                Step::InMacro(name, b, f) => {
+                    if self.macro_fns_ran.insert((name, b, f)) {
+                        let func = &graph.macros[name][b].fns[f];
+                        todo.extend(func.mentions.iter().map(|&m| Step::Mention(m, None)));
+                        todo.extend(func.macros.iter().map(|&m| Step::Macro(m)));
                     }
                 }
             }
@@ -2220,6 +2544,12 @@ impl Rule {
                 }
             }
         }
+        let (macros, macro_fns) = if self.mode == Mode::Planted {
+            macro_names(files)
+        } else {
+            Default::default()
+        };
+        known.extend(macro_fns.iter().copied());
         // Out-of-line modules a `cfg` on their `mod name;` keeps out of the shipped build.
         let test_features = &ctx.ws.test_features;
         let gate_of = |f: &ParsedFile, m: &crate::parse::ModDecl| {
@@ -2279,6 +2609,8 @@ impl Rule {
             }
         }
         Pre {
+            macros,
+            macro_fns,
             known,
             modules,
             reexport_renames,
@@ -2838,6 +3170,7 @@ impl Rule {
         }
         let graph = reach.graph;
         let callers = unrun_callers(reach, ran);
+        let in_macros = unrun_macro_callers(reach);
         let help = self.p.help.clone().unwrap_or_else(|| {
             "call the check where the program needs it, or delete it with its control; until then list it in \
              `allow` with a reason"
@@ -2855,17 +3188,23 @@ impl Rule {
                 })
                 .map(|c| format!("`{c}`"))
                 .collect();
+            let mut why = unrun_why(graph, &callers, k, "nothing outside tests calls");
+            if !callers.contains_key(&k)
+                && let Some(places) = in_macros.get(node.info.name.as_str())
+            {
+                let places: Vec<&str> = places.iter().take(3).map(String::as_str).collect();
+                why = format!("{why}, but for {}", places.join(", "));
+            }
             out.push(
                 Diagnostic::at(
                     &node.file.path,
                     node.info.line,
                     node.info.col,
                     format!(
-                        "{}::{}: exec function guarded by planted control {} never runs outside tests: {}",
+                        "{}::{}: exec function guarded by planted control {} never runs outside tests: {why}",
                         node.file.path,
                         node.qualified(),
                         controls.join(", "),
-                        unrun_why(graph, &callers, k, "nothing outside tests calls")
                     ),
                 )
                 .help(help.clone()),
@@ -2888,6 +3227,37 @@ fn unrun_callers(reach: &mut Reach<'_, '_>, ran: &[bool]) -> HashMap<usize, Vec<
         }
     }
     callers
+}
+
+/// Per name, the places in macro bodies that mention it and do not run, for the message.
+fn unrun_macro_callers<'a>(reach: &Reach<'_, 'a>) -> HashMap<&'a str, BTreeSet<String>> {
+    let mut out: HashMap<&'a str, BTreeSet<String>> = HashMap::new();
+    for (&name, bodies) in &reach.graph.macros {
+        let used = reach.macros_used.contains(name);
+        for (b, body) in bodies.iter().enumerate() {
+            let unused = format!("the macro `{name}`, which no code that runs uses");
+            if !used {
+                for m in &body.mentions {
+                    out.entry(m.name()).or_default().insert(unused.clone());
+                }
+            }
+            for (f, func) in body.fns.iter().enumerate() {
+                if reach.macro_fns_ran.contains(&(name, b, f)) {
+                    continue;
+                }
+                let place = match func.name {
+                    Some(n) if used => {
+                        format!("`{n}` in the macro `{name}`, which no code that runs calls")
+                    }
+                    _ => unused.clone(),
+                };
+                for m in &func.mentions {
+                    out.entry(m.name()).or_default().insert(place.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `(file, line, Type::name)` of a node, for a message.
@@ -3781,8 +4151,139 @@ mod tests {
             (MAIN, main),
         ];
         assert_eq!(run(&files, ""), Vec::<String>::new());
-        let mac = "macro_rules! m { () => { window_ok(1) } }\nfn main() {}\n";
+        let mac = "macro_rules! m { () => { window_ok(1) } }\nfn main() { m!(); }\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, mac)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_macro_body_is_read_where_the_macro_is_used() {
+        const GLUE: &str = "boot/src/glue.rs";
+        let none = Vec::<String>::new();
+        let mac = "#[macro_export]\nmacro_rules! m { () => { window_ok(1) } }\n";
+        // No code uses it, or only a test does.
+        let d = run(&[(LIB, CHECK), (GLUE, mac), (MAIN, "fn main() {}\n")], "");
+        assert!(
+            d.len() == 1
+                && d[0].contains(
+                    "nothing calls it, but for the macro `m`, which no code that runs uses"
+                ),
+            "{d:#?}"
+        );
+        for main in [
+            "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { m!(); }\n}\n",
+            "fn idle() { m!(); }\nfn main() {}\n",
+            "macro_rules! n { () => { m!() } }\nfn main() {}\n",
+        ] {
+            let d = run(&[(LIB, CHECK), (GLUE, mac), (MAIN, main)], "");
+            assert_eq!(d.len(), 1, "{main}: {d:#?}");
+        }
+        for main in [
+            "fn idle() { m!(); }\nfn main() { idle(); }\n",
+            "fn main() { boot::m! {} }\n",
+            "static OK: bool = m!();\nfn main() {}\n",
+            // Through another macro, handed to another macro, and under another name.
+            "macro_rules! n { () => { m!() } }\nfn main() { n!(); }\n",
+            "macro_rules! each { ($f:ident) => { $f!() } }\nfn main() { each!(m); }\n",
+            "use boot::m as fits;\nfn main() { fits!(); }\n",
+        ] {
+            let d = run(&[(LIB, CHECK), (GLUE, mac), (MAIN, main)], "");
+            assert_eq!(d, none, "{main}");
+        }
+    }
+
+    /// The glue macro's text, with `sig` for its function's signature, in an impl of `of`.
+    fn glue(of: &str, sig: &str) -> String {
+        format!(
+            "macro_rules! glue {{ ($s:ident) => {{\n    pub struct $s;\n    impl {of} for $s {{\n        \
+             {sig} -> bool {{ window_ok(1) }}\n    }}\n}} }}\n"
+        )
+    }
+
+    fn with_glue(glue: &str, main: &str) -> Vec<String> {
+        let lib = format!("{CHECK}pub trait Hosted {{\n    fn submit(&self) -> bool;\n}}\n");
+        run(&[(LIB, &lib), ("boot/src/glue.rs", glue), (MAIN, main)], "")
+    }
+
+    #[test]
+    fn a_function_in_a_macro_runs_when_run_code_mentions_its_name() {
+        let none = Vec::<String>::new();
+        let hosted = glue("$crate::Hosted", "fn submit(&self)");
+        // The macro is used, and nothing that runs calls `submit`: the server lost its call.
+        let d = with_glue(&hosted, "glue! { Session }\nfn main() {}\n");
+        assert!(
+            d.len() == 1
+                && d[0].contains(
+                    "but for `submit` in the macro `glue`, which no code that runs calls"
+                ),
+            "{d:#?}"
+        );
+        for main in [
+            "glue! { Session }\nfn idle() { s.submit(); }\nfn main() {}\n",
+            // The call is there, and the macro is not used.
+            "fn main() { s.submit(); }\n",
+        ] {
+            assert_eq!(with_glue(&hosted, main).len(), 1, "{main}");
+        }
+        for main in [
+            "glue! { Session }\nfn main() { s.submit(); }\n",
+            "fn main() { s.submit(); }\nglue! { Session }\n",
+            "glue! { Session }\nfn main() { step(); }\nfn step() { s.submit(); }\n",
+        ] {
+            assert_eq!(with_glue(&hosted, main), none, "{main}");
+        }
+    }
+
+    #[test]
+    fn a_function_in_a_macro_that_others_call_runs_with_the_macro() {
+        let main = "glue! { Session }\nfn main() {}\n";
+        let none = Vec::<String>::new();
+        // The compiler calls a method of a trait that the workspace does not define; one that the macro is given may be such.
+        for of in ["Drop", "std::fmt::Display", "Iterator<Item = u8>", "$t"] {
+            let d = with_glue(&glue(of, "fn submit(&self)"), main);
+            assert_eq!(d, none, "{of}");
+        }
+        for sig in [
+            "fn $f(&self)",
+            "fn main()",
+            "extern \"C\" fn submit()",
+            "#[no_mangle]\n        fn submit()",
+        ] {
+            let d = with_glue(&glue("$crate::Hosted", sig), main);
+            assert_eq!(d, none, "{sig}");
+        }
+        // Test and planted functions in it call nothing.
+        for attr in [
+            "#[test]",
+            "#[cfg(test)]",
+            "#[cfg(feature = \"mut-window\")]",
+        ] {
+            let text = glue(
+                "$crate::Hosted",
+                &format!("{attr}\n        fn submit(&self)"),
+            );
+            let d = with_glue(&text, "glue! { Session }\nfn main() { s.submit(); }\n");
+            assert_eq!(d.len(), 1, "{attr}: {d:#?}");
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_macro_are_its_own_or_of_one_function_in_it() {
+        let none = Vec::<String>::new();
+        // A brace group in a clause is not the body.
+        let text = "macro_rules! glue { () => {\n    fn a(x: u64) -> bool\n        requires match x { 0 => true, _ => false } == true,\n    \
+                    { window_ok(x) }\n    fn b() { a(1); }\n} }\n";
+        assert_eq!(with_glue(text, "glue!();\nfn main() {}\n").len(), 1);
+        assert_eq!(with_glue(text, "glue!();\nfn main() { b(); }\n"), none);
+        // Nor is one right before the body.
+        let text = "macro_rules! glue { () => {\n    fn a(x: u64) -> bool\n        ensures match x { 0 => true, _ => false }\n    \
+                    { window_ok(x) }\n    fn b() { a(1); }\n} }\n";
+        assert_eq!(with_glue(text, "glue!();\nfn main() {}\n").len(), 1);
+        assert_eq!(with_glue(text, "glue!();\nfn main() { b(); }\n"), none);
+        // What stands outside its functions runs with the macro.
+        let text =
+            "macro_rules! glue { () => {\n    fn b() {}\n    static T: bool = window_ok(1);\n} }\n";
+        assert_eq!(with_glue(text, "glue!();\nfn main() {}\n"), none);
+        assert_eq!(with_glue(text, "fn main() {}\n").len(), 1);
     }
 
     #[test]

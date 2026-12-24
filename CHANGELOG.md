@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.89
+
+- `planted_controls_reached` reads a `macro_rules!` body where the macro is used. Its words count once code that runs names
+  the macro, and a function written in the body runs once code that runs also mentions its name (at once in an impl of a
+  trait the workspace does not define, with a name the macro is given, or as an entry point). Before, every word of a macro
+  body counted as running, used or not: a server that had lost its one call of a check through such a macro passed. The
+  message names the macro that would have called the check.
+
 ## 0.8.88
 
 - `unread_mod` also refuses a source file of a member crate that no crate root leads to, by `mod` or by an `include!` with
