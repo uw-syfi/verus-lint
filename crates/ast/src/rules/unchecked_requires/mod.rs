@@ -38,12 +38,17 @@
 //! only a call from a crate of one of them has the instance's level; any other stays a `note`, still listed and
 //! counted. A crate in no class, or in several, is judged as if listed.
 //!
+//! `pending` turns the rule on crate by crate: calls from a crate it names (by directory) stay at `note` too. An entry
+//! that keeps no call back, or names no crate, is a finding: a crate leaves the list with its last call, and any new
+//! call from it is then refused.
+//!
 //! ```toml
 //! [ast.rules.unchecked-requires]
 //! kind = "unchecked_requires"
 //! level = "warn"
 //! classes = "lints/crate-classes.toml"
 //! callers = ["verified", "proposer", "shell"]
+//! pending = ["app/legacy"]
 //! ```
 
 mod names;
@@ -75,6 +80,8 @@ pub const SUMMARY: &str = "code Verus does not check (plain Rust, external_body)
 struct Params {
     classes: Option<String>,
     callers: Option<Vec<String>>,
+    #[serde(default)]
+    pending: Vec<String>,
     help: Option<String>,
 }
 
@@ -360,6 +367,48 @@ impl Rule {
         class.is_none_or(|c| judged.iter().any(|j| j == c))
     }
 
+    /// The report's line: how many calls each class makes.
+    fn class_row(&self, by_class: &BTreeMap<&str, usize>) -> Diagnostic {
+        let count = |c: &&str| format!("{c} {}", by_class.get(*c).copied().unwrap_or(0));
+        let mut row: Vec<String> = Classes::ALL.iter().map(count).collect();
+        row.extend(by_class.get("no class").map(|n| format!("no class {n}")));
+        let judged = self.0.callers.as_ref().map_or_else(String::new, |c| {
+            format!("; judged: {}, the others are notes", c.join(", "))
+        });
+        let mut d = Diagnostic::workspace(format!(
+            "calls Verus does not check, by the class of the calling crate: {}{judged}",
+            row.join(", ")
+        ));
+        d.level = Level::Note; // a line of the report, never a finding
+        d
+    }
+
+    /// One finding per `pending` entry that keeps no call back.
+    fn stale_pending(
+        &self,
+        ctx: &WorkspaceCtx<'_>,
+        kept: &BTreeMap<&str, usize>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        for p in self
+            .0
+            .pending
+            .iter()
+            .filter(|p| !kept.contains_key(p.as_str()))
+        {
+            let why = if ctx.crates().iter().any(|c| c.dir == *p) {
+                "keeps no call back"
+            } else {
+                "is no crate"
+            };
+            out.push(
+                Diagnostic::workspace(format!("pending entry `{p}` {why}")).help(
+                    "delete the entry: from then on the rule refuses such a call from this crate",
+                ),
+            );
+        }
+    }
+
     fn finding(
         &self,
         names: &Names<'_>,
@@ -619,6 +668,8 @@ impl AstRule for Rule {
         };
         let class_of = |f: &ParsedFile| classes.as_ref()?.of(&ctx.crates()[f.crate_index?]);
         let mut by_class: BTreeMap<&str, usize> = BTreeMap::new();
+        // Per crate of `pending`: the calls it keeps back.
+        let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
         let mut open = 0usize;
         for (f, places) in found {
             match places {
@@ -629,6 +680,11 @@ impl AstRule for Rule {
                         open += usize::from(p.open.is_some());
                         let mut d = self.finding(&names, &needs, f, &p);
                         if !self.refuses(class) {
+                            d.level = Level::Note;
+                        } else if let Some(c) = f.crate_index.map(|c| ctx.crates()[c].dir.as_str())
+                            && self.0.pending.iter().any(|p| p == c)
+                        {
+                            *kept.entry(c).or_default() += 1;
                             d.level = Level::Note;
                         }
                         out.push(d);
@@ -643,19 +699,9 @@ impl AstRule for Rule {
             }
         }
         if classes.is_some() {
-            let count = |c: &&str| format!("{c} {}", by_class.get(*c).copied().unwrap_or(0));
-            let mut row: Vec<String> = Classes::ALL.iter().map(count).collect();
-            row.extend(by_class.get("no class").map(|n| format!("no class {n}")));
-            let judged = self.0.callers.as_ref().map_or_else(String::new, |c| {
-                format!("; judged: {}, the others are notes", c.join(", "))
-            });
-            let mut d = Diagnostic::workspace(format!(
-                "calls Verus does not check, by the class of the calling crate: {}{judged}",
-                row.join(", ")
-            ));
-            d.level = Level::Note; // a line of the report, never a finding
-            out.push(d);
+            out.push(self.class_row(&by_class));
         }
+        self.stale_pending(ctx, &kept, out);
         if open > 0 {
             out.push(Diagnostic::workspace(format!(
                 "{open} call{} of code Verus does not check could not be settled (each is listed)",

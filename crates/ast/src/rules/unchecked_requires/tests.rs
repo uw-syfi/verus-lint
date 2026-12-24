@@ -377,6 +377,35 @@ fn only_the_listed_classes_are_refused_and_the_others_stay_counted() {
 }
 
 #[test]
+fn a_pending_crate_keeps_its_calls_as_notes_until_it_has_none() {
+    let keys = |pending: &str| {
+        format!(
+            "classes = \"classes.toml\"\ncallers = [\"verified\", \"shell\"]\npending = [{pending}]"
+        )
+    };
+    let has = |found: &[String], start: &str| found.iter().filter(|m| m.starts_with(start)).count();
+    let found = by_class(CLASSES, &keys("\"s\""));
+    assert_eq!(
+        (
+            has(&found, "error a/src/lib.rs"),
+            has(&found, "note s/src/lib.rs")
+        ),
+        (1, 1),
+        "{found:?}"
+    );
+    assert_eq!(has(&found, "error"), 1, "{found:?}");
+    // An entry whose calls are of a class that is not judged keeps nothing back; one that names no crate neither.
+    let found = by_class(CLASSES, &keys("\"s\", \"p\", \"gone\""));
+    for want in [
+        "error : pending entry `p` keeps no call back",
+        "error : pending entry `gone` is no crate",
+    ] {
+        assert!(found.iter().any(|m| m == want), "{found:?}");
+    }
+    assert_eq!(has(&found, "error"), 3, "{found:?}");
+}
+
+#[test]
 fn a_crate_with_no_single_class_and_a_missing_class_file_are_judged() {
     let keys = "classes = \"classes.toml\"\ncallers = [\"verified\"]";
     for classes in [
