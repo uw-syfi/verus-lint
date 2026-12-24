@@ -221,21 +221,16 @@ impl<'a> Run<'a> {
     }
 
     fn judge(&mut self, c: &'a CrateInfo) {
-        let Some(
-            tier @ (Tier::Ground | Tier::Verified | Tier::Assembly | Tier::Trusted | Tier::Data),
-        ) = self.tier(c)
-        else {
-            return;
+        let Some(tier) = self.tier(c) else {
+            return; // the class's own finding
         };
         match tier {
+            // A data crate has a rule of its own.
+            Tier::Data | Tier::Proposer | Tier::Shell => return,
             Tier::Ground => self.no_code(c),
-            // The items of a crate that both `verified` and `assembly` leave out are the class's business.
-            Tier::Verified | Tier::Assembly => self.items(c, tier),
-            Tier::Data => return, // its own rule judges it
-            _ => {}
+            Tier::Verified | Tier::Assembly | Tier::Trusted => {}
         }
-        // A ground crate that is verified holds no trusted item either.
-        if tier == Tier::Ground && (self.class)(c) == Some("verified") {
+        if (self.class)(c) == Some("verified") {
             self.items(c, tier);
         }
         self.edges(c, tier);
