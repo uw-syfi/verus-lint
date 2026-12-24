@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.90
+
+- `forbid_use_path` sees a path behind a leading `::` after any keyword (`use ::std::net`, `return ::std::net::X`). Before,
+  the word in front counted as a module that holds the path, so both passed.
+- `forbid_use_path` sees `self::`, `super::` and `crate::std::net`, unless the crate declares a `mod std`.
+- `forbid_use_path` follows a file's own imports: after `use hyper::body;`, `use body::*;` and `body::Frame` are
+  `hyper::body::*` and `hyper::body::Frame`. A name that a refused import brings in has one finding, at the import. A name that
+  another file re-exports is still not followed, unless it is renamed there.
+
 ## 0.8.89
 
 - `planted_controls_reached` reads a `macro_rules!` body where the macro is used. Its words count once code that runs names
