@@ -40,7 +40,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{TypeDef, TypeKind, TypeTree};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::{WorkspaceCtx, globset};
@@ -55,8 +55,8 @@ pub const ID: &str = "capability_hygiene";
 pub const SUMMARY: &str = "capability structs (type invariant or tracked permission) have no pub fields and are not Copy, Clone or Default";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
-    names("tracked_types", NameKind::Type),
-    names("exempt", NameKind::Type),
+    NameParam::new("tracked_types", NameKind::Type),
+    NameParam::new("exempt", NameKind::Type),
 ];
 
 fn strings(v: &[&str]) -> Vec<String> {

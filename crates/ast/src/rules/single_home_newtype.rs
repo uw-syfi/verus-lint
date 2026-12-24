@@ -14,7 +14,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ParsedFile, TypeKind};
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
@@ -26,7 +26,7 @@ pub const ID: &str = "single_home_newtype";
 /// One-line summary.
 pub const SUMMARY: &str = "public scalar newtypes are defined only in the vocabulary modules";
 /// The parameters that hold names of the workspace.
-pub const NAMES: &[NameParam] = &[names("extra_types", NameKind::Type)];
+pub const NAMES: &[NameParam] = &[NameParam::new("extra_types", NameKind::Type)];
 
 const SCALARS: [&str; 15] = [
     "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "usize", "isize", "int",

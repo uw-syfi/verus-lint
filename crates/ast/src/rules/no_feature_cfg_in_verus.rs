@@ -45,7 +45,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, params};
 use crate::rules::forbid_type_pattern::name_matches;
@@ -61,8 +61,8 @@ pub const SUMMARY: &str = "no `cfg`, `cfg_attr` or `cfg!` inside or around verif
                            its allow list, or a default feature by its absence";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
-    names("allow_features", NameKind::Feature),
-    names("outer_allow_features", NameKind::Feature),
+    NameParam::new("allow_features", NameKind::Feature),
+    NameParam::new("outer_allow_features", NameKind::Feature),
 ];
 
 #[derive(Debug, Deserialize)]

@@ -32,7 +32,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnInfo, ParsedFile, TypeTree};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -46,7 +46,7 @@ pub const ID: &str = "forbid_trusted_producer";
 pub const SUMMARY: &str =
     "no trusted function, assumed specification or unchecked constructor produces a listed type";
 /// The parameters that hold names of the workspace.
-pub const NAMES: &[NameParam] = &[names("types", NameKind::Type)];
+pub const NAMES: &[NameParam] = &[NameParam::new("types", NameKind::Type)];
 
 fn default_attrs() -> Vec<String> {
     vec![

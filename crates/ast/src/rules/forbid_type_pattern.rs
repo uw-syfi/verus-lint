@@ -53,7 +53,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ParsedFile, SiteKind, TypeSite};
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
@@ -66,9 +66,9 @@ pub const ID: &str = "forbid_type_pattern";
 pub const SUMMARY: &str = "configured types may not appear in public signatures";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
-    names("patterns", NameKind::Words),
-    names("accept", NameKind::Words),
-    names("names", NameKind::Site),
+    NameParam::new("patterns", NameKind::Words),
+    NameParam::new("accept", NameKind::Words),
+    NameParam::new("names", NameKind::Site),
 ];
 
 const fn yes() -> bool {

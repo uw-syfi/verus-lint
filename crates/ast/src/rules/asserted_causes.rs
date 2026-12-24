@@ -40,7 +40,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnInfo, FnMode, ParsedFile, SiteKind, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -55,9 +55,9 @@ pub const SUMMARY: &str =
     "every cause a check refuses with is named by a test, and tests assert the whole refusal";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
-    names("refusals", NameKind::Type),
-    names("fields", NameKind::Field),
-    names("not_causes", NameKind::Item),
+    NameParam::new("refusals", NameKind::Type),
+    NameParam::new("fields", NameKind::Field),
+    NameParam::new("not_causes", NameKind::Item),
 ];
 
 /// Macros whose string arguments are messages.

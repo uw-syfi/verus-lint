@@ -14,7 +14,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::ParsedFile;
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, params};
@@ -27,7 +27,7 @@ pub const ID: &str = "forbid_path_in_external_body_ensures";
 /// One-line summary.
 pub const SUMMARY: &str = "trusted (external_body) functions may not ensure configured predicates";
 /// The parameters that hold names of the workspace.
-pub const NAMES: &[NameParam] = &[names("forbid", NameKind::Item)];
+pub const NAMES: &[NameParam] = &[NameParam::new("forbid", NameKind::Item)];
 
 fn default_attrs() -> Vec<String> {
     vec!["verifier::external_body".into()]

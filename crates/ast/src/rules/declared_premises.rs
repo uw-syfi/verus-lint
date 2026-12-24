@@ -40,7 +40,7 @@
 
 use crate::diag::Diagnostic;
 use crate::ledger::logical_lines;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ParsedFile, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
@@ -54,7 +54,7 @@ pub const ID: &str = "declared_premises";
 /// One-line summary.
 pub const SUMMARY: &str = "a claim declares its premises; each is a ledger row; each premise its code or manifest uses is declared";
 /// The parameters that hold names of the workspace.
-pub const NAMES: &[NameParam] = &[names("name", NameKind::Const)];
+pub const NAMES: &[NameParam] = &[NameParam::new("name", NameKind::Const)];
 
 fn default_name() -> String {
     "PREMISES".into()

@@ -30,7 +30,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ExemptReason, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
@@ -43,8 +43,8 @@ pub const ID: &str = "no_magic_literal";
 pub const SUMMARY: &str = "numeric literals at or above `min` outside const/static items, attributes, shift amounts and configured methods and macros";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
-    names("methods", NameKind::Words),
-    names("exempt_macros", NameKind::Words),
+    NameParam::new("methods", NameKind::Words),
+    NameParam::new("exempt_macros", NameKind::Words),
 ];
 
 /// The default `min`: one past the largest single hexadecimal digit.

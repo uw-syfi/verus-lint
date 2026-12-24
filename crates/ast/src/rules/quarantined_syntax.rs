@@ -28,7 +28,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
@@ -46,10 +46,10 @@ pub const SUMMARY: &str =
     "confine configured constructs and spec-signature types to allowlisted layers";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
-    names("patterns", NameKind::Words),
-    names("spec_signature_types", NameKind::Words),
-    names("variants[].type", NameKind::Type),
-    names("variants[].variant", NameKind::Item),
+    NameParam::new("patterns", NameKind::Words),
+    NameParam::new("spec_signature_types", NameKind::Words),
+    NameParam::new("variants[].type", NameKind::Type),
+    NameParam::new("variants[].variant", NameKind::Item),
 ];
 
 #[derive(Debug, Deserialize)]

@@ -52,16 +52,18 @@ pub struct NameParam {
     pub kind: NameKind,
 }
 
-/// A [`NameParam`].
-#[must_use]
-pub const fn names(key: &'static str, kind: NameKind) -> NameParam {
-    NameParam { key, kind }
+impl NameParam {
+    /// `key`, read as `kind`.
+    #[must_use]
+    pub const fn new(key: &'static str, kind: NameKind) -> Self {
+        Self { key, kind }
+    }
 }
 
 /// The keys every instance has.
 const COMMON: [NameParam; 2] = [
-    names("help", NameKind::Prose),
-    names("reason", NameKind::Prose),
+    NameParam::new("help", NameKind::Prose),
+    NameParam::new("reason", NameKind::Prose),
 ];
 
 /// One name an instance wrote.

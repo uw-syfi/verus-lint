@@ -104,7 +104,7 @@
 
 use crate::config::Level;
 use crate::diag::Diagnostic;
-use crate::names::{NameKind, NameParam, names};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::forbid_type_pattern::name_matches;
@@ -125,11 +125,11 @@ pub(crate) const PROOF_ID: &str = "proof_reachable";
 pub const SUMMARY: &str = "an exec function a planted control guards is run by code outside tests (reached from an entry point)";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
-    names("features", NameKind::Feature),
-    names("dev_features", NameKind::Feature),
-    names("sites", NameKind::Path),
-    names("roots", NameKind::Fn),
-    names("witness_config", NameKind::Path),
+    NameParam::new("features", NameKind::Feature),
+    NameParam::new("dev_features", NameKind::Feature),
+    NameParam::new("sites", NameKind::Path),
+    NameParam::new("roots", NameKind::Fn),
+    NameParam::new("witness_config", NameKind::Path),
 ];
 
 #[derive(Debug, Deserialize)]
