@@ -144,6 +144,41 @@ impl RuleRegistry {
     }
 }
 
+/// The parameters `keys` of the one instance of rule `kind` in config file `file` (workspace-relative), for a rule that
+/// reads another rule's lists instead of repeating them.
+///
+/// # Errors
+/// The file cannot be read, or holds no single instance of the rule.
+pub(crate) fn sole_instance(
+    ctx: &WorkspaceCtx<'_>,
+    file: &str,
+    kind: &str,
+    keys: &[&str],
+) -> Result<toml::Table> {
+    let text = ctx
+        .read(file)
+        .ok_or_else(|| anyhow::anyhow!("`{file}` cannot be read"))?;
+    let doc: toml::Table = toml::from_str(&text).map_err(|e| anyhow::anyhow!("`{file}`: {e}"))?;
+    let rules = doc
+        .get("ast")
+        .and_then(|a| a.get("rules")?.as_table())
+        .into_iter()
+        .flatten();
+    let mut found = rules.filter(|(id, t)| {
+        let given = t.get("kind").and_then(toml::Value::as_str);
+        given.unwrap_or(id) == kind
+    });
+    let (Some((_, t)), None) = (found.next(), found.next()) else {
+        anyhow::bail!("`{file}` holds no single instance of rule `{kind}`");
+    };
+    Ok(t.as_table()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| keys.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect())
+}
+
 /// Deserialize a rule's parameters into its typed config, refusing unknown keys when the type
 /// says so (`#[serde(deny_unknown_fields)]`).
 ///

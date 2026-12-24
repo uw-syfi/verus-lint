@@ -17,6 +17,26 @@
 //! `trusted_verified` directory that is not both). Every crate of the workspace is judged: `include`, `exclude` and
 //! `tests` do not narrow it, so no crate is left out unsaid.
 //!
+//! With a `tiers` table the rule also judges what each crate uses, by its normal and build dependencies (every spelling
+//! Cargo reads: renamed, `workspace = true`, `[target.*]`, optional). Test dependencies are not judged.
+//!
+//! | A crate that is | may use |
+//! | --- | --- |
+//! | verified | verified, `ground` and `data` crates |
+//! | trusted or `assembly` | these, trusted and `assembly` crates, and the packages `outside` lists for it |
+//! | a proposer or a shell | anything; no crate above may use it |
+//!
+//! * `ground`: packages (`vstd`), and directories of verified or trusted crates that have no executable function; a
+//!   ground crate uses what a verified one may;
+//! * `data`: the config file that holds the `data_only_crates` instance, whose crates these are;
+//! * `assembly`: verified crates that pick a trusted one, and use at least one;
+//! * `outside`: by crate, the packages from outside the workspace;
+//! * `exceptions`: what breaks the rule today, each with the task that removes it in `until`: an edge
+//!   (`crate`, `uses`), or an item (`item = "<file>::<item>"`, `has`). One entry covers one breach.
+//!
+//! A verified or an assembly crate also holds no `external_body` and no `unsafe`, tests included. Every entry names one
+//! crate, package or item, never a glob, and an entry that decides nothing is a finding, so the exceptions only shrink.
+//!
 //! ```toml
 //! [ast.rules.crate-classes]
 //! kind = "crate_classes"
@@ -24,10 +44,22 @@
 //! trusted = ["tcb/*"]
 //! shell = ["server"]
 //! trusted_verified = ["tcb/records"]
+//!
+//! [ast.rules.crate-classes.tiers]
+//! ground = ["vstd"]
+//! data = "lint.d/data.toml"
+//! assembly = ["roots/gpu"]
+//! outside = { "tcb/codec" = ["serde"] }
+//! exceptions = [
+//!   { crate = "engine", uses = "tcb/records", until = "TASK-1" },
+//!   { item = "engine/src/files.rs::Store::read", has = "external_body", until = "TASK-2" },
+//! ]
 //! ```
 
+mod tiers;
+
 use crate::diag::Diagnostic;
-use crate::registry::{AstRule, Scope, params};
+use crate::registry::{AstRule, Scope, params, sole_instance};
 use crate::workspace::{CrateInfo, WorkspaceCtx, globset};
 use anyhow::{Result, anyhow};
 use globset::GlobSet;
@@ -36,7 +68,7 @@ use serde::Deserialize;
 /// Rule id.
 pub const ID: &str = "crate_classes";
 /// One-line summary.
-pub const SUMMARY: &str = "every crate is verified, a proposer, trusted or shell (exactly one)";
+pub const SUMMARY: &str = "every crate is verified, a proposer, trusted or shell (exactly one), and uses only what its tier may";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +81,7 @@ struct Params {
     shell: Vec<String>,
     #[serde(default)]
     trusted_verified: Vec<String>,
+    tiers: Option<tiers::Tiers>,
     help: Option<String>,
 }
 
@@ -69,6 +102,10 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
 
 fn build(t: &toml::Table) -> Result<Rule> {
     let p: Params = params(ID, t)?;
+    if let Some(t) = &p.tiers {
+        t.validate()
+            .map_err(|e| anyhow!("rule `{ID}`: tiers: {e}"))?;
+    }
     let proposer = globset(&p.proposer).map_err(|e| anyhow!("rule `{ID}`: proposer: {e}"))?;
     let trusted = globset(&p.trusted).map_err(|e| anyhow!("rule `{ID}`: trusted: {e}"))?;
     let shell = globset(&p.shell).map_err(|e| anyhow!("rule `{ID}`: shell: {e}"))?;
@@ -89,42 +126,27 @@ impl Classes {
 
     /// Read `file` (workspace-relative).
     pub fn read(ctx: &WorkspaceCtx<'_>, file: &str) -> Result<Self> {
-        let text = ctx
-            .read(file)
-            .ok_or_else(|| anyhow!("`{file}` cannot be read"))?;
-        let doc: toml::Table = toml::from_str(&text).map_err(|e| anyhow!("`{file}`: {e}"))?;
-        let rules = doc
-            .get("ast")
-            .and_then(|a| a.get("rules")?.as_table())
-            .into_iter()
-            .flatten();
-        let mut found = rules.filter(|(id, t)| {
-            let kind = t.get("kind").and_then(toml::Value::as_str);
-            kind.unwrap_or(id) == ID
-        });
-        let (Some((_, t)), None) = (found.next(), found.next()) else {
-            return Err(anyhow!("`{file}` holds no single instance of rule `{ID}`"));
-        };
         // Only the lists: the other keys are the runner's.
         let lists = ["proposer", "trusted", "shell", "trusted_verified"];
-        let own = t.as_table().into_iter().flatten();
-        let own: toml::Table = own
-            .filter(|(k, _)| lists.contains(&k.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let own = sole_instance(ctx, file, ID, &lists)?;
         Ok(Self(build(&own)?))
     }
 
     /// The one class of `c`; `None` when it is in none or in several.
     pub fn of(&self, c: &CrateInfo) -> Option<&'static str> {
-        let [one] = self.0.classes(c)[..] else {
-            return None;
-        };
-        Self::ALL.into_iter().find(|n| one.starts_with(n))
+        self.0.class(c)
     }
 }
 
 impl Rule {
+    /// The one class of `c`, by its name in [`Classes::ALL`]; `None` when it is in none or in several.
+    fn class(&self, c: &CrateInfo) -> Option<&'static str> {
+        let [one] = self.classes(c)[..] else {
+            return None;
+        };
+        Classes::ALL.into_iter().find(|n| one.starts_with(n))
+    }
+
     /// The classes `c` is in, as the config and its manifest say.
     fn classes(&self, c: &CrateInfo) -> Vec<&'static str> {
         let trusted = self.trusted.is_match(&c.dir);
@@ -206,88 +228,11 @@ impl AstRule for Rule {
             );
         }
         self.stale(ctx.crates(), out);
+        if let Some(t) = &self.p.tiers {
+            t.check(ctx, &|c| self.class(c), out);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::check_snippet;
-
-    const CFG: &str = "proposer = [\"models/*\"]\ntrusted = [\"tcb/*\"]\nshell = [\"server\"]\ntrusted_verified = [\"tcb/records\"]\n";
-    const VERIFY: &str = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n";
-    const PLAIN: &str = "[package]\nname = \"p\"\n";
-
-    const GOOD: [(&str, &str); 5] = [
-        ("engine/Cargo.toml", VERIFY),
-        ("models/lm/Cargo.toml", PLAIN),
-        ("server/Cargo.toml", PLAIN),
-        ("tcb/ffi/Cargo.toml", PLAIN),
-        ("tcb/records/Cargo.toml", VERIFY),
-    ];
-
-    fn run(cfg: &str, files: &[(&str, &str)]) -> Vec<String> {
-        check_snippet("crate_classes", cfg, files)
-            .unwrap()
-            .into_iter()
-            .map(|d| d.message)
-            .collect()
-    }
-
-    #[test]
-    fn one_class_each_passes() {
-        assert_eq!(run(CFG, &GOOD), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_crate_with_no_class_is_named() {
-        let files = [&GOOD[..], &[("tools/new/Cargo.toml", PLAIN)]].concat();
-        assert_eq!(
-            run(CFG, &files),
-            ["tools/new: crate `p` is in no class (verified, proposer, trusted or shell)"]
-        );
-    }
-
-    #[test]
-    fn a_crate_in_two_classes_is_named() {
-        let files = [
-            &GOOD[..],
-            &[
-                ("models/checked/Cargo.toml", VERIFY),
-                ("tcb/checked/Cargo.toml", VERIFY),
-            ],
-        ]
-        .concat();
-        let d = run(CFG, &files);
-        assert_eq!(d.len(), 2, "{d:#?}");
-        assert!(d[0].starts_with("models/checked: crate `v` is in 2 classes: verified"));
-        assert!(d[0].ends_with(", proposer"), "{d:#?}");
-        assert!(d[1].starts_with("tcb/checked: crate `v` is in 2 classes: verified"));
-        let both = CFG.replace("\"tcb/*\"", "\"tcb/*\", \"models/lm\"");
-        assert_eq!(
-            run(&both, &GOOD),
-            ["models/lm: crate `p` is in 2 classes: proposer, trusted"]
-        );
-        let both = CFG.replace("\"server\"", "\"server\", \"tcb/ffi\"");
-        assert_eq!(
-            run(&both, &GOOD),
-            ["tcb/ffi: crate `p` is in 2 classes: trusted, shell"]
-        );
-    }
-
-    #[test]
-    fn an_entry_that_decides_nothing_is_named() {
-        let cfg = CFG
-            .replace("\"models/*\"", "\"models/*\", \"gone/*\"")
-            .replace("\"server\"", "\"server\", \"old-server\"")
-            .replace("\"tcb/records\"", "\"tcb/records\", \"tcb/ffi\"");
-        let d = run(&cfg, &GOOD);
-        assert_eq!(d.len(), 3, "{d:#?}");
-        assert!(d.contains(&"shell entry `old-server`: matches no crate".to_string()));
-        assert!(d.contains(&"proposer entry `gone/*`: matches no crate".to_string()));
-        assert!(
-            d.iter()
-                .any(|m| m.starts_with("trusted_verified entry `tcb/ffi`: not a crate")),
-            "{d:#?}"
-        );
-    }
-}
+mod tests;

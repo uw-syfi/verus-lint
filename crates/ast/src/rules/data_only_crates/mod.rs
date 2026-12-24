@@ -42,7 +42,7 @@ mod source;
 mod tests;
 
 use crate::diag::Diagnostic;
-use crate::registry::{AstRule, Scope, params};
+use crate::registry::{AstRule, Scope, params, sole_instance};
 use crate::workspace::{CrateInfo, WorkspaceCtx, globset};
 use anyhow::{Result, anyhow, bail};
 use globset::GlobSet;
@@ -84,6 +84,16 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     }
     let crates = globset(&p.crates).map_err(|e| anyhow!("rule `{ID}`: crates: {e}"))?;
     Ok(Box::new(Rule { p, crates }))
+}
+
+/// The crates that the one instance of this rule in config file `file` judges.
+///
+/// # Errors
+/// The file cannot be read, or holds no single such instance.
+pub(crate) fn crates_of(ctx: &WorkspaceCtx<'_>, file: &str) -> Result<GlobSet> {
+    let own = sole_instance(ctx, file, ID, &["crates", "derives", "types"])?;
+    let p: Params = params(ID, &own)?;
+    globset(&p.crates).map_err(|e| anyhow!("`{file}`: crates: {e}"))
 }
 
 impl AstRule for Rule {
