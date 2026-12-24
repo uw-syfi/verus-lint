@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.90
+
+- `planted_controls_reached` reads the `edit` tables of an expected refusal site (cargo-verus-mutants 0.10.0: a planted control kept outside
+  the source). The function an edit changes is guarded by the control, as if it carried its `cfg`, also when another function or the compiler
+  refuses it. A site that the planted text itself declares is not looked for in the clean file.
+
 ## 0.8.89
 
 - `planted_controls_reached` reads a `macro_rules!` body where the macro is used. Its words count once code that runs names

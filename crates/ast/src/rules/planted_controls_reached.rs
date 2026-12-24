@@ -21,6 +21,10 @@
 //!   methods of its impls in that file), to `{ site = "..", by = ".." }`, or to an array of these.
 //!   A site with `by = "compiler"` does not count: the compiler refuses it, and it is often a
 //!   function only the planted build has. A site that names no function of its file is a finding.
+//!   An entry with `edit` tables is a control kept outside the source: the function each edit names
+//!   (`file` and `fn`) carries the control, whatever refuses it, and a site that the planted text
+//!   itself declares is no function of the clean file. An edit that names no function of its file
+//!   is a finding like a site.
 //!
 //! **Code that runs.** A `cfg` is read with every control feature and `cfg_key` predicate, `test`, every `[ast]
 //! test_features` feature and every `dev_features` feature (globs: features only development builds
@@ -2291,6 +2295,16 @@ impl Rule {
                         v => vec![v],
                     };
                     for v in values {
+                        // A control kept outside the source: the functions its edits change are the ones it guards, as if
+                        // each carried the control's `cfg`.
+                        let edits = v.get("edit").and_then(toml::Value::as_array);
+                        let edits: Vec<&toml::Value> = edits.into_iter().flatten().collect();
+                        for edit in &edits {
+                            let text = |key: &str| edit.get(key).and_then(toml::Value::as_str);
+                            if let (Some(path), Some(function)) = (text("file"), text("fn")) {
+                                out.push((path.to_string(), function.to_string(), id.clone()));
+                            }
+                        }
                         let site = match v {
                             toml::Value::Table(t)
                                 if t.get("by").and_then(toml::Value::as_str)
@@ -2307,13 +2321,34 @@ impl Rule {
                                 "`sites` file `{file}`: `{id}` has no `path.rs::item` site"
                             ));
                         };
-                        out.push((format!("{path}.rs"), item.to_string(), id.clone()));
+                        // The site may be a function that only the planted source has.
+                        let name = item.rsplit("::").next().unwrap_or(item);
+                        let planted = edits.iter().any(|edit| {
+                            let with = edit.get("with").and_then(toml::Value::as_str);
+                            with.is_some_and(|with| declares(with, name))
+                        });
+                        if !planted {
+                            out.push((format!("{path}.rs"), item.to_string(), id.clone()));
+                        }
                     }
                 }
             }
         }
         Ok(out)
     }
+}
+
+/// Whether `text` declares a function `name`.
+fn declares(text: &str, name: &str) -> bool {
+    let mut words = text
+        .split(|c: char| !(c == '_' || c.is_alphanumeric()))
+        .filter(|word| !word.is_empty());
+    while let Some(word) = words.next() {
+        if word == "fn" && words.next() == Some(name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// What a walk over the run code has still to look at.
@@ -3669,6 +3704,49 @@ mod tests {
         assert!(
             e.len() == 1 && e[0].contains("`sites` entry `gone.d` names no TOML file"),
             "{e:#?}"
+        );
+    }
+
+    #[test]
+    fn a_control_kept_outside_the_source_guards_the_functions_its_edits_change() {
+        let lib = "pub fn check_rows(u: u64) -> bool { u > 4 }\npub fn forged(u: u64) -> bool { u > 1 }\nfn lemma_rows() {}\n";
+        let entry = |id: &str, site: &str, by: &str, place: &str, with: &str| {
+            format!(
+                "[planted_features.expect.\"{id}\"]\nsite = \"boot/src/limits.rs::{site}\"\n{by}\
+                 [[planted_features.expect.\"{id}\".edit]]\nfile = \"boot/src/limits.rs\"\n{place}with = \"{with}\"\n"
+            )
+        };
+        let change = "fn = \"check_rows\"\nreplace = \"u > 4\"\n";
+        let files = |sites: &str| {
+            run(
+                &[
+                    (LIB, lib),
+                    (MAIN, "fn main() {}\n"),
+                    (".verus-mutants.d/x.toml", sites),
+                ],
+                "sites = [\".verus-mutants.d\"]\n",
+            )
+        };
+        // Refused in a lemma: the exec function that the edit weakens is still the guarded one.
+        let d = files(&entry("PF-boot.mut-rows", "lemma_rows", "", change, "true"));
+        assert!(
+            d.len() == 1 && d[0].contains("::check_rows: exec function guarded by planted control `PF-boot.mut-rows`"),
+            "{d:#?}"
+        );
+        // The same for one that the compiler refuses.
+        let forge = "fn = \"forged\"\nreplace = \"u > 1\"\n";
+        let d = files(&entry("PF-boot.mut-forge", "forged", "by = \"compiler\"\n", forge, "Token"));
+        assert!(d.len() == 1 && d[0].contains("::forged: "), "{d:#?}");
+        // The planted function is the site itself: nothing of the clean file is guarded, and no site is missing.
+        let own = "after = \"lemma_rows\"\n";
+        let d = files(&entry("PF-boot.mut-own", "control_own", "", own, "proof fn control_own() { assert(false); }"));
+        assert_eq!(d, Vec::<String>::new());
+        // An edit of a function that is gone, and a site that neither text has.
+        let gone = "fn = \"check_gone\"\nreplace = \"u\"\n";
+        let d = files(&entry("PF-boot.mut-gone", "nowhere", "", gone, "fn nowhere_else() {}"));
+        assert!(
+            d.len() == 2 && d.iter().all(|m| m.contains("of `PF-boot.mut-gone` names no function")),
+            "{d:#?}"
         );
     }
 
