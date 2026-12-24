@@ -179,7 +179,6 @@ fn shipped_files(
         files: &files,
         shipped: BTreeSet::new(),
         tests: BTreeSet::new(),
-        out,
     };
     w.file(&root, &src, false);
     let only_tests: Vec<String> = w.tests.difference(&w.shipped).cloned().collect();
@@ -195,7 +194,6 @@ struct Walk<'a> {
     files: &'a BTreeMap<String, File>,
     shipped: BTreeSet<String>,
     tests: BTreeSet<String>,
-    out: &'a mut Vec<String>,
 }
 
 impl Walk<'_> {
@@ -227,13 +225,9 @@ impl Walk<'_> {
             let found = [format!("{sub}.rs"), format!("{sub}/mod.rs")]
                 .into_iter()
                 .find(|p| self.files.contains_key(p));
-            match found {
-                Some(p) => self.file(&p, &sub, test),
-                None if test => {}
-                None => self.out.push(format!(
-                    "{path}:{}: `mod {name}`: its file is not among the crate's",
-                    m.span().start().line
-                )),
+            // One with no such file is rule `unread_mod`'s to refuse.
+            if let Some(p) = found {
+                self.file(&p, &sub, test);
             }
         }
     }

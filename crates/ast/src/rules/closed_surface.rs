@@ -29,8 +29,8 @@
 //!   that is checked is the build that ships. `cfg_attr` may apply lint levels alone;
 //! * a macro call whose name is not in `macros`, and every `macro_rules!`: an item a macro writes is
 //!   not seen here;
-//! * a `mod x;` whose file this rule has not judged: one that is not among the crate's files (a directory that no lint walks
-//!   into, a symlink, a crate of its own), one that counts as test code, and one inside a `mod y { .. }`; `#[path = ..]`;
+//! * a `mod x;` whose file counts as test code, which this rule does not judge; `#[path = ..]`. That the lint read the file of
+//!   every `mod` is rule `unread_mod`'s to say: enable it beside this one;
 //! * an attribute that is not one of Rust's or Verus's own: a macro can write items.
 //!
 //! Parameters: `traits`, `types`, `reexport`, `globs`, `cfg` (default none), `macros` (default `verus`), `help`.
@@ -47,6 +47,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::modules::Place;
 use crate::parse::{FnMode, ItemKind, ParsedFile, SiteKind, Tok, TokKind, TypeKind};
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
@@ -375,53 +376,21 @@ impl Rule {
         }
     }
 
-    /// Every `mod x;` is a file this rule has judged.
+    /// No `mod x;` of shipped code names a file that counts as test code, which this rule does not judge.
     fn files(f: &ParsedFile, of_crate: &[&ParsedFile], say: &mut dyn FnMut(u32, u32, String)) {
-        let (dir, file) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-        let sub = match file {
-            "lib.rs" | "main.rs" | "mod.rs" => dir.to_string(),
-            _ => f.path.trim_end_matches(".rs").to_string(),
-        };
-        // The braces of the inline modules that are open, by how deep they lie.
-        let (mut depth, mut inline) = (0_u32, Vec::new());
-        for (i, w) in f.tokens.iter().enumerate() {
-            match w.text.as_str() {
-                "{" => depth += 1,
-                "}" => {
-                    depth = depth.saturating_sub(1);
-                    if inline.last() == Some(&depth) {
-                        inline.pop();
-                    }
-                }
-                _ => {}
+        for m in f.mods.iter().filter(|m| m.external) {
+            let at = Place::by_name(&f.path).candidates(m).unwrap_or_default();
+            let mut tests = of_crate.iter().filter(|g| g.is_test_file);
+            if tests.any(|g| at.iter().any(|c| c.path == g.path)) {
+                say(
+                    m.line,
+                    m.col,
+                    format!(
+                        "`mod {}`: its file counts as test code, so nothing here was judged",
+                        m.name
+                    ),
+                );
             }
-            let (Some(name), Some(end)) = (f.tokens.get(i + 1), f.tokens.get(i + 2)) else {
-                continue;
-            };
-            if !is_word(w, "mod") || name.kind != TokKind::Ident {
-                continue;
-            }
-            if end.text == "{" {
-                inline.push(depth);
-                continue;
-            }
-            if end.text != ";" {
-                continue;
-            }
-            let x = name.text.trim_start_matches("r#");
-            let at = [format!("{sub}/{x}.rs"), format!("{sub}/{x}/mod.rs")];
-            let mut found = of_crate.iter().filter(|g| at.contains(&g.path));
-            let why = match found.next() {
-                _ if !inline.is_empty() => "it is declared inside another module's braces",
-                None => "its file is not among the crate's",
-                Some(g) if g.is_test_file => "its file counts as test code",
-                Some(_) => continue,
-            };
-            say(
-                w.line,
-                w.col,
-                format!("`mod {x}`: {why}, so nothing here was judged"),
-            );
         }
     }
 
@@ -610,8 +579,7 @@ mod tests {
             ("s/src/both/mod.rs", "mod low;"),
             ("s/src/both/low.rs", ""),
             ("s/src/m.rs", ""),
-            ("s/src/apart/Cargo.toml", "[package]\nname = \"apart\""),
-            ("s/src/apart/mod.rs", ""),
+            ("s/src/test.rs", ""),
         ];
         check_snippet("closed_surface", PARAMS, &files)
             .unwrap()
@@ -793,10 +761,10 @@ mod tests {
             "verus! { impl A { pub closed spec fn go() -> bool { true } } impl B { pub fn go(f: Box<dyn Debug>) {} } }",
             "`go` is written with `dynDebug`",
         ),
-        // files nothing judged
-        ("mod target;", "`mod target`: its file is not among"),
-        ("mod apart;", "`mod apart`: its file is not among"),
-        ("mod open { mod m; }", "`mod m`: it is declared inside"),
+        (
+            "mod test;",
+            "`mod test`: its file counts as test code",
+        ),
         ("#[plain::open] fn f() {}", "`#[plain::open]`"),
         ("pub async fn go() -> u8 { 1 }", "`async`"),
         ("pub union U { a: u8 }", "`union U`"),
