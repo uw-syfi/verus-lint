@@ -8,6 +8,8 @@
 - `planted_controls_reached`: `cfg_key = "<cfg>"` reads `<cfg> = ".."` as a planted control named by its value, off in
   shipped and in test builds. `features` may then be empty. Without `cfg_key` nothing changes.
 - `ghost_cfg_allowlist`: `all(feature = "<f>", <name> = "..")` counts as the guard feature `<f>`.
+- Parser: only `#[doc = ".."]` is a comment. The tokens of `#[doc(..)]` and of any other `#[doc ..]` are code, since a macro
+  can use them; every token rule reads them now.
 
 ## 0.8.85
 

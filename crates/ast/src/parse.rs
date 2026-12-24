@@ -1243,10 +1243,14 @@ fn macro_delims(m: &verus_syn::Macro) -> ((u32, u32), (u32, u32)) {
     (pos(d.open()), last_pos(d.close()))
 }
 
-/// Is this bracket group the body of a doc attribute (`#[doc = ".."]`, a lexed doc comment)?
+/// Is this bracket group the body of `#[doc = ".."]`, a lexed doc comment? Any other `#[doc ..]` holds code: a macro
+/// can match its tokens and use them elsewhere.
 fn is_doc_attr(group: &proc_macro2::Group) -> bool {
     group.delimiter() == Delimiter::Bracket
-        && matches!(group.stream().into_iter().next(), Some(TokenTree::Ident(i)) if i == "doc")
+        && matches!(
+            group.stream().into_iter().collect::<Vec<_>>().as_slice(),
+            [TokenTree::Ident(i), TokenTree::Punct(p), TokenTree::Literal(_)] if i == "doc" && p.as_char() == '='
+        )
 }
 
 /// The flat tokens of a `requires` or `ensures` clause (empty without one).

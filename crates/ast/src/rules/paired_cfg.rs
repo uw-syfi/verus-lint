@@ -15,6 +15,8 @@
 //! Whatever stands around it, no predicate then changes its value with `key` unless `with` holds.
 //!
 //! Every other token `key` is a finding at that token. Comments, doc comments and string contents hold no tokens.
+//! The rule reads the source as written: a macro that takes the accepted form apart (one that turns its `all` into
+//! `any`, or drops `with`) can still build a predicate on `key` alone.
 //! Set `tests = true` on the instance, so test code is read too.
 //!
 //! ```toml
@@ -443,6 +445,21 @@ mod tests {
             (
                 "an argument",
                 "fn p() { m!(coral_mut); }",
+                "outside a predicate",
+            ),
+            (
+                "a doc attribute a macro takes",
+                "macro_rules! m { (#[doc $($t:tt)*]) => { #[cfg($($t)*)] fn p() {} } } m!(#[doc coral_mut = \"mut-a\"]);",
+                "outside a predicate",
+            ),
+            (
+                "a doc list a macro takes",
+                "macro_rules! m { (#[doc($($t:tt)*)]) => { #[cfg($($t)*)] fn p() {} } } m!(#[doc(coral_mut = \"mut-a\")]);",
+                "outside a predicate",
+            ),
+            (
+                "a doc attribute's cfg",
+                "#[doc(cfg(coral_mut = \"mut-a\"))] fn p() {}",
                 "outside a predicate",
             ),
             (

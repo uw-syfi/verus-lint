@@ -7,7 +7,7 @@
 //!
 //! 1. a ghost-only import: `#[cfg(verus_keep_ghost)]` (or `cfg(all(verus_keep_ghost, <guard>))`,
 //!    `cfg(any(verus_keep_ghost, <feature>))`) on a `use` / `pub use` / `pub(..) use` item, with
-//!    only `allow(..)`, `expect(..)` or allow-only `cfg_attr` attributes in between;
+//!    only `allow(..)`, `expect(..)`, `doc(..)` or allow-only `cfg_attr` attributes in between;
 //! 2. a lint relaxation: `#[cfg_attr(verus_keep_ghost, allow(..))]` or
 //!    `#[cfg_attr(not(verus_keep_ghost), allow(..), ..)]`, inner or outer, where the `allow`s name
 //!    no flag;
@@ -336,12 +336,15 @@ impl Rule {
         None
     }
 
-    /// `allow(..)`, `expect(..)` or an allow-only `cfg_attr`.
+    /// `allow(..)`, `expect(..)`, `doc(..)` or an allow-only `cfg_attr`.
     fn is_inert_attr(&self, inner: &[Tok]) -> bool {
         if inner.is_empty() {
             return false;
         }
-        if ident(&inner[0], "allow") || ident(&inner[0], "expect") {
+        if ["allow", "expect", "doc"]
+            .iter()
+            .any(|a| ident(&inner[0], a))
+        {
             return inner.len() >= 3
                 && text(&inner[1], "(")
                 && match_delim(inner, 1) == Some(inner.len() - 1);
@@ -544,6 +547,7 @@ mod tests {
             #[cfg(verus_keep_ghost)]\npub(crate) use vstd::seq::Seq;\n\
             #[cfg(all(verus_keep_ghost, not(feature = \"mut-x\")))]\nuse vstd::set::Set;\n\
             #[cfg(any(feature = \"mutant\", verus_keep_ghost))]\n#[allow(unused_imports)]\npub use vstd::map::Map;\n\
+            #[cfg(verus_keep_ghost)]\n#[doc(hidden)]\n/// Text.\n#[doc = \"text\"]\npub use vstd::seq_lib::*;\n\
             #[cfg_attr(verus_keep_ghost, allow(missing_docs))]\nmod enums {}\n\
             #[cfg(all(feature = \"mut-x\", not(verus_keep_ghost)))]\n::core::compile_error!(\"planted\");\n\
             #[cfg(all(any(feature = \"mut-a\", feature = \"mutant\"), not(verus_keep_ghost)))]\n::core::compile_error!(\"planted\");\n\
@@ -605,6 +609,10 @@ mod tests {
             (
                 "allow_contains_ghost",
                 "#[cfg_attr(not(verus_keep_ghost), allow(verus_keep_ghost))]\nfn f() {}\n",
+            ),
+            (
+                "flag_in_a_doc_attribute",
+                "m!(#[doc verus_keep_ghost]);\n#[cfg(verus_keep_ghost)]\n#[doc(verus_keep_ghost)]\nuse foo::bar;\n",
             ),
             (
                 "rename_compile_error",
