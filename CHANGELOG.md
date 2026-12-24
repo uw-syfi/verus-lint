@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.76
+
+- New rule `plain_exec_fns`: the executable functions of verified crates (`verify = true`) that Verus does not check (a
+  body outside `verus!`, or `verifier::external`), one finding each unless the file is counted (`counted` globs, less
+  `uncounted`), and one `note` line per crate: how many it holds, how many are in counted files, and what the number
+  leaves out (`macro_rules!` that write a `fn`, derives, the build script).
+- New rule `crate_classes`: every crate is in exactly one class, verified (its manifest), `proposer` or `trusted`; a
+  crate in none or two, and an entry that decides nothing, is a finding.
+- New level `note`: findings are printed as lines of a report (`note[<id>]: ..`) and never fail the run.
+
 ## 0.8.74
 
 - `type_invariant_construction`: `guarded_fields = true` also judges, for constructions only, every struct declared

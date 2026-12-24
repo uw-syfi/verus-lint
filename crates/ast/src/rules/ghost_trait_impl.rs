@@ -563,7 +563,7 @@ fn confusing_forms(
 }
 
 /// Token index ranges `[open, close]` of the `verus! { .. }` bodies of `toks`.
-fn verus_spans(toks: &[Tok]) -> Vec<(usize, usize)> {
+pub(crate) fn verus_spans(toks: &[Tok]) -> Vec<(usize, usize)> {
     (0..toks.len().saturating_sub(2))
         .filter(|&i| {
             toks[i].is_ident("verus")

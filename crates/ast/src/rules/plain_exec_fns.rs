@@ -13,9 +13,9 @@
 //!
 //! The number counts functions this parser sees in the source. It leaves out, and the lines say so:
 //!
-//! * functions a macro writes: each `macro_rules!` whose body has a `fn` is given with its place, and `#[derive(..)]`
-//!   attributes are counted (a derive writes a trait's functions). A call of a macro defined in another crate is not
-//!   seen;
+//! * functions a macro writes: each `macro_rules!` whose body has a `fn` outside a `verus!` of its own is given with
+//!   its place, and `#[derive(..)]` attributes are counted (a derive writes a trait's functions). A call of a macro
+//!   defined in another crate is not seen;
 //! * build scripts (`build.rs`, or the manifest's `package.build`): never judged, only named.
 //!
 //! Files outside the instance's `include` and test code are not judged.
@@ -29,7 +29,7 @@
 //! uncounted = ["backends/x/src/verified.rs"]
 //! ```
 
-use super::ghost_trait_impl::group_end;
+use super::ghost_trait_impl::{group_end, verus_spans};
 use crate::config::Level;
 use crate::diag::Diagnostic;
 use crate::parse::{FnInfo, FnMode, ParsedFile, TokKind};
@@ -160,9 +160,10 @@ fn build_script(c: &CrateInfo, ctx: &WorkspaceCtx<'_>) -> Option<String> {
     }
 }
 
-/// `file:line` of each `macro_rules!` of `f` outside test code whose body has a `fn`.
+/// `file:line` of each `macro_rules!` of `f` outside test code whose body has a `fn` it does not put in `verus!`.
 fn fn_macros(f: &ParsedFile, out: &mut Vec<String>) {
     let toks = &f.tokens;
+    let spans = verus_spans(toks);
     for i in 0..toks.len().saturating_sub(3) {
         if !toks[i].is_ident("macro_rules")
             || toks[i + 1].text != "!"
@@ -173,10 +174,8 @@ fn fn_macros(f: &ParsedFile, out: &mut Vec<String>) {
         let Some(open) = (i + 3..toks.len()).find(|&j| toks[j].kind == TokKind::Open) else {
             continue;
         };
-        if toks[open..group_end(toks, open)]
-            .iter()
-            .any(|t| t.is_ident("fn"))
-        {
+        let checked = |j: usize| spans.iter().any(|&(a, b)| open < a && a < j && j < b);
+        if (open..group_end(toks, open)).any(|j| toks[j].is_ident("fn") && !checked(j)) {
             out.push(format!("{}:{}", f.path, toks[i].line));
         }
     }
@@ -388,7 +387,8 @@ mod tests {
     fn what_the_number_leaves_out_is_said() {
         let src = "verus! {\nfn ok() {}\n}\n#[derive(Clone, Debug)]\nstruct S;\n\
                    macro_rules! writes {\n    ($n:ident) => {\n        fn $n() {}\n    };\n}\nwrites!(hidden);\n\
-                   macro_rules! value {\n    () => {\n        1\n    };\n}\n";
+                   macro_rules! value {\n    () => {\n        1\n    };\n}\n\
+                   macro_rules! checks {\n    ($n:ident) => {\n        verus! {\n            fn $n() {}\n        }\n    };\n}\n";
         let (fns, rows) = run(&[
             ("b/Cargo.toml", VERIFY),
             ("b/src/lib.rs", src),
