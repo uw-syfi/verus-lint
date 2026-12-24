@@ -3184,7 +3184,8 @@ mod tests {
             "{d:#?}"
         );
         let main = main.replace("mutant", "fast");
-        assert!(run(&[(LIB, &lib), (MAIN, &main)], KEYED).is_empty());
+        let d = run(&[(LIB, &lib), (MAIN, &main)], KEYED);
+        assert!(d.is_empty(), "{d:#?}");
     }
 
     #[test]

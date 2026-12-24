@@ -527,7 +527,8 @@ mod tests {
             ok.iter().map(line).collect::<Vec<_>>().concat()
         };
         let run = |i: &str| check_snippet("paired_cfg", i, &[("a/src/lib.rs", "fn p() {}")]);
-        assert!(run(&inst("", "")).unwrap().is_empty());
+        let d = run(&inst("", "")).unwrap();
+        assert!(d.is_empty(), "{d:#?}");
         for (k, v) in [
             ("key", "''"),
             ("key", "'a b'"),
