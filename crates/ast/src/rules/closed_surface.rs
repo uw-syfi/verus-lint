@@ -16,7 +16,8 @@
 //!   them. So `dyn`, `impl Trait`, a function or raw pointer, a projection (`<T as Tr>::Out`) and any other crate's type
 //!   (`std::task::Waker` runs its maker's code) are refused by what they are not, wherever they are nested. Specification
 //!   and proof functions are not judged: a build erases them;
-//! * an import that gives a name of `types` to something else;
+//! * an import, a module or an `extern crate` that gives a name of `types` or of `reexport` to something else, and a glob import
+//!   from any place but this crate, a `reexport` crate and the modules of `globs`: it may do so without a word;
 //! * a `pub` field, ghost ones included; a `pub struct` without a private field, since anyone can make one; a `pub enum`,
 //!   whose variants are always open; a `union`. Data that both sides read belongs in a plain crate;
 //! * `async`: its type is not written;
@@ -28,9 +29,11 @@
 //!   that is checked is the build that ships. `cfg_attr` may apply lint levels alone;
 //! * a macro call whose name is not in `macros`, and every `macro_rules!`: an item a macro writes is
 //!   not seen here;
-//! * `#[path = ..]`: the file it names may lie where the instance does not look.
+//! * a `mod x;` whose file this rule has not judged: one that is not among the crate's files (a directory that no lint walks
+//!   into, a symlink, a crate of its own), one that counts as test code, and one inside a `mod y { .. }`; `#[path = ..]`;
+//! * an attribute that is not one of Rust's or Verus's own: a macro can write items.
 //!
-//! Parameters: `traits`, `types`, `reexport`, `cfg` (default none), `macros` (default `verus`), `help`.
+//! Parameters: `traits`, `types`, `reexport`, `globs`, `cfg` (default none), `macros` (default `verus`), `help`.
 //!
 //! ```toml
 //! [ast.rules.serving-surface]
@@ -38,6 +41,7 @@
 //! include = ["std/engine/serving/src/**"]
 //! types = ["Option", "Result", "String", "Vec"]
 //! reexport = ["coral_wire"]
+//! globs = ["vstd::prelude"]
 //! cfg = ["verus_keep_ghost", "test"]
 //! macros = ["verus", "assert", "proof"]
 //! ```
@@ -65,6 +69,8 @@ struct Params {
     #[serde(default)]
     reexport: Vec<String>,
     #[serde(default)]
+    globs: Vec<String>,
+    #[serde(default)]
     cfg: Vec<String>,
     #[serde(default = "verus_only")]
     macros: Vec<String>,
@@ -91,6 +97,22 @@ const HELP: &str = "show a function on a concrete type; keep the rest `pub(crate
 /// The attributes a `cfg_attr` may apply: levels of lints change no code.
 const LEVELS: [&str; 5] = ["allow", "expect", "warn", "deny", "forbid"];
 
+/// Attributes of Rust and Verus that write no item.
+const ATTRS: [&str; 13] = [
+    "allow",
+    "deny",
+    "derive",
+    "doc",
+    "expect",
+    "forbid",
+    "inline",
+    "must_use",
+    "test",
+    "trigger",
+    "verus_spec",
+    "verus_verify",
+    "warn",
+];
 /// The types every build knows and nothing hides behind.
 const PLAIN: [&str; 18] = [
     "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32",
@@ -125,12 +147,16 @@ fn path_segments(node: &str) -> Option<Vec<&str>> {
         }
     }
     segs.push(&node[from..end.unwrap_or(node.len())]);
-    // `dynTrait`, `implTrait` and `fn(..)` are told apart by the caller, which knows every name that may stand here.
-    Some(
-        segs.into_iter()
-            .map(|s| s.trim_start_matches("r#"))
-            .collect(),
-    )
+    let segs: Vec<&str> = segs
+        .into_iter()
+        .map(|s| s.trim_start_matches("r#"))
+        .collect();
+    // The text has lost its spaces: `dyn Own` reads `dynOwn`, `impl a::Own` reads `impla::Own`. So a type's name starts with a
+    // capital letter, or is a plain one, and no path starts with a keyword.
+    let last = segs[segs.len() - 1];
+    let named = PLAIN.contains(&last) || last.starts_with(char::is_uppercase);
+    let keyword = segs.len() > 1 && ["dyn", "impl"].iter().any(|k| segs[0].starts_with(k));
+    (named && !keyword).then_some(segs)
 }
 
 /// What one file may name in an interface, and what its imports make of a name.
@@ -271,16 +297,18 @@ impl Rule {
     }
 
     fn interfaces(&self, f: &ParsedFile, names: &Names<'_>, say: &mut dyn FnMut(u32, u32, String)) {
-        let erased = |line: u32, owner: &str| {
-            f.fns.iter().any(|x| {
-                x.name == owner
-                    && matches!(x.mode, FnMode::Spec | FnMode::Proof)
-                    && (x.line..=x.end_line).contains(&line)
-            })
+        // The function a parameter or a return type is of: the last one that starts before it.
+        let erased = |at: (u32, u32)| {
+            f.fns
+                .iter()
+                .filter(|x| (x.line, x.col) <= at)
+                .max_by_key(|x| (x.line, x.col))
+                .is_some_and(|x| matches!(x.mode, FnMode::Spec | FnMode::Proof))
         };
         for s in &f.type_sites {
             let judged = s.kind == SiteKind::Alias || (s.public && s.of_trait.is_none());
-            if !judged || erased(s.line, &s.owner) {
+            let of_fn = matches!(s.kind, SiteKind::Param | SiteKind::Return);
+            if !judged || (of_fn && erased((s.line, s.col))) {
                 continue;
             }
             if let Some(t) = self.foreign(&s.nodes, names) {
@@ -294,9 +322,26 @@ impl Rule {
                 );
             }
         }
+        self.meanings(f, names, say);
+    }
+
+    /// The names the interfaces rest on keep their meaning.
+    fn meanings(&self, f: &ParsedFile, names: &Names<'_>, say: &mut dyn FnMut(u32, u32, String)) {
+        let has = |list: &[String], name: &str| list.iter().any(|x| x == name);
         for u in &f.use_paths {
-            let last = u.path.rsplit("::").next().unwrap_or("");
-            if self.p.types.iter().any(|t| t == last) {
+            let (from, last) = u.path.rsplit_once("::").unwrap_or(("", &u.path));
+            let head = u.path.split("::").next().unwrap_or("");
+            if last == "*" {
+                if !(names.is_ours(head) || has(&self.p.reexport, head) || has(&self.p.globs, from))
+                {
+                    say(
+                        u.line,
+                        u.col,
+                        format!("`use {}` may give a name another meaning", u.path),
+                    );
+                }
+            } else if has(&self.p.types, last) || (!from.is_empty() && has(&self.p.reexport, last))
+            {
                 say(
                     u.line,
                     u.col,
@@ -305,7 +350,10 @@ impl Rule {
             }
         }
         for u in &f.use_renames {
-            if self.p.types.contains(&u.rename) || PLAIN.contains(&u.rename.as_str()) {
+            if has(&self.p.types, &u.rename)
+                || has(&self.p.reexport, &u.rename)
+                || PLAIN.contains(&u.rename.as_str())
+            {
                 say(
                     u.line,
                     u.col,
@@ -315,6 +363,65 @@ impl Rule {
                     ),
                 );
             }
+        }
+        for m in &f.mods {
+            if has(&self.p.reexport, &m.name) {
+                say(
+                    m.line,
+                    m.col,
+                    format!("`mod {}` has the name of another crate", m.name),
+                );
+            }
+        }
+    }
+
+    /// Every `mod x;` is a file this rule has judged.
+    fn files(f: &ParsedFile, of_crate: &[&ParsedFile], say: &mut dyn FnMut(u32, u32, String)) {
+        let (dir, file) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+        let sub = match file {
+            "lib.rs" | "main.rs" | "mod.rs" => dir.to_string(),
+            _ => f.path.trim_end_matches(".rs").to_string(),
+        };
+        // The braces of the inline modules that are open, by how deep they lie.
+        let (mut depth, mut inline) = (0_u32, Vec::new());
+        for (i, w) in f.tokens.iter().enumerate() {
+            match w.text.as_str() {
+                "{" => depth += 1,
+                "}" => {
+                    depth = depth.saturating_sub(1);
+                    if inline.last() == Some(&depth) {
+                        inline.pop();
+                    }
+                }
+                _ => {}
+            }
+            let (Some(name), Some(end)) = (f.tokens.get(i + 1), f.tokens.get(i + 2)) else {
+                continue;
+            };
+            if !is_word(w, "mod") || name.kind != TokKind::Ident {
+                continue;
+            }
+            if end.text == "{" {
+                inline.push(depth);
+                continue;
+            }
+            if end.text != ";" {
+                continue;
+            }
+            let x = name.text.trim_start_matches("r#");
+            let at = [format!("{sub}/{x}.rs"), format!("{sub}/{x}/mod.rs")];
+            let mut found = of_crate.iter().filter(|g| at.contains(&g.path));
+            let why = match found.next() {
+                _ if !inline.is_empty() => "it is declared inside another module's braces",
+                None => "its file is not among the crate's",
+                Some(g) if g.is_test_file => "its file counts as test code",
+                Some(_) => continue,
+            };
+            say(
+                w.line,
+                w.col,
+                format!("`mod {x}`: {why}, so nothing here was judged"),
+            );
         }
     }
 
@@ -352,6 +459,13 @@ impl Rule {
                     w[0].line,
                     w[0].col,
                     format!("`union {}`: its fields are open to unsafe code", w[1].text),
+                );
+            }
+            if is_word(&w[0], "extern") && is_word(&w[1], "crate") {
+                say(
+                    w[0].line,
+                    w[0].col,
+                    "`extern crate` gives a crate a name of its own".to_string(),
                 );
             }
             if is_word(&w[0], "pub") && is_word(&w[1], "extern") {
@@ -397,7 +511,14 @@ impl Rule {
                         );
                     }
                 }
-                _ => {}
+                x if ATTRS.contains(&x) || x.starts_with("verifier") => {}
+                x => say(
+                    a.line,
+                    a.col,
+                    format!(
+                        "`#[{x}]` is not an attribute of Rust or Verus: a macro may write items"
+                    ),
+                ),
             }
         }
         for m in &f.macros {
@@ -453,6 +574,7 @@ impl AstRule for Rule {
         }
         self.types(f, &mut say);
         self.interfaces(f, &names, &mut say);
+        Self::files(f, &files, &mut say);
         Self::functions(f, &mut say);
         self.builds(f, &mut say);
         for u in f.surface.iter().filter(|u| u.public && u.keyword == "use") {
@@ -477,12 +599,19 @@ impl AstRule for Rule {
 mod tests {
     use crate::check_snippet;
 
-    const PARAMS: &str = "traits = [\"Debug\"]\ntypes = [\"Option\", \"Result\", \"Vec\", \"Box\"]\nreexport = [\"plain\"]\ncfg = [\"verus_keep_ghost\", \"test\"]";
+    const PARAMS: &str = "traits = [\"Debug\"]\ntypes = [\"Option\", \"Result\", \"Vec\", \"Box\"]\nreexport = [\"plain\"]\nglobs = [\"vstd::prelude\"]\ncfg = [\"verus_keep_ghost\", \"test\"]";
 
     fn found(src: &str) -> Vec<String> {
         let files = [
             ("s/Cargo.toml", "[package]\nname = \"s\""),
             ("s/src/lib.rs", src),
+            ("s/src/inner.rs", "mod deep;"),
+            ("s/src/inner/deep.rs", ""),
+            ("s/src/both/mod.rs", "mod low;"),
+            ("s/src/both/low.rs", ""),
+            ("s/src/m.rs", ""),
+            ("s/src/apart/Cargo.toml", "[package]\nname = \"apart\""),
+            ("s/src/apart/mod.rs", ""),
         ];
         check_snippet("closed_surface", PARAMS, &files)
             .unwrap()
@@ -493,7 +622,7 @@ mod tests {
 
     #[test]
     fn a_closed_crate_passes() {
-        let src = "#![forbid(unsafe_code)]\nmod inner;\npub use inner::Door;\npub use plain::Request;\nuse plain::deep::{Answer, Kind as Sort};\n\
+        let src = "#![forbid(unsafe_code)]\nmod inner;\nmod both;\nmod open { pub(crate) fn f() {} }\nuse vstd::prelude::*;\nuse plain::*;\npub use inner::Door;\npub use plain::Request;\nuse plain::deep::{Answer, Kind as Sort};\n\
                    #[cfg(verus_keep_ghost)]\nuse x::Spec;\nuse engine::Held;\n\
                    verus! {\n#[derive(Debug)] pub struct Door { inner: Engine<u8>, call: Box<dyn Own> }\n\
                    pub(crate) trait Own { fn f(&self); }\npub(crate) struct Open<T> { pub(crate) t: T, h: Held }\n\
@@ -633,6 +762,42 @@ mod tests {
             "use std::task::Waker as Vec; pub fn f() {}",
             "`use .. as Vec`",
         ),
+        (
+            "use std::io::*; pub fn f() {}",
+            "`use std::io::*` may give a name another meaning",
+        ),
+        ("use std as plain;", "`use .. as plain`"),
+        (
+            "use other::plain;",
+            "`use other::plain` gives another meaning to `plain`",
+        ),
+        (
+            "mod plain { pub use engine::Token; }",
+            "`mod plain` has the name of another crate",
+        ),
+        ("extern crate core as plain;", "`extern crate`"),
+        // the type's text without its spaces
+        (
+            "struct implDebug { x: u8 } pub fn take(t: impl Debug) {}",
+            "`take` is written with `implDebug`",
+        ),
+        (
+            "struct dynOwn { x: u8 } pub fn take(t: &dyn Own) {}",
+            "`take` is written with `dynOwn`",
+        ),
+        (
+            "mod implplain { pub struct Own { x: u8 } } pub fn take(t: impl plain::Own) {}",
+            "`take` is written with `implplain::Own`",
+        ),
+        (
+            "verus! { impl A { pub closed spec fn go() -> bool { true } } impl B { pub fn go(f: Box<dyn Debug>) {} } }",
+            "`go` is written with `dynDebug`",
+        ),
+        // files nothing judged
+        ("mod target;", "`mod target`: its file is not among"),
+        ("mod apart;", "`mod apart`: its file is not among"),
+        ("mod open { mod m; }", "`mod m`: it is declared inside"),
+        ("#[plain::open] fn f() {}", "`#[plain::open]`"),
         ("pub async fn go() -> u8 { 1 }", "`async`"),
         ("pub union U { a: u8 }", "`union U`"),
         ("pub struct Checked;", "`Checked` has no private field"),
