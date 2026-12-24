@@ -16,6 +16,7 @@ pub mod cli;
 pub mod config;
 pub mod diag;
 pub mod ledger;
+pub mod modules;
 pub mod names;
 pub mod parse;
 pub mod pattern;

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.85
+
+- New rule `unread_mod`: every `mod x;`, in every crate, names a file the lint has read. The compiler follows `mod`, the
+  lint walks directories, so a module in a directory called `target`, behind a symlink, in a crate that is no member or
+  named by `#[path]` was built and verified with no rule looking at it. Also refused: a module with no file, one that does
+  not parse, one a macro declares, a crate root that was not read, and `include!` (`includes` lists the files that keep one).
+- `closed_surface` and `data_only_crates` no longer say this for their own crates: enable `unread_mod` beside them.
+- A source file that cannot be read (not UTF-8) is a `parse` error; before, it counted as empty.
+- Parser: `ModDecl::inline`, `cfg_paths` and `path_unclear`; module `modules` resolves a `mod` to its files.
+
 ## 0.8.84
 
 - New rule `closed_surface`: a facade crate shows only functions and closed types. A public item, and every `type` alias, is

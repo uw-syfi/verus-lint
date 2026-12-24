@@ -17,7 +17,7 @@
 //!   `dyn`, `impl`, raw pointer or `&mut` type; a type parameter on a struct or enum. An alias is judged as a field is;
 //! * **code out of sight**: `macro_rules!`, a macro that is not one of the standard library's common ones or that
 //!   stands where an item does, an item inside a macro's arguments, an attribute the rule does not know (`path` and
-//!   `automatically_derived` among them), a `mod` whose file is not in the crate;
+//!   `automatically_derived` among them). That the lint read the file of every `mod` is rule `unread_mod`'s to say: enable it beside this one;
 //! * **an import that hides a name**: a re-export from the standard library, a glob of it, a renaming `use`, and an
 //!   import from it with the name of a judged crate's type or module, or of another type of `types`;
 //! * **a crate the workspace does not list**: a `Cargo.toml` under one of the globs whose directory `members` leaves out.

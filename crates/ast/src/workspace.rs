@@ -2,6 +2,7 @@
 
 use crate::cache::ParseCache;
 use crate::ledger::Ledger;
+use crate::modules::Place;
 use crate::parse::ParsedFile;
 use crate::pattern::Aliases;
 use anyhow::{Context, Result};
@@ -37,6 +38,8 @@ pub struct Workspace {
     pub virtual_files: BTreeMap<String, String>,
     /// The `test_files` globs: paths that are test code as a whole.
     pub test_files: GlobSet,
+    /// The `skip_dirs`: names of directories no file was read from.
+    pub skip_dirs: Vec<String>,
     /// Ledgers read so far, by configured path (each is read once per run).
     ledgers: Mutex<BTreeMap<String, Option<Arc<Ledger>>>>,
     /// Per file, its [`ParseCache`] key when loaded through one (empty otherwise).
@@ -73,7 +76,8 @@ pub fn globset(globs: &[String]) -> Result<GlobSet> {
     Ok(b.build()?)
 }
 
-fn is_rs(name: &str) -> bool {
+/// Is `name` a Rust source file's?
+pub(crate) fn is_rs(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
@@ -142,6 +146,11 @@ fn member_dirs(root: &Path, doc: &toml::Table) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+/// Is `name` a directory no source file is read from?
+fn not_walked(name: &str, skip: &[String]) -> bool {
+    name == "target" || name == ".git" || skip.iter().any(|s| s == name)
+}
+
 fn walk_rs(dir: &Path, crate_dir: &Path, skip: &[String], out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -155,7 +164,7 @@ fn walk_rs(dir: &Path, crate_dir: &Path, skip: &[String], out: &mut Vec<PathBuf>
         if ft.is_dir() {
             // Dot-directories are walked: a `#[path]` module may live in one, and the compiler
             // reads it. Only `.git` (never source) is skipped.
-            if name == "target" || name == ".git" || skip.contains(&name) {
+            if not_walked(&name, skip) {
                 continue;
             }
             if p != crate_dir && p.join("Cargo.toml").exists() {
@@ -226,7 +235,10 @@ impl Workspace {
         let files: Vec<(ParsedFile, Option<[u8; 32]>)> = jobs
             .par_iter()
             .map(|(ci, r, p)| {
-                let src = std::fs::read_to_string(p).unwrap_or_default();
+                let (src, unread) = match std::fs::read_to_string(p) {
+                    Ok(s) => (s, None),
+                    Err(e) => (String::new(), Some(format!("0:0: cannot read it: {e}"))),
+                };
                 let is_test = tests.is_match(r);
                 let (mut f, key) = match cache {
                     Some(c) => {
@@ -236,6 +248,9 @@ impl Workspace {
                     None => (ParsedFile::parse(r, src, is_test), None),
                 };
                 f.crate_index = Some(*ci);
+                if unread.is_some() {
+                    f.parse_error = unread;
+                }
                 (f, key)
             })
             .collect();
@@ -254,6 +269,7 @@ impl Workspace {
             files,
             virtual_files: BTreeMap::new(),
             test_files: tests,
+            skip_dirs: skip_dirs.to_vec(),
             ledgers: Mutex::default(),
             parse_keys,
             test_features: BTreeSet::new(),
@@ -350,6 +366,7 @@ impl Workspace {
             files: parsed,
             virtual_files,
             test_files: tests,
+            skip_dirs: Vec::new(),
             ledgers: Mutex::default(),
             parse_keys: Vec::new(),
             test_features: BTreeSet::new(),
@@ -495,11 +512,8 @@ impl Workspace {
                 join(parent, file.trim_end_matches(".rs"))
             };
             for m in f.mods.iter().filter(|m| m.external && gated(f, m)) {
-                if let Some(p) = &m.path_attr {
-                    roots.push((join(parent, p), f, m));
-                } else {
-                    roots.push((join(&dir, &format!("{}.rs", m.name)), f, m));
-                    roots.push((join(&dir, &format!("{}/mod.rs", m.name)), f, m));
+                for c in Place::by_name(&f.path).candidates(m).unwrap_or_default() {
+                    roots.push((c.path, f, m));
                 }
                 prefixes.push((join(&dir, &format!("{}/", m.name)), f, m));
             }
@@ -515,6 +529,116 @@ impl Workspace {
                     .map(|(_, d, m)| (p, *d, *m))
             })
             .collect()
+    }
+
+    /// The file at workspace-relative `path` (`..` resolved), if it was read. `opened`: the same path as
+    /// the compiler opens it, which a symlink before a `..` leads elsewhere.
+    #[must_use]
+    pub fn file_opened(&self, opened: &str, path: &str) -> Option<&ParsedFile> {
+        // An absolute path into the workspace names one of its files.
+        let root = self.root.to_string_lossy();
+        let path = path
+            .strip_prefix(&*root)
+            .filter(|_| !root.is_empty())
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or(path);
+        let at = self
+            .files
+            .binary_search_by(|f| f.path.as_str().cmp(path))
+            .ok()?;
+        let real = |p: &str| self.root.join(p).canonicalize().ok();
+        let same = root.is_empty()
+            || !opened.split('/').any(|p| p == "..")
+            || real(opened).is_some_and(|p| Some(p) == real(path));
+        same.then(|| &self.files[at])
+    }
+
+    /// Does the compiler find a file at workspace-relative `path`?
+    #[must_use]
+    pub fn is_file(&self, path: &str) -> bool {
+        if self.root.as_os_str().is_empty() {
+            return self.file_opened(path, path).is_some();
+        }
+        self.root.join(path).is_file()
+    }
+
+    /// The names in directory `dir`, sorted (in memory: of what holds a source file).
+    #[must_use]
+    pub fn names_in(&self, dir: &str) -> Vec<String> {
+        let mut out: Vec<String> = if self.root.as_os_str().is_empty() {
+            let below = |f: &ParsedFile| {
+                let rest = f.path.strip_prefix(dir)?.strip_prefix('/')?;
+                rest.split('/').next().map(String::from)
+            };
+            self.files.iter().filter_map(below).collect()
+        } else {
+            let entries = std::fs::read_dir(self.root.join(dir)).into_iter().flatten();
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Why the walk that finds the source files missed `path` (workspace-relative, `..` resolved), a
+    /// file the compiler opens as `opened`.
+    #[must_use]
+    pub fn why_unread(&self, opened: &str, path: &str) -> String {
+        if path.starts_with('/') || path.split('/').next() == Some("..") {
+            return "it is outside the workspace".into();
+        }
+        let holds = |c: &&CrateInfo| {
+            c.dir.is_empty()
+                || path
+                    .strip_prefix(c.dir.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        };
+        let home = self
+            .crates
+            .iter()
+            .filter(holds)
+            .max_by_key(|c| c.dir.len())
+            .map(|c| c.dir.as_str());
+        let known = home.unwrap_or("").len();
+        // Before a `..`, a symlink leads elsewhere than the names say.
+        let link = opened
+            .match_indices("/..")
+            .map(|(i, _)| &opened[..i])
+            .find(|p| self.root.join(p).is_symlink());
+        if let Some(p) = link {
+            return format!("`{p}` is a symlink, which the lint does not follow");
+        }
+        let ends = path
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .chain([path.len()])
+            .filter(|&i| i > known);
+        for end in ends {
+            let at = &path[..end];
+            let name = at.rsplit('/').next().unwrap_or(at);
+            let disk = self.root.join(at);
+            if disk.is_symlink() {
+                return format!("`{at}` is a symlink, which the lint does not follow");
+            }
+            if end < path.len() && not_walked(name, &self.skip_dirs) {
+                return format!("`{at}` is a directory the lint does not enter");
+            }
+            if end < path.len() && disk.join("Cargo.toml").exists() {
+                return format!(
+                    "`{at}` has a `Cargo.toml` of its own and is no member of the workspace"
+                );
+            }
+        }
+        if home.is_none() {
+            "no crate of the workspace holds it".into()
+        } else if is_rs(path) {
+            "the lint did not find it".into()
+        } else {
+            "its name does not end in `.rs`".into()
+        }
     }
 
     /// Read a workspace-relative non-source file (a ledger): the in-memory copy, else the disk.

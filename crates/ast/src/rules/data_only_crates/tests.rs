@@ -256,19 +256,15 @@ fn no_code_out_of_sight() {
         "#[automatically_derived] struct X;",
         &["attribute `automatically_derived`"],
     );
-    refused(
-        "#[path = \"rows.rs\"] mod rows2;",
-        &["`mod rows2`: its file", "attribute `path`"],
-    );
+    refused("#[path = \"rows.rs\"] mod rows2;", &["attribute `path`"]);
     refused(
         "#[cfg_attr(unix, path = \"rows.rs\")] mod rows2;",
-        &["`mod rows2`: its file", "attribute `path`"],
+        &["attribute `path`"],
     );
     refused(
         "#[doc = include_str!(\"x\")] struct X;",
         &["macro `include_str!`"],
     );
-    refused("mod target;", &["`mod target`: its file"]);
 }
 
 #[test]
