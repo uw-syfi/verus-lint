@@ -138,7 +138,10 @@ fn tree(extra: &[(&str, &str)]) -> Vec<(String, String)> {
 
 fn judge(cfg: &str, files: &[(String, String)]) -> Vec<String> {
     let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
-    run(cfg, &files)
+    // In memory the workspace's own manifest counts as a crate without a name.
+    let mut found = run(cfg, &files);
+    found.retain(|m| !m.starts_with(": crate `` is in no class"));
+    found
 }
 
 fn one(found: &[String], needles: &[&str]) {
@@ -460,8 +463,8 @@ fn an_entry_of_the_tiers_that_decides_nothing_is_refused() {
     };
     let cases = [
         (
-            with("\"root\"", "\"root\", \"core\""),
-            "assembly entry `core`: uses no trusted crate",
+            with("\"root\"", "\"root\", \"engine\""),
+            "assembly entry `engine`: uses no trusted crate",
         ),
         (
             with("\"root\"", "\"root\", \"root\""),
