@@ -4,7 +4,8 @@
 //! solver unfolds it in every caller's context. A heavy body belongs behind a `closed spec fn`
 //! with a lemma interface, or behind `#[verifier::opaque]`. A finding names each `pub open spec
 //! fn` inside `verus! { }` (visibility exactly `pub`; `pub(crate)`, `closed` and trait impl methods
-//! pass, and so does `pub open(crate) spec fn` unless `open_crate = true`) that is not
+//! pass, and so does `pub open(crate) spec fn` unless `open_crate = true`; `open(super)` and `open(self)` pass always, since
+//! no proof outside one module sees the body, except `open(super)` right under the crate's root, which is `open(crate)`) that is not
 //! `#[verifier::opaque]` and whose body meets any of:
 //!
 //! * `quantifier`: a `forall` or `exists` anywhere in the body;
@@ -124,6 +125,24 @@ fn top_level_conjunctions(body: &[Tok]) -> (u32, u32) {
     (bullets, ands)
 }
 
+/// Is the body of `func` open in one module only: `open(self)`, or `open(super)` in a file whose parent is not the crate's
+/// root? (An inline module lies deeper than its file: there the answer may be no where it could be yes.)
+fn open_in_one_module(f: &ParsedFile, func: &FnInfo) -> bool {
+    let at = f.token_index((func.line, func.col));
+    // Back from the function's name over its modifiers.
+    let words = f.tokens[..at].iter().rev().take_while(|t| {
+        !(t.is_punct(";") || t.is_punct("{") || t.is_punct("}") || t.is_punct("]"))
+    });
+    let words: Vec<&str> = words.map(|t| t.text.as_str()).collect();
+    let within = |module: &str| words.windows(4).any(|w| w == [")", module, "(", "open"]);
+    let path = f.path.strip_suffix(".rs").unwrap_or(&f.path);
+    let path = path.strip_suffix("/mod").unwrap_or(path);
+    let deep = path
+        .rsplit_once("src/")
+        .is_some_and(|(_, module)| module.contains('/') && !module.starts_with("bin/"));
+    within("self") || within("super") && deep
+}
+
 impl Rule {
     /// The criteria `func`'s body meets, worded for the message; empty when it is light.
     fn criteria(&self, f: &ParsedFile, func: &FnInfo) -> Vec<String> {
@@ -177,7 +196,8 @@ impl AstRule for Rule {
         for func in &f.fns {
             if func.mode != FnMode::Spec
                 || !func.in_verus
-                || !(func.open || (self.0.open_crate && func.open_crate))
+                || !(func.open
+                    || (self.0.open_crate && func.open_crate && !open_in_one_module(f, func)))
                 || !func.declared_pub
                 || func.attrs.iter().any(|a| a == "verifier::opaque")
             {
@@ -236,6 +256,43 @@ mod tests {
         let closed = src.replace("open(crate)", "closed");
         let kept = run("open_crate = true", &closed);
         assert_eq!(kept.len(), 0, "{kept:#?}");
+    }
+
+    #[test]
+    fn open_in_one_module_passes() {
+        let src = |open: &str| {
+            format!(
+                "verus! {{\n#[verifier::inline]\npub open({open}) spec fn all_pos(s: Seq<int>) -> bool {{\n    forall|i: int| s[i] > 0\n}}\n}}\n"
+            )
+        };
+        let found = |path: &str, open: &str| {
+            let files = [(path, src(open))];
+            let files = files.each_ref().map(|(p, s)| (*p, s.as_str()));
+            check_snippet("heavy_open_spec", "open_crate = true", &files)
+                .unwrap()
+                .len()
+        };
+        for (path, open, want) in [
+            ("std/a/src/x/y.rs", "super", 0),
+            ("std/a/src/x/y/mod.rs", "super", 0),
+            ("std/a/src/x.rs", "self", 0),
+            // The parent is the crate's root: every proof of the crate sees it.
+            ("std/a/src/x.rs", "super", 1),
+            ("std/a/src/x/mod.rs", "super", 1),
+            ("std/a/src/x/y.rs", "crate", 1),
+            ("std/a/src/x/y.rs", "in crate", 1),
+        ] {
+            assert_eq!(found(path, open), want, "{path} {open}");
+        }
+        // The word in the function before is not this one's.
+        let two = format!("{}{}", src("super"), src("crate"));
+        let d = check_snippet(
+            "heavy_open_spec",
+            "open_crate = true",
+            &[("std/a/src/x/y.rs", &two)],
+        )
+        .unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
     }
 
     #[test]

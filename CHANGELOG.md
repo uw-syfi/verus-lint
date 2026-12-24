@@ -11,6 +11,8 @@
 - `unchecked_requires` and `restrict_reveal`: an import that leads back to itself is followed once; a file `src/build.rs` is
   the module `build`, not the build script; a function nested in a method is a free function; `Trait::new(x)` is no longer
   taken for a function of the type of `x`.
+- `heavy_open_spec`: with `open_crate = true`, `open(super)` and `open(self)` pass, as `pub(crate) open` does: the body is
+  open in one module. An `open(super)` right under the crate's root is still judged as `open(crate)`.
 
 ## 0.8.88
 
