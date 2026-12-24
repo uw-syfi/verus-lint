@@ -54,7 +54,7 @@ struct Rule {
 /// # Errors
 /// Unknown parameters.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    Ok(Box::new(Rule { p: params(t)? }))
+    Ok(Box::new(Rule { p: params(ID, t)? }))
 }
 
 /// The root files of crate `c`: each path the manifest gives, with its key, then what Cargo finds by name.

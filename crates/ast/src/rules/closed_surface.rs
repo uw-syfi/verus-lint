@@ -761,10 +761,7 @@ mod tests {
             "verus! { impl A { pub closed spec fn go() -> bool { true } } impl B { pub fn go(f: Box<dyn Debug>) {} } }",
             "`go` is written with `dynDebug`",
         ),
-        (
-            "mod test;",
-            "`mod test`: its file counts as test code",
-        ),
+        ("mod test;", "`mod test`: its file counts as test code"),
         ("#[plain::open] fn f() {}", "`#[plain::open]`"),
         ("pub async fn go() -> u8 { 1 }", "`async`"),
         ("pub union U { a: u8 }", "`union U`"),
