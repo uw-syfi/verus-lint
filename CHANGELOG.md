@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.83
+
+- New rule `data_only_crates`: the crates under the `crates` globs hold data and derives, nothing else, so that verified code
+  can take their values without running code nobody checked: no trait impl by hand, no field that is not data, no unsafe
+  code, no dependency but another such crate, no macro that writes an item.
+
 ## 0.8.81
 
 - `unchecked_requires`: `pending = ["<crate dir>"]` turns the rule on crate by crate. Calls from a crate it names stay at
