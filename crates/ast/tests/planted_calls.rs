@@ -801,6 +801,17 @@ fn what_stands_beside_code_of_another_build_is_read() {
             assert_eq!(gate(&more, "fn main() { go(); }"), Reached, "{more}");
         }
     }
+    for head in [
+        "fn f",
+        "pub(crate) fn f",
+        "proof fn f",
+        "pub open spec fn f",
+    ] {
+        let more = format!(
+            "macro_rules! m {{ () => {{ {planted}\n{head}(a: u64, b: u64) {{}} fn g() {{ any_gate().open(5); }} }} }}\nm!();\n"
+        );
+        assert_eq!(gate(&more, "fn main() {}"), Reached, "{head}");
+    }
 }
 
 #[test]
