@@ -7,6 +7,7 @@ pub mod allow_reason_items;
 pub mod asserted_causes;
 pub mod attributes;
 pub mod capability_hygiene;
+pub mod closed_surface;
 pub mod crate_classes;
 pub mod crate_hygiene;
 pub mod data_only_crates;
@@ -75,7 +76,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 56] = [
+    let all: [BuiltIn; 57] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -321,6 +322,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             capability_hygiene::SUMMARY,
             capability_hygiene::factory,
             capability_hygiene::NAMES,
+        ),
+        (
+            closed_surface::ID,
+            closed_surface::SUMMARY,
+            closed_surface::factory,
+            &[],
         ),
         (
             public_surface::ID,
