@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.75
+
+- `type_invariant_construction`: a judged type's name (a type with a type invariant, or a struct `guarded_fields`
+  judges) that its crate declares more than once outside test code is a finding at each declaration, and no `allow`
+  entry covers it. Before, `guarded_fields` silently judged no struct of such a name. The name stays judged meanwhile,
+  and a declaration in test code no longer hides the one outside it.
+
 ## 0.8.74
 
 - `type_invariant_construction`: `guarded_fields = true` also judges, for constructions only, every struct declared
