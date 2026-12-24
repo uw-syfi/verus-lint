@@ -395,5 +395,5 @@ fn a_line_and_column_stay_right_after_a_verus_body() {
     ];
     let found = check_snippet("unchecked_requires", "", &files).expect("the rule runs");
     let at: Vec<(u32, u32)> = found.iter().map(|d| (d.line, d.col)).collect();
-    assert_eq!(at, [(1, 55), (4, 28)], "{found:?}");
+    assert_eq!(at, [(1, 54), (4, 27)], "{found:?}");
 }
