@@ -423,28 +423,21 @@ impl<'a> Report<'a> {
     }
 }
 
-/// Is the listed name `p` still absent? Reports it when not.
-fn check_absent(
+/// Why the listed name `name`, read as `kind`, is not absent; `None` when it is.
+fn present(
     ctx: &WorkspaceCtx<'_>,
     tree: &Tree<'_>,
-    i: &InstanceNames,
-    u: &NameUse,
-    p: &str,
-    entry: &str,
-    r: &mut Report<'_>,
-) {
-    let what = match tree.definition(u.kind, p, i.tests) {
-        Some(d) => format!("{}:{} defines it", d.file, d.line),
-        None if u.kind == NameKind::Feature && tree.resolves(ctx, u.kind, p, i.tests) => {
-            "a crate declares that feature".to_string()
+    kind: NameKind,
+    name: &str,
+    tests: bool,
+) -> Option<String> {
+    match tree.definition(kind, name, tests) {
+        Some(d) => Some(format!("{}:{} defines it", d.file, d.line)),
+        None if kind == NameKind::Feature && tree.resolves(ctx, kind, name, tests) => {
+            Some("a crate declares that feature".to_string())
         }
-        None => return,
-    };
-    r.push(
-        entry,
-        &format!("`{p}` must stay absent (`absent`), and {what}"),
-        "delete the new item, or, when it belongs in the workspace, delete the `absent` entry",
-    );
+        None => None,
+    }
 }
 
 fn judge(ctx: &WorkspaceCtx<'_>, tree: &Tree<'_>, i: &InstanceNames, out: &mut Vec<Diagnostic>) {
@@ -473,8 +466,14 @@ fn judge(ctx: &WorkspaceCtx<'_>, tree: &Tree<'_>, i: &InstanceNames, out: &mut V
         for p in ps {
             if let Some(a) = absent.get(p).or_else(|| absent.get(u.text.as_str())) {
                 banned = true;
-                if hit.insert(a) {
-                    check_absent(ctx, tree, i, u, p, a, &mut r);
+                if hit.insert(a)
+                    && let Some(why) = present(ctx, tree, u.kind, p, i.tests)
+                {
+                    r.push(
+                        a,
+                        &format!("`{p}` must stay absent (`absent`), and {why}"),
+                        "delete the new item, or, when it belongs in the workspace, delete the `absent` entry",
+                    );
                 }
             } else if !tree.resolves(ctx, u.kind, p, i.tests) {
                 gone = true;

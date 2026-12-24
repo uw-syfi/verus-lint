@@ -1,6 +1,6 @@
-//! `forbid_path_in_external_body_ensures`: a trusted function body (one the verifier does not
-//! check, such as `#[verifier::external_body]`) must not promise a configured predicate in its
-//! `ensures`.
+//! `forbid_path_in_external_body_ensures`: a trusted `ensures` (one the verifier does not check: that of
+//! a `#[verifier::external_body]` function, an `axiom fn` or an `assume_specification`) must not
+//! promise a configured predicate.
 //!
 //! Otherwise the trusted code could assume a top-level claim instead of proving it.
 //!
@@ -15,7 +15,7 @@
 
 use crate::diag::Diagnostic;
 use crate::names::{NameKind, NameParam};
-use crate::parse::ParsedFile;
+use crate::parse::{ParsedFile, Tok};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
@@ -25,7 +25,7 @@ use serde::Deserialize;
 /// Rule id.
 pub const ID: &str = "forbid_path_in_external_body_ensures";
 /// One-line summary.
-pub const SUMMARY: &str = "trusted (external_body) functions may not ensure configured predicates";
+pub const SUMMARY: &str = "trusted functions (external_body, axiom fn, assume_specification) may not ensure configured predicates";
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[NameParam::new("forbid", NameKind::Item)];
 
@@ -73,24 +73,31 @@ impl AstRule for Rule {
         let help = self.p.help.as_deref().unwrap_or(
             "a trusted function states only what its unchecked body does; prove the claim in verified code from that",
         );
-        for func in &f.fns {
-            let Some(attr) = func.attrs.iter().find(|a| self.p.attributes.contains(a)) else {
-                continue;
-            };
+        let mut judge = |who: String, ensures: &[Tok]| {
             for pat in &self.pats {
-                for i in pat.find_all(&func.ensures, ctx.ws.aliases(f)) {
-                    let t = &func.ensures[i];
+                for i in pat.find_all(ensures, ctx.ws.aliases(f)) {
+                    let t = &ensures[i];
                     out.push(
                         Diagnostic::at(
                             &f.path,
                             t.line,
                             t.col,
-                            format!("`#[{attr}]` fn `{}` ensures `{}`", func.name, pat.text),
+                            format!("{who} ensures `{}`", pat.text),
                         )
                         .help(help),
                     );
                 }
             }
+        };
+        for func in &f.fns {
+            if func.axiom {
+                judge(format!("`axiom fn {}`", func.name), &func.ensures);
+            } else if let Some(attr) = func.attrs.iter().find(|a| self.p.attributes.contains(a)) {
+                judge(format!("`#[{attr}]` fn `{}`", func.name), &func.ensures);
+            }
+        }
+        for s in &f.assume_specs {
+            judge(format!("`assume_specification[{}]`", s.path), &s.ensures);
         }
     }
 }
@@ -115,5 +122,26 @@ mod tests {
         assert_eq!(d.len(), 2, "{d:#?}");
         assert_eq!(d[0].line, 4);
         assert!(d[1].message.contains("step_done"), "{d:#?}");
+    }
+
+    #[test]
+    fn an_axiom_and_an_assumed_specification_may_not_ensure_the_claim() {
+        let src = "verus! {\npub axiom fn bad(x: u64)\n    ensures served_ok(x);\npub axiom fn ok(x: real) ensures x > 0real;\n\
+                   pub assume_specification[ vendor::run ](x: u64) -> (r: bool)\n    ensures r ==> served_ok(x);\n\
+                   pub proof fn proved(x: u64) ensures served_ok(x) {}\n}\n";
+        let d = check_snippet(
+            "forbid_path_in_external_body_ensures",
+            "forbid = [\"served_ok\"]",
+            &[("tcb/a/src/lib.rs", src)],
+        )
+        .unwrap();
+        let m: Vec<_> = d.iter().map(|d| (d.line, d.message.as_str())).collect();
+        assert_eq!(
+            m,
+            [
+                (3, "`axiom fn bad` ensures `served_ok`"),
+                (6, "`assume_specification[vendor::run]` ensures `served_ok`"),
+            ]
+        );
     }
 }

@@ -165,6 +165,8 @@ pub struct AssumeSpecInfo {
     pub output_tree: Option<TypeTree>,
     /// The return value is declared `tracked`.
     pub output_tracked: bool,
+    /// The tokens of the `ensures` clause (empty without one).
+    pub ensures: Vec<Tok>,
     /// Line of the `assume_specification` keyword.
     pub line: u32,
     /// Column.
@@ -3334,6 +3336,7 @@ impl<'ast> Visit<'ast> for Collector {
             type_params: fn_type_params(&i.generics),
             output_tree,
             output_tracked,
+            ensures: clause_tokens(i.ensures.as_ref().map(|e| &e.exprs)),
             line,
             col,
         });
