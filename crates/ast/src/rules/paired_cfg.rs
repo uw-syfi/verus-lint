@@ -523,9 +523,8 @@ mod tests {
             ("values", "'mut-a'"),
         ];
         let inst = |k: &str, v: &str| {
-            ok.iter()
-                .map(|(n, d)| format!("{n} = {}\n", if *n == k { v } else { d }))
-                .collect::<String>()
+            let line = |(n, d): &(&str, &str)| format!("{n} = {}\n", if *n == k { v } else { d });
+            ok.iter().map(line).collect::<Vec<_>>().concat()
         };
         let run = |i: &str| check_snippet("paired_cfg", i, &[("a/src/lib.rs", "fn p() {}")]);
         assert!(run(&inst("", "")).unwrap().is_empty());
