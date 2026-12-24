@@ -565,7 +565,13 @@ impl AstRule for Rule {
                 if self.0.callers == Callers::Verified && !verified[c] {
                     return None;
                 }
-                let uses = uses(f, &names, &needs, &module, verified[c]);
+                let mut uses = uses(f, &names, &needs, &module, verified[c]);
+                // Spec and proof functions run nothing.
+                let ghost = f.fns.iter().filter(|g| g.mode != FnMode::Exec);
+                let ghost: Vec<_> = ghost
+                    .filter_map(|g| Some(((g.line, g.col), g.body_span?.1)))
+                    .collect();
+                uses.retain(|&u| !ghost.iter().any(|&(from, to)| from < u && u < to));
                 if uses.is_empty() {
                     return None;
                 }
