@@ -345,6 +345,7 @@ mod tests {
 
     #[test]
     fn each_open_shape_is_refused_once() {
+        let mut wrong = Vec::new();
         for (src, needle) in [
             ("pub trait T {}", "`pub trait T`"),
             ("mod m { pub trait T {} }", "`pub trait T`"),
@@ -392,7 +393,7 @@ mod tests {
                 "verus! { pub struct S { pub ghost x: int } }",
                 "a public field, x",
             ),
-            ("struct S { pub x: Ghost<int> }", "a public field, x"),
+            ("pub struct S { pub x: Ghost<int> }", "a public field, x"),
             ("pub enum E { A(u8) }", "`pub enum E`"),
             (
                 "struct S; impl std::ops::Deref for S { type Target = u8; fn deref(&self) -> &u8 { &0 } }",
@@ -420,10 +421,11 @@ mod tests {
             ("#[path = \"../x.rs\"] mod m;", "`#[path]`"),
         ] {
             let got = found(src);
-            assert!(got.iter().any(|m| m.contains(needle)), "{src}: {got:#?}");
-            let same = got.iter().filter(|m| m.contains(needle)).count();
-            assert_eq!(same, 1, "{src}: {got:#?}");
+            if got.iter().filter(|m| m.contains(needle)).count() != 1 {
+                wrong.push(format!("{src}: {got:#?}"));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
