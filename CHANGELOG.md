@@ -2,9 +2,17 @@
 
 ## 0.8.84
 
-- New rule `closed_surface`: a facade crate shows only functions and closed types. Refused are a `pub trait`, a `pub enum`, a
-  generic parameter on a `pub` item or an `impl`, `impl Trait` and `dyn` in an interface, a `pub` field, an impl or derive of a
-  trait outside `traits`, a re-export outside `reexport`, a `cfg` outside `cfg`, a macro outside `macros`, and `#[path]`.
+- New rule `closed_surface`: a facade crate shows only functions and closed types. A public item, and every `type` alias, is
+  written from the crate's own types, those of the `reexport` crates, numbers and the `types` list; `dyn`, `impl Trait`,
+  function and raw pointers, projections and every other type of another crate are refused with that. Also refused: a
+  `pub trait`, `pub enum` or `union`, a generic parameter, a `pub struct` with a `pub` field or without a private one, an impl or
+  derive of a trait outside `traits`, a re-export outside `reexport`, a `cfg` outside `cfg`, a macro outside `macros`, `async`, `#[path]`.
+
+## 0.8.83
+
+- New rule `data_only_crates`: the crates under the `crates` globs hold data and derives, nothing else, so that verified code
+  can take their values without running code nobody checked: no trait impl by hand, no field that is not data, no unsafe
+  code, no dependency but another such crate, no macro that writes an item.
 
 ## 0.8.81
 

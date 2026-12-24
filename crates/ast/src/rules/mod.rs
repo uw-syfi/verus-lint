@@ -10,6 +10,7 @@ pub mod capability_hygiene;
 pub mod closed_surface;
 pub mod crate_classes;
 pub mod crate_hygiene;
+pub mod data_only_crates;
 pub mod declared_premises;
 pub mod declared_reads;
 pub mod doc_link_targets;
@@ -230,6 +231,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             crate_classes::ID,
             crate_classes::SUMMARY,
             crate_classes::factory,
+            &[],
+        ),
+        (
+            data_only_crates::ID,
+            data_only_crates::SUMMARY,
+            data_only_crates::factory,
             &[],
         ),
         (
