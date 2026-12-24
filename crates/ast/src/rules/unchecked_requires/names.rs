@@ -1,0 +1,1094 @@
+//! Names of a workspace: which item a path means, across files, re-exports and crates.
+
+use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind, TypeKind, TypeTree};
+use crate::rules::no_feature_cfg_in_verus::match_delim;
+use crate::workspace::WorkspaceCtx;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// How deep a chain of `use` items is followed.
+const MAX_USES: usize = 12;
+
+/// What a path means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Def {
+    /// A free function.
+    Fn(usize),
+    /// A struct, enum or alias.
+    Type(usize),
+    /// A trait.
+    Trait(usize),
+    /// A `const` or `static`: the text of its type.
+    Const(usize),
+    /// An item of a type (`T::new`, `E::V`).
+    OfType(usize, String),
+    /// An item of a trait (`Tr::f`).
+    OfTrait(usize, String),
+    /// A module.
+    Mod(ModId),
+    /// Something outside the workspace, by its last segment.
+    Ext(String),
+}
+
+/// A module: its crate and its path in it (`a::b`, empty for the root).
+pub type ModId = (usize, String);
+
+/// Where a function may be named from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Vis {
+    /// `pub`, or a trait's method.
+    Open,
+    /// `pub(crate)` and other restricted forms, or no visibility: within this module.
+    In(String),
+}
+
+/// An exec function of the workspace.
+pub struct FnItem<'a> {
+    /// Its file.
+    pub file: &'a ParsedFile,
+    /// The parser's facts.
+    pub info: &'a FnInfo,
+    /// Its module.
+    pub module: ModId,
+    /// The type its `impl` is for.
+    pub of_type: Option<usize>,
+    /// The trait that declares it, or that its `impl` implements.
+    pub of_trait: Option<usize>,
+    /// Takes `self`.
+    pub method: bool,
+    /// Parameters, `self` included.
+    pub arity: usize,
+    vis: Vis,
+}
+
+impl FnItem<'_> {
+    /// `Type::f`, `Trait::f` or `f`.
+    pub fn label(&self, names: &Names<'_>) -> String {
+        let owner = if self.info.in_trait {
+            self.of_trait.map(|t| names.traits[t].name)
+        } else {
+            self.info.impl_self.as_deref()
+        };
+        owner.map_or_else(
+            || self.info.name.clone(),
+            |o| format!("{o}::{}", self.info.name),
+        )
+    }
+}
+
+/// A type of the workspace.
+pub struct TypeItem<'a> {
+    /// Its file.
+    pub file: &'a ParsedFile,
+    /// Its facts.
+    pub def: &'a crate::parse::TypeDef,
+    /// Its module.
+    pub module: ModId,
+    /// An alias's target.
+    pub target: Option<TypeTree>,
+    /// Its type and const parameters, lifetimes left out.
+    pub params: Vec<String>,
+}
+
+/// A trait of the workspace.
+pub struct TraitItem<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// Its module.
+    pub module: ModId,
+    /// Traits of the workspace it extends.
+    pub supers: Vec<usize>,
+    /// It extends a trait outside the workspace too.
+    pub outside: bool,
+    /// Associated types with the text of their bounds.
+    pub assoc: HashMap<String, Vec<String>>,
+}
+
+/// Who implements a trait.
+#[derive(Default)]
+pub struct Impls {
+    /// Types of the workspace.
+    pub types: HashSet<usize>,
+    /// Types outside it, by name.
+    pub outside: HashSet<String>,
+    /// An impl for a type parameter.
+    pub blanket: bool,
+}
+
+#[derive(Default)]
+struct Module<'a> {
+    fns: HashMap<&'a str, Vec<usize>>,
+    types: HashMap<&'a str, Vec<usize>>,
+    traits: HashMap<&'a str, Vec<usize>>,
+    consts: HashMap<&'a str, usize>,
+    subs: HashSet<String>,
+    /// The name a `use` binds and its path.
+    uses: HashMap<&'a str, Vec<String>>,
+    globs: Vec<&'a str>,
+    /// What the globs bring in: modules and enums.
+    through: Vec<Def>,
+}
+
+/// Every name of the workspace.
+pub struct Names<'a> {
+    /// Exec functions.
+    pub fns: Vec<FnItem<'a>>,
+    /// Types.
+    pub types: Vec<TypeItem<'a>>,
+    /// Traits.
+    pub traits: Vec<TraitItem<'a>>,
+    /// The type of each `const` and `static`, with its module.
+    pub consts: Vec<(TypeTree, ModId)>,
+    /// Per trait, who implements it.
+    pub impls: Vec<Impls>,
+    /// Methods and associated functions by type and name.
+    pub of_type: HashMap<(usize, &'a str), Vec<usize>>,
+    /// Functions a trait declares, by trait and name.
+    pub of_trait: HashMap<(usize, &'a str), Vec<usize>>,
+    /// Traits that declare a function of this name.
+    pub traits_with: HashMap<&'a str, Vec<usize>>,
+    /// `type Name = ..` of trait impls, by implementing type and name, with the impl's module.
+    pub assoc: HashMap<(usize, String), (TypeTree, ModId)>,
+    modules: HashMap<ModId, Module<'a>>,
+    /// Per crate, the crates it can name, by the name it names them.
+    deps: Vec<HashMap<String, usize>>,
+    /// Per crate, every crate it reaches.
+    reach: Vec<BTreeSet<usize>>,
+}
+
+/// The module path of a file, from its place in its crate.
+fn file_module(dir: &str, path: &str) -> String {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    let rel = rel.trim_start_matches('/');
+    let rel = rel.strip_prefix("src/").unwrap_or(rel);
+    let rel = rel.strip_suffix(".rs").unwrap_or(rel);
+    let mut segs: Vec<&str> = rel.split('/').collect();
+    if segs.first() == Some(&"bin") {
+        segs.remove(0);
+        return if segs.len() > 1 {
+            segs[1..].join("::")
+        } else {
+            String::new()
+        };
+    }
+    if matches!(segs.last(), Some(&("mod" | "lib" | "main" | "build"))) {
+        segs.pop();
+    }
+    segs.join("::")
+}
+
+/// A file's inline modules: first line, last line, name.
+type Inline<'a> = Vec<(u32, u32, &'a str)>;
+
+/// The line spans of a file's inline modules, outermost first.
+fn inline_modules(f: &ParsedFile) -> Inline<'_> {
+    f.mods
+        .iter()
+        .filter(|m| !m.external)
+        .filter_map(|m| {
+            let at = f.token_index((m.line, m.col));
+            let open = (at..f.tokens.len().min(at + 4)).find(|&i| f.tokens[i].is_punct("{"))?;
+            let close = match_delim(&f.tokens, open)?;
+            Some((m.line, f.tokens[close].line, m.name.as_str()))
+        })
+        .collect()
+}
+
+/// `a::b` joined with `c`.
+fn join(m: &str, name: &str) -> String {
+    if m.is_empty() {
+        name.to_string()
+    } else {
+        format!("{m}::{name}")
+    }
+}
+
+fn parent(m: &str) -> String {
+    m.rsplit_once("::")
+        .map_or_else(String::new, |(p, _)| p.to_string())
+}
+
+/// Is module `inner` the module `outer` or below it?
+fn within(inner: &str, outer: &str) -> bool {
+    outer.is_empty()
+        || inner == outer
+        || inner
+            .strip_prefix(outer)
+            .is_some_and(|r| r.starts_with("::"))
+}
+
+/// The tokens' text, spaced so that it parses again.
+fn spaced(toks: &[Tok]) -> String {
+    let mut s = String::new();
+    for t in toks {
+        s.push_str(&t.text);
+        if !matches!(t.kind, TokKind::Punct { joint: true }) {
+            s.push(' ');
+        }
+    }
+    s
+}
+
+/// A type written as `toks`.
+fn tree_of(toks: &[Tok]) -> Option<TypeTree> {
+    let ty: verus_syn::Type = verus_syn::parse_str(&spaced(toks)).ok()?;
+    Some(crate::parse::type_tree(&ty))
+}
+
+/// The first token from `from` that is one of `ends` outside groups and generic arguments.
+fn type_end(toks: &[Tok], from: usize, ends: &[&str]) -> usize {
+    let (mut angle, mut i) = (0i32, from);
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == TokKind::Close || angle <= 0 && ends.iter().any(|e| t.is_punct(e)) {
+            return i;
+        }
+        if t.kind == TokKind::Open {
+            i = match_delim(toks, i).unwrap_or(toks.len());
+        } else if t.is_punct("<") {
+            angle += 1;
+        } else if t.is_punct(">") && !(i > 0 && toks[i - 1].is_punct("-")) {
+            angle -= 1;
+        }
+        i += 1;
+    }
+    toks.len()
+}
+
+/// The type written at an interface position: after the name and `:` when it has a name.
+pub fn site_type(f: &ParsedFile, s: &crate::parse::TypeSite) -> Option<TypeTree> {
+    let mut at = f.token_index((s.line, s.col));
+    if s.index.is_none() {
+        at = (at..f.tokens.len()).find(|&i| f.tokens[i].is_punct(":"))? + 1;
+    }
+    // A site's line and column may be the type's own (a tuple field) or its `pub`'s.
+    if f.tokens.get(at)?.is_ident("pub") {
+        at += 1;
+        if f.tokens.get(at)?.is_punct("(") {
+            at = match_delim(&f.tokens, at)? + 1;
+        }
+    }
+    let end = type_end(&f.tokens, at, &[",", ";", "="]);
+    tree_of(&f.tokens[at..end])
+}
+
+/// The target of the alias whose name is `toks[0]`.
+fn alias_target(toks: &[Tok]) -> Option<TypeTree> {
+    let eq = type_end(toks, 1, &["=", ";"]);
+    let end = type_end(toks, eq + 1, &[";"]);
+    toks.get(eq)?
+        .is_punct("=")
+        .then(|| tree_of(&toks[eq + 1..end]))
+        .flatten()
+}
+
+/// The type and const parameters of the type whose name is `toks[0]`.
+fn type_parameters(toks: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    if !toks.get(1).is_some_and(|t| t.is_punct("<")) {
+        return out;
+    }
+    let mut at = 2;
+    loop {
+        let end = type_end(toks, at, &[",", ">"]);
+        let p = &toks[at..end];
+        match p {
+            [k, n, ..] if k.is_ident("const") => out.push(n.text.clone()),
+            [n, ..] if n.kind == TokKind::Ident => out.push(n.text.clone()),
+            _ => {}
+        }
+        if !toks.get(end).is_some_and(|t| t.is_punct(",")) {
+            return out;
+        }
+        at = end + 1;
+    }
+}
+
+/// The visibility of the function whose name is at `at`, read from the tokens before it.
+fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
+    if info.in_trait || info.impl_trait.is_some() || info.declared_pub {
+        return Vis::Open;
+    }
+    let mut i = f.token_index((info.line, info.col));
+    // Back over the modifiers to the visibility, if any.
+    while i > 0 {
+        let t = &f.tokens[i - 1];
+        let modifier = ["fn", "exec", "const", "unsafe", "async"]
+            .iter()
+            .any(|m| t.is_ident(m));
+        if modifier {
+            i -= 1;
+            continue;
+        }
+        if t.is_punct(")")
+            && let Some(open) = crate::rules::no_feature_cfg_in_verus::match_open(&f.tokens, i - 1)
+            && open > 0
+            && f.tokens[open - 1].is_ident("pub")
+        {
+            let inside = &f.tokens[open + 1..i - 1];
+            if inside.iter().any(|t| t.is_ident("crate")) && inside.len() == 1 {
+                return Vis::In(String::new());
+            }
+            if inside.iter().any(|t| t.is_ident("super")) && inside.len() == 1 {
+                return Vis::In(parent(module));
+            }
+            if inside.iter().any(|t| t.is_ident("self")) && inside.len() == 1 {
+                return Vis::In(module.to_string());
+            }
+            return Vis::In(String::new());
+        }
+        break;
+    }
+    Vis::In(module.to_string())
+}
+
+/// Dependencies of each crate by the name code uses.
+fn dep_names(ctx: &WorkspaceCtx<'_>) -> Vec<HashMap<String, usize>> {
+    let crates = ctx.crates();
+    let by_name: HashMap<&str, usize> = crates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+    let root: Option<toml::Table> = ctx.read("Cargo.toml").and_then(|t| toml::from_str(&t).ok());
+    let ws = root
+        .as_ref()
+        .and_then(|r| r.get("workspace")?.get("dependencies")?.as_table());
+    let mut out: Vec<HashMap<String, usize>> = Vec::with_capacity(crates.len());
+    for (i, c) in crates.iter().enumerate() {
+        let path = if c.dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{}/Cargo.toml", c.dir)
+        };
+        let doc: toml::Table = ctx
+            .read(&path)
+            .and_then(|t| toml::from_str(&t).ok())
+            .unwrap_or_default();
+        let mut tables: Vec<&toml::Table> = Vec::new();
+        for k in ["dependencies", "build-dependencies"] {
+            tables.extend(doc.get(k).and_then(toml::Value::as_table));
+        }
+        if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+            for t in targets.values() {
+                tables.extend(t.get("dependencies").and_then(toml::Value::as_table));
+            }
+        }
+        // The crate itself: a binary names its own library.
+        let mut m = HashMap::from([(c.name.replace('-', "_"), i)]);
+        for (key, v) in tables.into_iter().flatten() {
+            let own = v.get("package").and_then(toml::Value::as_str);
+            let shared = || ws?.get(key)?.get("package")?.as_str();
+            let package = own.or_else(shared).unwrap_or(key);
+            if let Some(&j) = by_name.get(package) {
+                m.insert(key.replace('-', "_"), j);
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
+fn closure_of(deps: &[HashMap<String, usize>]) -> Vec<BTreeSet<usize>> {
+    (0..deps.len())
+        .map(|start| {
+            let mut seen = BTreeSet::from([start]);
+            let mut stack = vec![start];
+            while let Some(i) = stack.pop() {
+                for &j in deps[i].values() {
+                    if seen.insert(j) {
+                        stack.push(j);
+                    }
+                }
+            }
+            seen
+        })
+        .collect()
+}
+
+/// The module of `line` in a file of module `base`.
+fn module_at(base: &str, inline: &[(u32, u32, &str)], line: u32) -> String {
+    inline
+        .iter()
+        .filter(|&&(a, b, _)| a <= line && line <= b)
+        .fold(base.to_string(), |m, &(_, _, name)| join(&m, name))
+}
+
+/// Names outside the workspace that need no `use`, and that an `impl` may be for.
+const PRELUDE: &[&str] = &[
+    "Vec", "String", "Option", "Result", "Box", "str", "bool", "char", "u8", "u16", "u32", "u64",
+    "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+];
+
+/// Is `name` one of the standard prelude's types?
+pub fn is_plain(name: &str) -> bool {
+    PRELUDE.contains(&name)
+}
+
+impl<'a> Names<'a> {
+    /// Index the workspace's shipped code.
+    pub fn new(ctx: &WorkspaceCtx<'a>) -> Self {
+        let deps = dep_names(ctx);
+        let reach = closure_of(&deps);
+        let mut n = Names {
+            fns: Vec::new(),
+            types: Vec::new(),
+            traits: Vec::new(),
+            consts: Vec::new(),
+            impls: Vec::new(),
+            of_type: HashMap::new(),
+            of_trait: HashMap::new(),
+            traits_with: HashMap::new(),
+            assoc: HashMap::new(),
+            modules: HashMap::new(),
+            deps,
+            reach,
+        };
+        let files: Vec<&'a ParsedFile> = ctx
+            .ws
+            .files
+            .iter()
+            .filter(|f| f.crate_index.is_some())
+            .collect();
+        let places: Vec<(usize, String, Inline<'a>)> = files
+            .iter()
+            .map(|f| {
+                let c = f.crate_index.unwrap_or(0);
+                (
+                    c,
+                    file_module(&ctx.crates()[c].dir, &f.path),
+                    inline_modules(f),
+                )
+            })
+            .collect();
+        let mut trait_lines: Vec<Vec<(u32, usize)>> = Vec::new();
+        for (f, (c, base, inline)) in files.iter().zip(&places) {
+            trait_lines.push(n.declare(f, *c, base, inline));
+        }
+        n.settle_globs();
+        n.supertraits(&files, &trait_lines);
+        n.impls = n.traits.iter().map(|_| Impls::default()).collect();
+        for ((f, (c, base, inline)), traits) in files.iter().zip(&places).zip(&trait_lines) {
+            n.functions(f, *c, base, inline, traits);
+            n.implementations(f, *c, base, inline);
+        }
+        n
+    }
+
+    /// Types, traits, constants, modules and `use` items of one file: `(line, trait)` of its traits.
+    fn declare(
+        &mut self,
+        f: &'a ParsedFile,
+        c: usize,
+        base: &str,
+        inline: &[(u32, u32, &'a str)],
+    ) -> Vec<(u32, usize)> {
+        let at = |line: u32| (c, module_at(base, inline, line));
+        self.modules.entry((c, base.to_string())).or_default();
+        // A file's module is known to its parent even when the `mod` item is not read (a macro).
+        if !base.is_empty() {
+            let mut m = base.to_string();
+            while !m.is_empty() {
+                let p = parent(&m);
+                let name = m.rsplit("::").next().unwrap_or(&m).to_string();
+                self.modules
+                    .entry((c, p.clone()))
+                    .or_default()
+                    .subs
+                    .insert(name);
+                m = p;
+            }
+        }
+        for &(a, _, name) in inline {
+            let outer: Vec<_> = inline
+                .iter()
+                .copied()
+                .filter(|&(first, last, other)| {
+                    (first < a || other != name) && first <= a && a <= last
+                })
+                .collect();
+            let m = (c, module_at(base, &outer, a));
+            self.modules
+                .entry(m)
+                .or_default()
+                .subs
+                .insert(name.to_string());
+        }
+        for t in &f.types {
+            let module = at(t.line);
+            let k = self.types.len();
+            let name_at = f.token_index((t.line, t.col));
+            let target = (t.kind == TypeKind::Alias)
+                .then(|| alias_target(&f.tokens[name_at..]))
+                .flatten();
+            let params = type_parameters(&f.tokens[name_at..]);
+            self.modules
+                .entry(module.clone())
+                .or_default()
+                .types
+                .entry(&t.name)
+                .or_default()
+                .push(k);
+            self.types.push(TypeItem {
+                file: f,
+                def: t,
+                module,
+                target,
+                params,
+            });
+        }
+        let mut lines = Vec::new();
+        for t in &f.traits {
+            let module = at(t.line);
+            let k = self.traits.len();
+            self.modules
+                .entry(module.clone())
+                .or_default()
+                .traits
+                .entry(&t.name)
+                .or_default()
+                .push(k);
+            self.traits.push(TraitItem {
+                name: &t.name,
+                module,
+                supers: Vec::new(),
+                outside: false,
+                assoc: HashMap::new(),
+            });
+            lines.push((t.line, k));
+        }
+        for s in &f.type_sites {
+            if matches!(
+                s.kind,
+                crate::parse::SiteKind::Const | crate::parse::SiteKind::Static
+            ) && let Some(tree) = site_type(f, s)
+            {
+                let module = at(s.line);
+                let k = self.consts.len();
+                self.modules
+                    .entry(module.clone())
+                    .or_default()
+                    .consts
+                    .insert(&s.owner, k);
+                self.consts.push((tree, module));
+            }
+        }
+        self.imports(f, &at);
+        lines
+    }
+
+    /// The `use` items of one file; `at`: the module of a line.
+    fn imports(&mut self, f: &'a ParsedFile, at: &impl Fn(u32) -> ModId) {
+        let renamed: HashSet<(u32, u32)> = f.use_renames.iter().map(|r| (r.line, r.col)).collect();
+        for u in &f.use_paths {
+            if renamed.contains(&(u.line, u.col)) {
+                continue;
+            }
+            let m = self.modules.entry(at(u.line)).or_default();
+            if let Some(p) = u.path.strip_suffix("::*") {
+                m.globs.push(p);
+                continue;
+            }
+            let path = u.path.strip_suffix("::self").unwrap_or(&u.path);
+            let name = path.rsplit("::").next().unwrap_or(path);
+            m.uses.entry(name).or_default().push(path.to_string());
+        }
+        for r in &f.use_renames {
+            let m = self.modules.entry(at(r.line)).or_default();
+            let mut path = r.path.clone();
+            if r.name != "self" {
+                path.push(r.name.clone());
+            }
+            m.uses.entry(&r.rename).or_default().push(path.join("::"));
+        }
+    }
+
+    /// Each trait's supertraits and associated types, from the tokens of its declaration.
+    fn supertraits(&mut self, files: &[&'a ParsedFile], lines: &[Vec<(u32, usize)>]) {
+        for (f, traits) in files.iter().zip(lines) {
+            for (info, &(_, k)) in f.traits.iter().zip(traits) {
+                let at = f.token_index((info.line, info.col));
+                let Some(open) = (at..f.tokens.len()).find(|&i| f.tokens[i].is_punct("{")) else {
+                    continue;
+                };
+                let head = &f.tokens[at + 1..open];
+                let mut depth = 0i32;
+                let from = head.iter().position(|t| {
+                    if t.is_punct("<") {
+                        depth += 1;
+                    } else if t.is_punct(">") {
+                        depth -= 1;
+                    }
+                    depth == 0 && t.is_punct(":")
+                });
+                let bounds = from.map_or(&[][..], |i| &head[i + 1..]);
+                let module = self.traits[k].module.clone();
+                let (supers, outside) = self.bounds_in(&module, bounds);
+                let close = match_delim(&f.tokens, open).unwrap_or(open);
+                let mut assoc = HashMap::new();
+                let mut i = open + 1;
+                while i < close {
+                    if f.tokens[i].kind == TokKind::Open {
+                        i = match_delim(&f.tokens, i).unwrap_or(close) + 1;
+                        continue;
+                    }
+                    if f.tokens[i].is_ident("type") && i + 1 < close {
+                        let end = (i..close)
+                            .find(|&j| f.tokens[j].is_punct(";"))
+                            .unwrap_or(close);
+                        let bounds = f.tokens[i + 2..end]
+                            .iter()
+                            .filter(|t| t.kind == TokKind::Ident);
+                        assoc.insert(
+                            f.tokens[i + 1].text.clone(),
+                            bounds.map(|t| t.text.clone()).collect(),
+                        );
+                        i = end;
+                    }
+                    i += 1;
+                }
+                let t = &mut self.traits[k];
+                t.supers = supers;
+                t.outside = outside;
+                t.assoc = assoc;
+            }
+        }
+    }
+
+    /// The workspace traits among the bounds `toks`, and whether one is not of the workspace.
+    fn bounds_in(&self, module: &ModId, toks: &[Tok]) -> (Vec<usize>, bool) {
+        let (mut found, mut outside, mut depth) = (Vec::new(), false, 0i32);
+        let mut path: Vec<String> = Vec::new();
+        let mut paths = Vec::new();
+        for (i, t) in toks.iter().enumerate() {
+            if t.is_ident("where") {
+                break;
+            }
+            if t.is_punct("<") {
+                depth += 1;
+            } else if t.is_punct(">") {
+                depth -= 1;
+            } else if depth == 0
+                && t.kind == TokKind::Ident
+                && !(i > 0 && toks[i - 1].is_punct("'"))
+            {
+                path.push(t.text.clone());
+            } else if depth == 0 && t.is_punct("+") && !path.is_empty() {
+                paths.push(std::mem::take(&mut path));
+            }
+        }
+        if !path.is_empty() {
+            paths.push(path);
+        }
+        for p in paths {
+            let k = self.trait_named(module, &p.join("::"));
+            outside |= k.is_none();
+            found.extend(k);
+        }
+        (found, outside)
+    }
+
+    /// The workspace trait `path` (generic arguments allowed) means in `module`.
+    pub fn trait_named(&self, module: &ModId, path: &str) -> Option<usize> {
+        let path = path.split('<').next().unwrap_or(path);
+        self.path(module, path).into_iter().find_map(|d| match d {
+            Def::Trait(k) => Some(k),
+            _ => None,
+        })
+    }
+
+    /// The type an `impl` for the bare name `name` in `module` is for: a type of the workspace, a name
+    /// outside it, or neither (a type parameter).
+    fn self_type(&self, module: &ModId, name: &str) -> (Option<usize>, Option<String>) {
+        for d in self.path(module, name) {
+            match d {
+                Def::Type(k) => return (Some(self.unalias(k)), None),
+                Def::Ext(n) => return (None, Some(n)),
+                _ => {}
+            }
+        }
+        if PRELUDE.contains(&name) {
+            return (None, Some(name.to_string()));
+        }
+        // `impl a::b::T`: the facts keep the last segment; the one type of that name in reach.
+        let hits: Vec<usize> = (0..self.types.len())
+            .filter(|&k| {
+                self.types[k].def.name == name
+                    && self.reach[module.0].contains(&self.types[k].module.0)
+            })
+            .collect();
+        match hits.as_slice() {
+            [k] => (Some(self.unalias(*k)), None),
+            _ => (None, None),
+        }
+    }
+
+    /// The type an alias ends at.
+    pub fn unalias(&self, k: usize) -> usize {
+        let mut k = k;
+        for _ in 0..MAX_USES {
+            let Some(name) = self.types[k]
+                .target
+                .as_ref()
+                .and_then(|t| t.ident.as_ref().map(|_| &t.text))
+            else {
+                break;
+            };
+            let path = name.split('<').next().unwrap_or(name);
+            match self
+                .path(&self.types[k].module, path)
+                .into_iter()
+                .find_map(|d| match d {
+                    Def::Type(j) if j != k => Some(j),
+                    _ => None,
+                }) {
+                Some(j) => k = j,
+                None => break,
+            }
+        }
+        k
+    }
+
+    fn functions(
+        &mut self,
+        f: &'a ParsedFile,
+        c: usize,
+        base: &str,
+        inline: &[(u32, u32, &'a str)],
+        traits: &[(u32, usize)],
+    ) {
+        // The functions of one `impl` ask for the same names.
+        let mut selves: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
+        let mut impls: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
+        for info in f
+            .fns
+            .iter()
+            .filter(|g| g.mode == FnMode::Exec && !f.is_test_line(g.line))
+        {
+            let module = (c, module_at(base, inline, info.line));
+            let of_type = info.impl_self.as_deref().and_then(|t| {
+                let me = selves.entry((module.clone(), t));
+                *me.or_insert_with(|| self.self_type(&module, t).0)
+            });
+            let of_trait = if info.in_trait {
+                let above = traits.iter().filter(|(l, _)| *l <= info.line);
+                above.max().map(|&(_, k)| k)
+            } else {
+                info.impl_trait.as_deref().and_then(|t| {
+                    let known = impls.entry((module.clone(), t));
+                    *known.or_insert_with(|| self.trait_named(&module, t))
+                })
+            };
+            let sig = &f.tokens[f.token_index((info.line, info.col))..];
+            let method = takes_self(sig);
+            let vis = visibility(f, info, &module.1);
+            let k = self.fns.len();
+            if let Some(t) = of_type {
+                self.of_type.entry((t, &info.name)).or_default().push(k);
+            }
+            if info.in_trait
+                && let Some(t) = of_trait
+            {
+                self.of_trait.entry((t, &info.name)).or_default().push(k);
+                let with = self.traits_with.entry(&info.name).or_default();
+                if !with.contains(&t) {
+                    with.push(t);
+                }
+            }
+            if !info.in_trait && info.impl_self.is_none() && info.impl_trait.is_none() {
+                self.modules
+                    .entry(module.clone())
+                    .or_default()
+                    .fns
+                    .entry(&info.name)
+                    .or_default()
+                    .push(k);
+            }
+            self.fns.push(FnItem {
+                file: f,
+                info,
+                module,
+                of_type,
+                of_trait,
+                method,
+                arity: info.params.len() + usize::from(method),
+                vis,
+            });
+        }
+    }
+
+    fn implementations(
+        &mut self,
+        f: &'a ParsedFile,
+        c: usize,
+        base: &str,
+        inline: &[(u32, u32, &'a str)],
+    ) {
+        for i in f.trait_impls.iter().filter(|i| !f.is_test_line(i.line)) {
+            let module = (c, module_at(base, inline, i.line));
+            let (ty, ext) = i
+                .self_type
+                .as_deref()
+                .map_or((None, None), |s| self.self_type(&module, s));
+            if let Some(k) = self.trait_named(&module, &i.trait_path) {
+                let who = &mut self.impls[k];
+                match (ty, ext) {
+                    (Some(t), _) => {
+                        who.types.insert(t);
+                    }
+                    (None, Some(n)) => {
+                        who.outside.insert(n);
+                    }
+                    (None, None) => who.blanket = true,
+                }
+            }
+            let Some(t) = ty else { continue };
+            // `type Name = ..;` directly in the impl's body.
+            let at = f.token_index((i.line, i.col));
+            let Some(open) = (at..f.tokens.len()).find(|&j| f.tokens[j].is_punct("{")) else {
+                continue;
+            };
+            let close = match_delim(&f.tokens, open).unwrap_or(open);
+            let mut j = open + 1;
+            while j < close {
+                if f.tokens[j].kind == TokKind::Open {
+                    j = match_delim(&f.tokens, j).unwrap_or(close) + 1;
+                    continue;
+                }
+                if f.tokens[j].is_ident("type") && j + 2 < close {
+                    let end = (j..close)
+                        .find(|&e| f.tokens[e].is_punct(";"))
+                        .unwrap_or(close);
+                    if f.tokens[j + 2].is_punct("=")
+                        && let Some(tree) = tree_of(&f.tokens[j + 3..end])
+                    {
+                        self.assoc
+                            .insert((t, f.tokens[j + 1].text.clone()), (tree, module.clone()));
+                    }
+                    j = end;
+                }
+                j += 1;
+            }
+        }
+    }
+
+    /// The module of file `f`.
+    pub fn module_of(ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> ModId {
+        let c = f.crate_index.unwrap_or(0);
+        (c, file_module(&ctx.crates()[c].dir, &f.path))
+    }
+
+    /// The inline modules of file `f` of module `base`.
+    pub fn inline_of(&self, f: &ParsedFile, base: &ModId) -> Vec<ModId> {
+        let inline = inline_modules(f);
+        let at = |line: u32| (base.0, module_at(&base.1, &inline, line));
+        let all = inline.iter().map(|&(first, ..)| at(first));
+        all.filter(|m| self.modules.contains_key(m)).collect()
+    }
+
+    /// May code in `module` name function `k`?
+    pub fn visible(&self, k: usize, module: &ModId) -> bool {
+        let f = &self.fns[k];
+        match &f.vis {
+            Vis::Open => self.reaches(module.0, f.module.0),
+            Vis::In(m) => f.module.0 == module.0 && within(&module.1, m),
+        }
+    }
+
+    /// May some code of crate `c` name function `k`?
+    pub fn visible_in(&self, k: usize, c: usize) -> bool {
+        let f = &self.fns[k];
+        f.module.0 == c || f.vis == Vis::Open && self.reaches(c, f.module.0)
+    }
+
+    /// Does crate `c` depend on crate `on` (or is it the same)?
+    pub fn reaches(&self, c: usize, on: usize) -> bool {
+        self.reach[c].contains(&on)
+    }
+
+    /// What `path` (segments joined by `::`, no generic arguments) means in `module`. Empty: nothing
+    /// known answers to it. Several: the name is declared more than once (`cfg` twins).
+    pub fn path(&self, module: &ModId, path: &str) -> Vec<Def> {
+        self.follow(module, path, 0)
+    }
+
+    fn follow(&self, module: &ModId, path: &str, depth: usize) -> Vec<Def> {
+        if depth > MAX_USES {
+            return Vec::new();
+        }
+        let mut segs = path
+            .split("::")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("r#").unwrap_or(s));
+        let Some(first) = segs.next() else {
+            return Vec::new();
+        };
+        let mut here = match first {
+            "crate" | "$crate" => vec![Def::Mod((module.0, String::new()))],
+            "self" => vec![Def::Mod(module.clone())],
+            "super" => vec![Def::Mod((module.0, parent(&module.1)))],
+            _ => {
+                let mut d = self.lookup(module, first, depth);
+                if d.is_empty() {
+                    d.extend(
+                        self.deps[module.0]
+                            .get(first)
+                            .map(|&c| Def::Mod((c, String::new()))),
+                    );
+                }
+                if d.is_empty() && ["std", "core", "alloc", "vstd"].contains(&first) {
+                    d.push(Def::Ext(first.to_string()));
+                }
+                d
+            }
+        };
+        for s in segs {
+            let mut next = Vec::new();
+            for d in here {
+                match d {
+                    Def::Mod(m) if s == "super" => next.push(Def::Mod((m.0, parent(&m.1)))),
+                    Def::Mod(m) => next.extend(self.lookup(&m, s, depth)),
+                    Def::Type(k) => next.push(Def::OfType(k, s.to_string())),
+                    Def::Trait(k) => next.push(Def::OfTrait(k, s.to_string())),
+                    Def::Ext(_) => next.push(Def::Ext(s.to_string())),
+                    Def::Fn(_) | Def::Const(_) | Def::OfType(..) | Def::OfTrait(..) => {}
+                }
+            }
+            here = next;
+        }
+        here
+    }
+
+    /// What module `m` itself calls `name`: its items and its imports by name.
+    fn own(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
+        let Some(module) = self.modules.get(m) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Def> = Vec::new();
+        let all = |v: Option<&Vec<usize>>| v.cloned().unwrap_or_default();
+        out.extend(all(module.fns.get(name)).into_iter().map(Def::Fn));
+        out.extend(all(module.types.get(name)).into_iter().map(Def::Type));
+        out.extend(all(module.traits.get(name)).into_iter().map(Def::Trait));
+        out.extend(module.consts.get(name).map(|&k| Def::Const(k)));
+        if module.subs.contains(name) {
+            out.push(Def::Mod((m.0, join(&m.1, name))));
+        }
+        for p in module.uses.get(name).into_iter().flatten() {
+            // `use name;` or `use name::{self}` of a crate: not this same import again.
+            let found = if p == name {
+                self.deps[m.0]
+                    .get(name)
+                    .map(|&c| Def::Mod((c, String::new())))
+                    .into_iter()
+                    .collect()
+            } else {
+                self.import(m, p, depth + 1)
+            };
+            // An import that leads nowhere is outside only when its path starts outside: one of the workspace is an item
+            // the rule cannot see (a macro writes it), and stays unexplained.
+            let head = p.split("::").next().unwrap_or(p);
+            let ours = ["crate", "self", "super"].contains(&head)
+                || self.deps[m.0].contains_key(head)
+                || module.subs.contains(head);
+            if found.is_empty() && !ours {
+                out.push(Def::Ext(p.rsplit("::").next().unwrap_or(p).to_string()));
+            }
+            out.extend(found);
+        }
+        out.dedup();
+        out
+    }
+
+    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first.
+    fn lookup(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
+        let mut out = self.own(m, name, depth);
+        let mut seen: HashSet<&ModId> = HashSet::from([m]);
+        let mut level: Vec<&ModId> = vec![m];
+        while out.is_empty() && !level.is_empty() {
+            let mut next: Vec<&ModId> = Vec::new();
+            for d in level
+                .iter()
+                .filter_map(|m| self.modules.get(*m))
+                .flat_map(|m| &m.through)
+            {
+                match d {
+                    Def::Mod(t) if seen.insert(t) => {
+                        next.push(t);
+                        out.extend(self.own(t, name, depth));
+                    }
+                    Def::Type(k) if self.is_variant(*k, name) => {
+                        out.push(Def::OfType(*k, name.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            level = next;
+        }
+        out.dedup();
+        out
+    }
+
+    /// Settle what each glob brings in. A glob's path may itself go through a glob: a few rounds.
+    fn settle_globs(&mut self) {
+        for _ in 0..3 {
+            let found: Vec<(ModId, Vec<Def>)> = self
+                .modules
+                .iter()
+                .filter(|(_, m)| !m.globs.is_empty())
+                .map(|(id, m)| {
+                    let mut to: Vec<Def> =
+                        m.globs.iter().flat_map(|g| self.import(id, g, 1)).collect();
+                    to.retain(|d| matches!(d, Def::Mod(t) if t != id) || matches!(d, Def::Type(_)));
+                    (id.clone(), to)
+                })
+                .collect();
+            for (id, to) in found {
+                if let Some(m) = self.modules.get_mut(&id) {
+                    m.through = to;
+                }
+            }
+        }
+    }
+
+    /// The path of a `use` item: its first segment is a crate, `crate`/`self`/`super`, or a local name.
+    fn import(&self, m: &ModId, path: &str, depth: usize) -> Vec<Def> {
+        if depth > MAX_USES {
+            return Vec::new();
+        }
+        let first = path.split("::").next().unwrap_or(path);
+        // A local import bound to the same name as the path's own first segment would loop: go by the crate.
+        if let Some(&c) = self.deps[m.0].get(first) {
+            let rest = path.split_once("::").map_or("", |(_, r)| r);
+            let root = (c, String::new());
+            return if rest.is_empty() {
+                vec![Def::Mod(root)]
+            } else {
+                self.follow(&root, &format!("self::{rest}"), depth)
+            };
+        }
+        self.follow(m, path, depth)
+    }
+
+    /// Is `name` a variant of enum `k`?
+    pub fn is_variant(&self, k: usize, name: &str) -> bool {
+        self.types[k].def.kind == TypeKind::Enum
+            && name.chars().next().is_some_and(char::is_uppercase)
+    }
+}
+
+/// Does the function whose name token is `sig[0]` take `self`? Its first parameter then holds `self` before any `:`.
+fn takes_self(sig: &[Tok]) -> bool {
+    let mut depth = 0i32;
+    let open = sig.iter().enumerate().skip(1).position(|(i, t)| {
+        if t.is_punct("<") {
+            depth += 1;
+        } else if t.is_punct(">") && !sig[i - 1].is_punct("-") && !sig[i - 1].is_punct("=") {
+            depth -= 1;
+        }
+        depth <= 0 && t.is_punct("(")
+    });
+    let Some(open) = open else { return false };
+    sig[open + 2..]
+        .iter()
+        .take_while(|t| !t.is_punct(":") && !t.is_punct(","))
+        .any(|t| t.is_ident("self"))
+}
