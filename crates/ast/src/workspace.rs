@@ -639,6 +639,8 @@ pub struct WorkspaceCtx<'a> {
     /// The whole workspace.
     pub ws: &'a Workspace,
     pub(crate) in_scope: &'a [bool],
+    /// Every enabled instance's names, for a `rule_names` instance (else empty).
+    pub(crate) instances: &'a [crate::names::InstanceNames],
 }
 
 impl<'a> WorkspaceCtx<'a> {

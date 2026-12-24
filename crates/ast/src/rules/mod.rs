@@ -49,6 +49,7 @@ pub mod require_main_call;
 pub mod require_witness;
 pub mod restrict_reveal;
 pub mod restricted_constructors;
+pub mod rule_names;
 pub mod scoped_calls;
 pub mod single_home_newtype;
 pub mod spec_readability;
@@ -58,255 +59,333 @@ pub mod type_invariant_construction;
 pub mod typed_field_reads;
 pub mod wall_clock_asserts;
 
+/// A built-in rule: its id, its summary, its factory, and which of its parameters hold names of the workspace
+/// ([`crate::names`]).
+type BuiltIn = (
+    &'static str,
+    &'static str,
+    crate::Factory,
+    &'static [crate::NameParam],
+);
+
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 51] = [
+    let all: [BuiltIn; 52] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
             doc_link_targets::factory,
+            &[],
         ),
         (
             no_exec_layers::ID,
             no_exec_layers::SUMMARY,
             no_exec_layers::factory,
+            &[],
         ),
         (
             spec_readability::ID,
             spec_readability::SUMMARY,
             spec_readability::factory,
+            &[],
         ),
         (
             tcb_boundary::ID,
             tcb_boundary::SUMMARY,
             tcb_boundary::factory,
+            tcb_boundary::NAMES,
         ),
         (
             type_invariant_construction::ID,
             type_invariant_construction::SUMMARY,
             type_invariant_construction::factory,
+            type_invariant_construction::NAMES,
         ),
         (
             restricted_constructors::ID,
             restricted_constructors::SUMMARY,
             restricted_constructors::factory,
+            restricted_constructors::NAMES,
         ),
-        (named_items::ID, named_items::SUMMARY, named_items::factory),
+        (
+            named_items::ID,
+            named_items::SUMMARY,
+            named_items::factory,
+            named_items::NAMES,
+        ),
         (
             premise_hygiene::ID,
             premise_hygiene::SUMMARY,
             premise_hygiene::factory,
+            premise_hygiene::NAMES,
         ),
         (
             scoped_calls::ID,
             scoped_calls::SUMMARY,
             scoped_calls::factory,
+            scoped_calls::NAMES,
         ),
         (
             planted_controls_reached::ID,
             planted_controls_reached::SUMMARY,
             planted_controls_reached::factory,
+            planted_controls_reached::NAMES,
         ),
         (
             proof_reachable::ID,
             proof_reachable::SUMMARY,
             proof_reachable::factory,
+            &[],
         ),
         (
             quarantined_syntax::ID,
             quarantined_syntax::SUMMARY,
             quarantined_syntax::factory,
+            quarantined_syntax::NAMES,
         ),
         (
             crate_hygiene::ID,
             crate_hygiene::SUMMARY,
             crate_hygiene::factory,
+            crate_hygiene::NAMES,
         ),
-        (lint_policy::ID, lint_policy::SUMMARY, lint_policy::factory),
+        (
+            lint_policy::ID,
+            lint_policy::SUMMARY,
+            lint_policy::factory,
+            lint_policy::NAMES,
+        ),
         (
             forbid_path_in_external_body_ensures::ID,
             forbid_path_in_external_body_ensures::SUMMARY,
             forbid_path_in_external_body_ensures::factory,
+            forbid_path_in_external_body_ensures::NAMES,
         ),
         (
             forbid_trusted_producer::ID,
             forbid_trusted_producer::SUMMARY,
             forbid_trusted_producer::factory,
+            forbid_trusted_producer::NAMES,
         ),
         (
             forbid_type_pattern::ID,
             forbid_type_pattern::SUMMARY,
             forbid_type_pattern::factory,
+            forbid_type_pattern::NAMES,
         ),
         (
             forbid_use_path::ID,
             forbid_use_path::SUMMARY,
             forbid_use_path::factory,
+            forbid_use_path::NAMES,
         ),
         (
             no_trivial_spec_body::ID,
             no_trivial_spec_body::SUMMARY,
             no_trivial_spec_body::factory,
+            no_trivial_spec_body::NAMES,
         ),
         (
             no_unused_spec_param::ID,
             no_unused_spec_param::SUMMARY,
             no_unused_spec_param::factory,
+            &[],
         ),
         (
             no_wildcard_match_arm::ID,
             no_wildcard_match_arm::SUMMARY,
             no_wildcard_match_arm::factory,
+            &[],
         ),
         (
             no_wildcard_struct_pattern::ID,
             no_wildcard_struct_pattern::SUMMARY,
             no_wildcard_struct_pattern::factory,
+            &[],
         ),
         (
             exec_proof_readability::ID,
             exec_proof_readability::SUMMARY,
             exec_proof_readability::factory,
+            &[],
         ),
         (
             plain_beside_trusted::ID,
             plain_beside_trusted::SUMMARY,
             plain_beside_trusted::factory,
+            &[],
         ),
         (
             require_main_call::ID,
             require_main_call::SUMMARY,
             require_main_call::factory,
+            require_main_call::NAMES,
         ),
         (
             no_cfg_on_ghost_stmt::ID,
             no_cfg_on_ghost_stmt::SUMMARY,
             no_cfg_on_ghost_stmt::factory,
+            &[],
         ),
         (
             no_module_broadcast_use::ID,
             no_module_broadcast_use::SUMMARY,
             no_module_broadcast_use::factory,
+            &[],
         ),
         (
             no_feature_cfg_in_verus::ID,
             no_feature_cfg_in_verus::SUMMARY,
             no_feature_cfg_in_verus::factory,
+            no_feature_cfg_in_verus::NAMES,
         ),
         (
             no_duplicate_pub_type_name::ID,
             no_duplicate_pub_type_name::SUMMARY,
             no_duplicate_pub_type_name::factory,
+            no_duplicate_pub_type_name::NAMES,
         ),
         (
             single_home_newtype::ID,
             single_home_newtype::SUMMARY,
             single_home_newtype::factory,
+            single_home_newtype::NAMES,
         ),
         (
             restrict_reveal::ID,
             restrict_reveal::SUMMARY,
             restrict_reveal::factory,
+            restrict_reveal::NAMES,
         ),
         (
             forbid_binder_type::ID,
             forbid_binder_type::SUMMARY,
             forbid_binder_type::factory,
+            forbid_binder_type::NAMES,
         ),
         (
             forbid_item_names::ID,
             forbid_item_names::SUMMARY,
             forbid_item_names::factory,
+            &[],
         ),
         (
             require_item_docs::ID,
             require_item_docs::SUMMARY,
             require_item_docs::factory,
+            &[],
         ),
         (
             no_magic_literal::ID,
             no_magic_literal::SUMMARY,
             no_magic_literal::factory,
+            no_magic_literal::NAMES,
         ),
         (
             ghost_trait_impl::ID,
             ghost_trait_impl::SUMMARY,
             ghost_trait_impl::factory,
+            &[],
         ),
         (
             ghost_cfg_allowlist::ID,
             ghost_cfg_allowlist::SUMMARY,
             ghost_cfg_allowlist::factory,
+            ghost_cfg_allowlist::NAMES,
         ),
         (
             capability_hygiene::ID,
             capability_hygiene::SUMMARY,
             capability_hygiene::factory,
+            capability_hygiene::NAMES,
         ),
         (
             public_surface::ID,
             public_surface::SUMMARY,
             public_surface::factory,
+            &[],
         ),
-        (attributes::ID, attributes::SUMMARY, attributes::factory),
+        (
+            attributes::ID,
+            attributes::SUMMARY,
+            attributes::factory,
+            &[],
+        ),
         (
             declared_premises::ID,
             declared_premises::SUMMARY,
             declared_premises::factory,
+            declared_premises::NAMES,
         ),
         (
             declared_reads::ID,
             declared_reads::SUMMARY,
             declared_reads::factory,
+            &[],
         ),
         (
             pinned_uninterp_keys::ID,
             pinned_uninterp_keys::SUMMARY,
             pinned_uninterp_keys::factory,
+            &[],
         ),
         (
             forbid_member_or_str::ID,
             forbid_member_or_str::SUMMARY,
             forbid_member_or_str::factory,
+            forbid_member_or_str::NAMES,
         ),
         (
             allow_reason_items::ID,
             allow_reason_items::SUMMARY,
             allow_reason_items::factory,
+            allow_reason_items::NAMES,
         ),
         (
             typed_field_reads::ID,
             typed_field_reads::SUMMARY,
             typed_field_reads::factory,
+            typed_field_reads::NAMES,
         ),
         (
             asserted_causes::ID,
             asserted_causes::SUMMARY,
             asserted_causes::factory,
+            asserted_causes::NAMES,
         ),
         (
             wall_clock_asserts::ID,
             wall_clock_asserts::SUMMARY,
             wall_clock_asserts::factory,
+            &[],
         ),
         (
             heavy_open_spec::ID,
             heavy_open_spec::SUMMARY,
             heavy_open_spec::factory,
+            &[],
         ),
         (
             repr_c_mirror::ID,
             repr_c_mirror::SUMMARY,
             repr_c_mirror::factory,
+            repr_c_mirror::NAMES,
+        ),
+        (
+            rule_names::ID,
+            rule_names::SUMMARY,
+            rule_names::factory,
+            &[],
         ),
         (
             require_witness::ID,
             require_witness::SUMMARY,
             require_witness::factory,
+            &[],
         ),
     ];
-    for (id, summary, factory) in all {
-        r.register(id, summary, factory);
+    for (id, summary, factory, names) in all {
+        r.register_with_names(id, summary, factory, names);
     }
 }

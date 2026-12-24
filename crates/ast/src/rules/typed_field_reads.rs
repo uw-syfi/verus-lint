@@ -26,6 +26,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam, names};
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
@@ -38,6 +39,8 @@ pub const ID: &str = "typed_field_reads";
 /// One-line summary.
 pub const SUMMARY: &str =
     "each read of a chosen field of a chosen type (receiver typed in the file), for a ratchet";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[names("fields{}", NameKind::Type)];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

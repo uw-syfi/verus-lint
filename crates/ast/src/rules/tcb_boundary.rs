@@ -62,6 +62,7 @@
 
 use crate::diag::Diagnostic;
 use crate::ledger::{Ledger, backticked, count};
+use crate::names::{NameKind, NameParam, names};
 use crate::parse::{FnInfo, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
@@ -74,6 +75,11 @@ use std::collections::BTreeMap;
 pub const ID: &str = "tcb_boundary";
 /// One-line summary.
 pub const SUMMARY: &str = "trusted markers only inside the allowlisted trusted code; tagged mints; LoC caps; ledger in sync";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    names("forbid", NameKind::Words),
+    names("require_tag.patterns", NameKind::Words),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

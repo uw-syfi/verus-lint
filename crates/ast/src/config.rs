@@ -13,6 +13,7 @@
 //! overridable = false                  # honor `// verus-lint: allow(<id>): <reason>` (default false)
 //! report_unused_exclude = false        # report each `exclude` entry that keeps out no finding (default false)
 //! report_unused_allow = false          # report each allow comment that keeps out no finding (needs overridable)
+//! absent = []                          # names it uses that no item may define (read by the rule_names rule)
 //! # any other key is the rule's own parameter
 //! ```
 //!
@@ -97,6 +98,11 @@ pub struct RuleInstanceCfg {
     /// finding it fails to keep out already names it. Skipped on `--changed` runs. Default: off.
     #[serde(default)]
     pub report_unused_allow: bool,
+    /// Names the instance uses that no item of the workspace defines, on purpose: a design that must not come back, or
+    /// a word of the language or a library. The `rule_names` rule refuses any other name that resolves to nothing, and
+    /// refuses an entry here once something defines it. Default: none.
+    #[serde(default)]
+    pub absent: Vec<String>,
     /// The file this table came from, set by [`AstConfig::load`] when the config has an
     /// `include`; `None` otherwise. Errors about the instance name it.
     #[serde(skip)]

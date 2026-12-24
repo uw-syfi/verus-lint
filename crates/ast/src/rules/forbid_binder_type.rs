@@ -50,6 +50,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam, names};
 use crate::parse::{FnInfo, FnMode, ParsedFile, QuantBinder, QuantInfo, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -62,6 +63,13 @@ pub const ID: &str = "forbid_binder_type";
 /// One-line summary.
 pub const SUMMARY: &str =
     "quantifiers do not range over configured types, bounded type parameters or unseen types";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    names("types", NameKind::Type),
+    names("guards[].type", NameKind::Type),
+    names("roots", NameKind::Fn),
+    names("premise_fns", NameKind::Fn),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

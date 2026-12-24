@@ -15,6 +15,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam, names};
 use crate::parse::ParsedFile;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -25,6 +26,8 @@ use serde::Deserialize;
 pub const ID: &str = "lint_policy";
 /// One-line summary.
 pub const SUMMARY: &str = "crate roots deny the listed lints; nothing else relaxes them";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[names("exempt_modules", NameKind::Module)];
 
 const LEVELS: [&str; 5] = ["allow", "warn", "expect", "deny", "forbid"];
 

@@ -29,6 +29,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam, names};
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, params};
 use crate::rules::forbid_type_pattern::name_matches;
@@ -42,6 +43,8 @@ pub const ID: &str = "ghost_cfg_allowlist";
 /// One-line summary.
 pub const SUMMARY: &str =
     "Verus-only cfg flags only on ghost imports, lint relaxations and planted-control guards";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[names("guard_features", NameKind::Feature)];
 
 fn default_flags() -> Vec<String> {
     vec!["verus_keep_ghost".into(), "verus_keep_ghost_body".into()]

@@ -3,7 +3,8 @@
 //! A struct is a *capability* when an inherent `impl` of it in the same crate has a function
 //! with one of `type_invariant_attrs` (default `verifier::type_invariant`), or when one of its
 //! fields holds a `tracked_types` type inside one of `tracked_wrappers` (default `Tracked`):
-//! `Tracked<DevWritePerm>`, `Tracked<Option<HostPerm>>`. A capability has no `pub` field (a
+//! `Tracked<DevWritePerm>`, `Tracked<Option<HostPerm>>`. A `tracked_types` type of the workspace (a struct or an enum)
+//! is itself a capability, whatever it holds. A capability has no `pub` field (a
 //! caller could build or edit one without the invariant) and neither derives nor implements any
 //! of `forbid_traits` (default `Copy`, `Clone`, `Default`: a copy duplicates the authority, a
 //! default forges it). `exempt` names shared-read tokens that may be copied by design.
@@ -24,7 +25,12 @@
 //! tuple, `Option`, `Tracked`) makes neither. Plainness is decided over every included file, by struct
 //! name; a name defined twice with different fields, a struct with no field and a struct with a
 //! lifetime or const parameter are not plain. A struct holding a tracked capability field is
-//! never plain or owned.
+//! never plain or owned, and neither is a listed type.
+//!
+//! `ghost_state_listed` globs files in which nothing that holds ghost state goes unlisted: a `pub` struct there with a
+//! `ghost` or `tracked` field (or one of type `Ghost<..>` or `Tracked<..>`) that is not `pub` is named in
+//! `tracked_types` or `exempt`. Such a type is how a trusted crate hands out authority, so a new one is a decision,
+//! not an omission.
 //!
 //! ```toml
 //! [ast.rules.capability-hygiene]
@@ -34,10 +40,12 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam, names};
 use crate::parse::{TypeDef, TypeKind, TypeTree};
 use crate::registry::{AstRule, Scope, params};
-use crate::workspace::WorkspaceCtx;
+use crate::workspace::{WorkspaceCtx, globset};
 use anyhow::Result;
+use globset::GlobSet;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,6 +53,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const ID: &str = "capability_hygiene";
 /// One-line summary.
 pub const SUMMARY: &str = "capability structs (type invariant or tracked permission) have no pub fields and are not Copy, Clone or Default";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    names("tracked_types", NameKind::Type),
+    names("exempt", NameKind::Type),
+];
 
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(ToString::to_string).collect()
@@ -88,6 +101,8 @@ struct Params {
     tracked_types: Vec<String>,
     #[serde(default)]
     exempt: Vec<String>,
+    #[serde(default)]
+    ghost_state_listed: Vec<String>,
     #[serde(default = "default_forbid")]
     forbid_traits: Vec<String>,
     #[serde(default = "default_value")]
@@ -102,14 +117,16 @@ struct Params {
     scalars: Vec<String>,
 }
 
-struct Rule(Params);
+struct Rule(Params, GlobSet);
 
 /// Build the rule.
 ///
 /// # Errors
 /// Unknown or malformed parameters.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    Ok(Box::new(Rule(params(ID, t)?)))
+    let p: Params = params(ID, t)?;
+    let listed = globset(&p.ghost_state_listed)?;
+    Ok(Box::new(Rule(p, listed)))
 }
 
 /// One field's shape, as plainness reads it.
@@ -200,6 +217,32 @@ impl Rule {
             || ty.any_below(&|t: &TypeTree| wrapper(t) && t.any_below(&perm))
     }
 
+    /// A `pub` type of a `ghost_state_listed` file with ghost state no caller can name, on neither list.
+    fn unlisted(&self, path: &str, t: &TypeDef) -> Option<Diagnostic> {
+        let named = |l: &[String]| l.contains(&t.name);
+        let field = t.fields.iter().find(|x| x.ghost && !x.public)?;
+        if !t.public
+            || !self.1.is_match(path)
+            || named(&self.0.tracked_types)
+            || named(&self.0.exempt)
+        {
+            return None;
+        }
+        let shown = field.name.as_deref().unwrap_or("0");
+        Some(
+            Diagnostic::at(
+                path,
+                t.line,
+                t.col,
+                format!(
+                    "`{}` holds ghost state (`{shown}`) and is in neither `tracked_types` nor `exempt`",
+                    t.name
+                ),
+            )
+            .help("add it to `tracked_types` when it grants something (it is then never copied), else to `exempt`"),
+        )
+    }
+
     /// The least fixpoint of structs whose every field is an item (a parameter, a scalar, a
     /// struct in `base` or found so far) or, with `containers`, an owned container of an item.
     fn fixpoint(
@@ -254,7 +297,13 @@ impl AstRule for Rule {
         let mut inv: BTreeSet<(Option<usize>, &str)> = BTreeSet::new();
         let mut impls: BTreeMap<(Option<usize>, &str), Vec<TraitAt<'_>>> = BTreeMap::new();
         for f in ctx.files() {
+            for t in f.types.iter().filter(|t| t.kind == TypeKind::Enum) {
+                if self.0.tracked_types.contains(&t.name) {
+                    structs.push((&f.path, f.crate_index, t));
+                }
+            }
             for t in f.types.iter().filter(|t| t.kind == TypeKind::Struct) {
+                out.extend(self.unlisted(&f.path, t));
                 let shapes = t.type_params.as_ref().and_then(|ps| {
                     (!t.fields.is_empty())
                         .then(|| t.fields.iter().map(|x| self.shape(&x.tree, ps)).collect())
@@ -300,7 +349,8 @@ impl AstRule for Rule {
         let help = "a capability is moved, never copied or built from parts: keep fields private, \
                     drop the derive or impl (or make every field a plain value)";
         for (path, krate, t) in structs {
-            let tracked = t.fields.iter().any(|x| self.tracked_perm(&x.tree));
+            let tracked = self.0.tracked_types.contains(&t.name)
+                || t.fields.iter().any(|x| self.tracked_perm(&x.tree));
             if !(tracked || inv.contains(&(krate, t.name.as_str())))
                 || self.0.exempt.contains(&t.name)
             {
@@ -341,7 +391,11 @@ impl AstRule for Rule {
                             at,
                             line,
                             col,
-                            format!("capability struct `{}` must not implement `{tr}`", t.name),
+                            format!(
+                                "capability {} `{}` must not implement `{tr}`",
+                                t.kind.keyword(),
+                                t.name
+                            ),
                         )
                         .help(help),
                     );
@@ -376,6 +430,51 @@ mod tests {
                    impl Sealed { #[verifier::type_invariant] spec fn inv(self) -> bool { self.inner > 0 } }\n}\n";
         let m = run(src);
         assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn a_listed_type_is_itself_a_capability() {
+        let src = "verus! {\n#[derive(Clone)]\npub tracked struct LaunchPerms { ghost n: nat }\n\
+                   #[derive(Copy)]\npub enum HostPerm { A }\npub struct DevWritePerm { pub n: u64 }\n\
+                   #[derive(Clone)]\npub tracked struct DevReadShare { ghost n: nat }\n}\n";
+        let m = run(src);
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert!(
+            m.iter()
+                .any(|x| x == "capability struct `LaunchPerms` must not implement `Clone`"),
+            "{m:?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x == "capability enum `HostPerm` must not implement `Copy`"),
+            "{m:?}"
+        );
+        assert!(
+            m.iter()
+                .any(|x| x.contains("`DevWritePerm` must not expose `pub` field `n`")),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn private_ghost_state_is_on_a_list_where_the_rule_asks() {
+        let src = "verus! {\npub struct Log { entries: Ghost<nat> }\npub tracked struct Seat { ghost n: nat }\n\
+                   pub struct Row { pub n: Ghost<nat> }\nstruct Own { n: Ghost<nat> }\npub struct Plain { n: u64 }\n\
+                   pub tracked struct LaunchPerms { ghost n: nat }\npub struct DevReadShare { n: Ghost<nat> }\n}\n";
+        let at = |dir: &str| {
+            let inst = format!("{INST}\nghost_state_listed = [\"core/tcb/**\"]");
+            let file = format!("{dir}/src/lib.rs");
+            let d = check_snippet("capability_hygiene", &inst, &[(&file, src)]).unwrap();
+            d.into_iter().map(|d| d.message).collect::<Vec<_>>()
+        };
+        let m = at("core/tcb/a");
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(
+            m[0].starts_with("`Log` holds ghost state (`entries`)"),
+            "{m:?}"
+        );
+        assert!(m[1].starts_with("`Seat` holds ghost state (`n`)"), "{m:?}");
+        assert!(at("core/runtime").is_empty());
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam, names};
 use crate::parse::{ParsedFile, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, params};
@@ -23,6 +24,8 @@ use serde::Deserialize;
 pub const ID: &str = "forbid_use_path";
 /// One-line summary.
 pub const SUMMARY: &str = "configured module paths may not be imported or named";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[names("paths", NameKind::Words)];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

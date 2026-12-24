@@ -16,6 +16,7 @@ pub mod cli;
 pub mod config;
 pub mod diag;
 pub mod ledger;
+pub mod names;
 pub mod parse;
 pub mod pattern;
 pub mod registry;
@@ -27,6 +28,7 @@ pub mod workspace;
 pub use cache::ParseCache;
 pub use config::{AstConfig, Level, RuleInstanceCfg};
 pub use diag::Diagnostic;
+pub use names::{NameKind, NameParam};
 pub use parse::{
     ArmInfo, ClosureBody, ClosureInfo, DeriveInfo, FieldInfo, FnCtx, FnInfo, FnMode, NestedAttr,
     Param, ParsedFile, RestPattern, RevealInfo, StructField, SurfaceItem, Tok, TokKind,

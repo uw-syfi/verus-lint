@@ -4,6 +4,7 @@
 use crate::cache::ParseCache;
 use crate::config::{AstConfig, Level};
 use crate::diag::Diagnostic;
+use crate::names::InstanceNames;
 use crate::registry::{AstRule, RuleRegistry, Scope};
 use crate::workspace::{Workspace, WorkspaceCtx, globset};
 use anyhow::{Result, anyhow};
@@ -83,6 +84,8 @@ pub struct Instance {
     pub overridable: bool,
     /// Reports allow comments that keep out no finding (`report_unused_allow`).
     pub report_unused_allow: bool,
+    /// For a `rule_names` instance, the names every enabled instance uses (else empty).
+    pub names: Vec<InstanceNames>,
     /// Set when the instance reports `exclude` entries that keep out no finding.
     pub unused_exclude: Option<UnusedExclude>,
 }
@@ -143,6 +146,18 @@ fn allow_comment(
         }
     }
     None
+}
+
+/// The names every enabled instance of `cfg` uses, and those of the `[ast]` table.
+fn enabled_names(cfg: &AstConfig, registry: &RuleRegistry) -> Vec<InstanceNames> {
+    let mut out = vec![InstanceNames::of_table(cfg)];
+    for (id, icfg) in &cfg.rules {
+        if icfg.level != Some(Level::Allow) {
+            let kind = icfg.kind.as_deref().unwrap_or(id);
+            out.push(InstanceNames::of(id, kind, icfg, cfg, registry.names(kind)));
+        }
+    }
+    out
 }
 
 /// Build the enabled instances of `cfg` over `ws`.
@@ -208,6 +223,11 @@ pub fn instances(
             overridable: icfg.overridable,
             report_unused_allow: icfg.report_unused_allow,
             unused_exclude,
+            names: if kind == crate::rules::rule_names::ID {
+                enabled_names(cfg, registry)
+            } else {
+                Vec::new()
+            },
         });
     }
     if let Some(missing) = only.iter().find(|o| {
@@ -249,7 +269,11 @@ fn findings(
     cache: Option<&[FileFindings]>,
     mut kept: Option<&mut Vec<Kept>>,
 ) -> Vec<Diagnostic> {
-    let ctx = WorkspaceCtx { ws, in_scope };
+    let ctx = WorkspaceCtx {
+        ws,
+        in_scope,
+        instances: &inst.names,
+    };
     // A file-scope rule's findings in a file depend on that file alone (and on the instance's
     // config and the file's crate, which the cache key covers).
     let cache = cache.filter(|_| inst.rule.scope() == Scope::File);
@@ -398,7 +422,7 @@ fn unused_allows(ws: &Workspace, inst: &Instance, used: &HashSet<(usize, u32)>) 
 }
 
 /// `p` relative to the workspace `root` when it lies inside it, else as given.
-fn config_path_shown(root: &Path, p: &Path) -> String {
+pub(crate) fn config_path_shown(root: &Path, p: &Path) -> String {
     let rel = p
         .canonicalize()
         .ok()
@@ -410,7 +434,7 @@ fn config_path_shown(root: &Path, p: &Path) -> String {
 }
 
 /// The 1-based line of `"entry"` inside the `[ast.rules.<id>]` table of config `text` (0: not found).
-fn entry_line(text: &str, id: &str, entry: &str) -> u32 {
+pub(crate) fn entry_line(text: &str, id: &str, entry: &str) -> u32 {
     let header = format!("[ast.rules.{id}]");
     let quoted = format!("\"{entry}\"");
     let mut inside = false;
