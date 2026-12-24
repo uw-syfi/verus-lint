@@ -41,7 +41,7 @@ enum Vis {
     In(String),
 }
 
-/// An exec function of the workspace.
+/// A function of the workspace.
 pub struct FnItem<'a> {
     /// Its file.
     pub file: &'a ParsedFile,
@@ -130,7 +130,7 @@ struct Module<'a> {
 
 /// Every name of the workspace.
 pub struct Names<'a> {
-    /// Exec functions.
+    /// Its functions of one mode.
     pub fns: Vec<FnItem<'a>>,
     /// Types.
     pub types: Vec<TypeItem<'a>>,
@@ -153,6 +153,10 @@ pub struct Names<'a> {
     deps: Vec<HashMap<String, usize>>,
     /// Per crate, every crate it reaches.
     reach: Vec<BTreeSet<usize>>,
+    /// The mode of `fns`.
+    mode: FnMode,
+    /// Test code counts: its functions, and what only tests depend on.
+    tests: bool,
 }
 
 /// The module path of a file, from its place in its crate.
@@ -312,11 +316,22 @@ fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
     // Back over the modifiers to the visibility, if any.
     while i > 0 {
         let t = &f.tokens[i - 1];
-        let modifier = ["fn", "exec", "const", "unsafe", "async"]
-            .iter()
-            .any(|m| t.is_ident(m));
+        let modifier = [
+            "fn", "exec", "const", "unsafe", "async", "spec", "open", "closed", "uninterp",
+        ]
+        .iter()
+        .any(|m| t.is_ident(m));
         if modifier {
             i -= 1;
+            continue;
+        }
+        // `open(crate)`, `spec(checked)`.
+        if t.is_punct(")")
+            && let Some(open) = crate::rules::no_feature_cfg_in_verus::match_open(&f.tokens, i - 1)
+            && open > 0
+            && (f.tokens[open - 1].is_ident("open") || f.tokens[open - 1].is_ident("spec"))
+        {
+            i = open - 1;
             continue;
         }
         if t.is_punct(")")
@@ -341,8 +356,8 @@ fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
     Vis::In(module.to_string())
 }
 
-/// Dependencies of each crate by the name code uses.
-fn dep_names(ctx: &WorkspaceCtx<'_>) -> Vec<HashMap<String, usize>> {
+/// Dependencies of each crate by the name code uses; with `tests`, those of its tests too.
+fn dep_names(ctx: &WorkspaceCtx<'_>, tests: bool) -> Vec<HashMap<String, usize>> {
     let crates = ctx.crates();
     let by_name: HashMap<&str, usize> = crates
         .iter()
@@ -365,12 +380,19 @@ fn dep_names(ctx: &WorkspaceCtx<'_>) -> Vec<HashMap<String, usize>> {
             .and_then(|t| toml::from_str(&t).ok())
             .unwrap_or_default();
         let mut tables: Vec<&toml::Table> = Vec::new();
-        for k in ["dependencies", "build-dependencies"] {
-            tables.extend(doc.get(k).and_then(toml::Value::as_table));
+        let mut kinds = vec!["dependencies", "build-dependencies"];
+        if tests {
+            kinds.push("dev-dependencies");
+        }
+        for k in &kinds {
+            tables.extend(doc.get(*k).and_then(toml::Value::as_table));
         }
         if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
             for t in targets.values() {
                 tables.extend(t.get("dependencies").and_then(toml::Value::as_table));
+                if tests {
+                    tables.extend(t.get("dev-dependencies").and_then(toml::Value::as_table));
+                }
             }
         }
         // The crate itself: a binary names its own library.
@@ -424,10 +446,21 @@ pub fn is_plain(name: &str) -> bool {
     PRELUDE.contains(&name)
 }
 
+/// The crates that are always there and never of the workspace.
+const LIBRARIES: [&str; 4] = ["std", "core", "alloc", "vstd"];
+
+/// Ghost types of vstd's prelude.
+const VSTD_TYPES: [&str; 6] = ["IMap", "ISet", "Map", "Multiset", "Seq", "Set"];
+
 impl<'a> Names<'a> {
-    /// Index the workspace's shipped code.
+    /// Index the workspace's shipped code and its exec functions.
     pub fn new(ctx: &WorkspaceCtx<'a>) -> Self {
-        let deps = dep_names(ctx);
+        Self::of_mode(ctx, FnMode::Exec, false)
+    }
+
+    /// Index the workspace with its functions of `mode`; with `tests`, test code too.
+    pub fn of_mode(ctx: &WorkspaceCtx<'a>, mode: FnMode, tests: bool) -> Self {
+        let deps = dep_names(ctx, tests);
         let reach = closure_of(&deps);
         let mut n = Names {
             fns: Vec::new(),
@@ -442,6 +475,8 @@ impl<'a> Names<'a> {
             modules: HashMap::new(),
             deps,
             reach,
+            mode,
+            tests,
         };
         let files: Vec<&'a ParsedFile> = ctx
             .ws
@@ -698,7 +733,7 @@ impl<'a> Names<'a> {
 
     /// The type an `impl` for the bare name `name` in `module` is for: a type of the workspace, a name
     /// outside it, or neither (a type parameter).
-    fn self_type(&self, module: &ModId, name: &str) -> (Option<usize>, Option<String>) {
+    pub fn self_type(&self, module: &ModId, name: &str) -> (Option<usize>, Option<String>) {
         for d in self.path(module, name) {
             match d {
                 Def::Type(k) => return (Some(self.unalias(k)), None),
@@ -759,10 +794,11 @@ impl<'a> Names<'a> {
         // The functions of one `impl` ask for the same names.
         let mut selves: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
         let mut impls: HashMap<(ModId, &str), Option<usize>> = HashMap::new();
+        let (mode, tests) = (self.mode, self.tests);
         for info in f
             .fns
             .iter()
-            .filter(|g| g.mode == FnMode::Exec && !f.is_test_line(g.line))
+            .filter(|g| g.mode == mode && (tests || !f.is_test_line(g.line)))
         {
             let module = (c, module_at(base, inline, info.line));
             let of_type = info.impl_self.as_deref().and_then(|t| {
@@ -877,6 +913,16 @@ impl<'a> Names<'a> {
         (c, file_module(&ctx.crates()[c].dir, &f.path))
     }
 
+    /// The module of each line of file `f`, its inline modules counted.
+    pub fn module_by_line<'f>(
+        ctx: &WorkspaceCtx<'_>,
+        f: &'f ParsedFile,
+    ) -> impl Fn(u32) -> ModId + 'f {
+        let (c, base) = Self::module_of(ctx, f);
+        let inline = inline_modules(f);
+        move |line| (c, module_at(&base, &inline, line))
+    }
+
     /// The inline modules of file `f` of module `base`.
     pub fn inline_of(&self, f: &ParsedFile, base: &ModId) -> Vec<ModId> {
         let inline = inline_modules(f);
@@ -922,12 +968,15 @@ impl<'a> Names<'a> {
         let Some(first) = segs.next() else {
             return Vec::new();
         };
+        let mut segs = segs.peekable();
+        // Every glob counts for a ghost function's own name; the modules before it are the nearest ones.
+        let ghost = self.mode != FnMode::Exec;
         let mut here = match first {
             "crate" | "$crate" => vec![Def::Mod((module.0, String::new()))],
             "self" => vec![Def::Mod(module.clone())],
             "super" => vec![Def::Mod((module.0, parent(&module.1)))],
             _ => {
-                let mut d = self.lookup(module, first, depth);
+                let mut d = self.lookup(module, first, depth, ghost && segs.peek().is_none());
                 if d.is_empty() {
                     d.extend(
                         self.deps[module.0]
@@ -935,18 +984,19 @@ impl<'a> Names<'a> {
                             .map(|&c| Def::Mod((c, String::new()))),
                     );
                 }
-                if d.is_empty() && ["std", "core", "alloc", "vstd"].contains(&first) {
+                if d.is_empty() && LIBRARIES.contains(&first) {
                     d.push(Def::Ext(first.to_string()));
                 }
                 d
             }
         };
-        for s in segs {
+        while let Some(s) = segs.next() {
+            let every = ghost && segs.peek().is_none();
             let mut next = Vec::new();
             for d in here {
                 match d {
                     Def::Mod(m) if s == "super" => next.push(Def::Mod((m.0, parent(&m.1)))),
-                    Def::Mod(m) => next.extend(self.lookup(&m, s, depth)),
+                    Def::Mod(m) => next.extend(self.lookup(&m, s, depth, every)),
                     Def::Type(k) => next.push(Def::OfType(k, s.to_string())),
                     Def::Trait(k) => next.push(Def::OfTrait(k, s.to_string())),
                     Def::Ext(_) => next.push(Def::Ext(s.to_string())),
@@ -998,12 +1048,16 @@ impl<'a> Names<'a> {
         out
     }
 
-    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first.
-    fn lookup(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
+    /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first. With `every`,
+    /// what all of them bring in that `m` may name: only one can be meant, and the nearest may be private.
+    fn lookup(&self, m: &ModId, name: &str, depth: usize, every: bool) -> Vec<Def> {
         let mut out = self.own(m, name, depth);
+        if !out.is_empty() {
+            return out;
+        }
         let mut seen: HashSet<&ModId> = HashSet::from([m]);
         let mut level: Vec<&ModId> = vec![m];
-        while out.is_empty() && !level.is_empty() {
+        while (every || out.is_empty()) && !level.is_empty() {
             let mut next: Vec<&ModId> = Vec::new();
             for d in level
                 .iter()
@@ -1012,8 +1066,14 @@ impl<'a> Names<'a> {
             {
                 match d {
                     Def::Mod(t) if seen.insert(t) => {
-                        next.push(t);
-                        out.extend(self.own(t, name, depth));
+                        let own = self.own(t, name, depth);
+                        // What a module itself calls by this name hides what its globs bring in.
+                        if own.is_empty() || !every {
+                            next.push(t);
+                        }
+                        let named =
+                            |d: &Def| !matches!(d, Def::Fn(k) if every && !self.visible(*k, m));
+                        out.extend(own.into_iter().filter(named));
                     }
                     Def::Type(k) if self.is_variant(*k, name) => {
                         out.push(Def::OfType(*k, name.to_string()));
@@ -1025,6 +1085,36 @@ impl<'a> Names<'a> {
         }
         out.dedup();
         out
+    }
+
+    /// Does `path` in `module` start in the standard library or in vstd? By its own first name, by the import of it, or as
+    /// a function of a type vstd's prelude brings in.
+    pub fn of_library(&self, module: &ModId, path: &str) -> bool {
+        let first = |p: &str| {
+            p.split("::")
+                .find(|s| !s.is_empty())
+                .unwrap_or(p)
+                .to_string()
+        };
+        let library = |p: &str| {
+            let head = first(p);
+            LIBRARIES.contains(&head.as_str()) && !self.deps[module.0].contains_key(&head)
+        };
+        let head = first(path);
+        let uses = self
+            .modules
+            .get(module)
+            .and_then(|m| m.uses.get(head.as_str()));
+        if let Some(uses) = uses {
+            return uses.iter().all(|p| library(p));
+        }
+        let meant = self.lookup(module, &head, 0, false);
+        if library(path) {
+            return meant.is_empty();
+        }
+        VSTD_TYPES.contains(&head.as_str())
+            && path != head
+            && meant.iter().all(|d| *d == Def::Ext(head.clone()))
     }
 
     /// Settle what each glob brings in. A glob's path may itself go through a glob: a few rounds.
