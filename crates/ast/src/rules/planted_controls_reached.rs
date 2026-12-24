@@ -45,7 +45,7 @@
 //! a macro called among items writes, and serde's strings that name a function: `default`, `with`, `deserialize_with`,
 //! `serialize_with`, `skip_serializing_if`; each word of one names every function so called).
 //!
-//! **What a call means** is settled by the walk of rule `unchecked_requires` ([`Calls`]), never by the bare name:
+//! **What a call means** is settled by the walk of rule `unchecked_requires` (its `calls.rs`), never by the bare name:
 //! * a path through imports, renames, globs, re-exports, aliases and crates, in the shipped build's `use` items;
 //! * `x.f(..)` by the type of `x`, as far as it is written: parameters, `self`, fields, `let`s, patterns, the return
 //!   types of the workspace's functions, a table of standard methods, smart pointers and `Deref`. On a type outside the
