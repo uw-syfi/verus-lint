@@ -460,6 +460,7 @@ fn an_include_is_refused_but_for_one_in_each_file_listed() {
         "pub const T: u8 = std::include!(concat!(env!(\"OUT_DIR\"), \"/t.rs\"));",
         "macro_rules! m { () => { include!(\"x.inc\"); } }",
         "use std::include as bring;",
+        "use std::prelude::v1::include as bring; bring!(\"x.inc\");",
         "verus! { include!(\"x.inc\"); }",
     ] {
         refused(
@@ -468,6 +469,19 @@ fn an_include_is_refused_but_for_one_in_each_file_listed() {
             &includes(1),
         );
     }
+    let word = "a/src/lib.rs:1 `include` inside a macro, which may call it as `include!`: give another thing another name";
+    for src in [
+        "macro_rules! m { ($i:ident) => { $i!(\"x.inc\"); } } m!(include);",
+        "macro_rules! m { ($($p:tt)*) => { $($p)*!(\"x.inc\"); } } m! { std::include }",
+    ] {
+        refused(
+            &[("a/src/lib.rs", src), ("a/src/x.inc", TRUSTED)],
+            &[],
+            word,
+        );
+    }
+    let other = "pub struct S { pub include: u8 }\npub fn include(s: &S) -> u8 { assert!(s.include > 0); s.include }";
+    assert_eq!(findings(&[("a/src/lib.rs", other)], &[]), [""; 0]);
     let listed = CFG.replace("includes = []", "includes = [\"a/src/lib.rs\"]");
     let got = |src: &str| findings_with(&listed, &[("a/src/lib.rs", src)], &[]);
     assert_eq!(got("include!(\"x.inc\");"), [""; 0]);

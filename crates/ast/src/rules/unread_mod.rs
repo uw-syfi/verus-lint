@@ -11,9 +11,11 @@
 //! * a `mod` with no file: what a later step writes there is not read either;
 //! * a `mod` that a macro writes, or whose `path` attribute the lint cannot settle: its file is not known;
 //! * a root file of a crate that was not read;
-//! * an `include!`, which brings in a file's code the same way, and an import that renames it. An entry of `includes`
+//! * an `include!`, which brings in a file's code the same way, an import of it and the word inside
+//!   a macro, which may call it. An entry of `includes`
 //!   lets one `include!` of the file it names pass (repeat it for a second); one that lets none pass is a finding.
 //!
+//! It starts from the members of the workspace: that every crate a build uses is one is not this rule's to say.
 //! It names no crate, so a new crate is judged like the rest. A file that no `mod` and no
 //! manifest reaches is judged too, by its name. Set `tests = true`: a test file is compiled as well.
 //!
@@ -26,7 +28,7 @@
 
 use crate::diag::Diagnostic;
 use crate::modules::{Candidate, Place, in_macros, normal};
-use crate::parse::{ModDecl, ParsedFile};
+use crate::parse::{ExemptReason, ModDecl, ParsedFile};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::{CrateInfo, WorkspaceCtx, is_rs};
 use anyhow::Result;
@@ -111,19 +113,34 @@ fn roots(ctx: &WorkspaceCtx<'_>, c: &CrateInfo) -> Vec<(String, String)> {
     out
 }
 
-/// Each `include` of `f` that is a macro call or an import (line, column); a method or a field of that name is neither.
-fn includes(f: &ParsedFile) -> Vec<(u32, u32)> {
-    let imported = f.use_paths.iter().filter(|u| {
-        let path = u.path.trim_start_matches("::");
-        matches!(path, "std::include" | "core::include")
-    });
-    let called = f
-        .tokens
-        .windows(2)
-        .filter(|w| w[0].is_ident("include") && w[1].is_punct("!"));
-    let mut out: Vec<_> = imported.map(|u| (u.line, u.col)).collect();
-    out.extend(called.map(|w| (w[0].line, w[0].col)));
-    out.sort_unstable();
+const INCLUDE: &str = "`include!` brings in code that no rule reads";
+const INCLUDE_WORD: &str =
+    "`include` inside a macro, which may call it as `include!`: give another thing another name";
+
+/// Each `include` of `f` that may be the macro, with what is wrong: a call, an import of anything of that name, and
+/// the word inside a macro other than `verus!`. A field or method of that name (`x.include`) is none.
+fn includes(f: &ParsedFile) -> BTreeMap<(u32, u32), &'static str> {
+    let imported = f
+        .use_paths
+        .iter()
+        .filter(|u| u.path.rsplit("::").next() == Some("include"));
+    let in_macro = |at: (u32, u32)| {
+        f.literal_exempt.iter().any(|x| match &x.why {
+            ExemptReason::MacroBody(name) => name != "verus" && x.from < at && at < x.to,
+            _ => false,
+        })
+    };
+    let mut out: BTreeMap<_, _> = imported.map(|u| ((u.line, u.col), INCLUDE)).collect();
+    let t = &f.tokens;
+    for i in (0..t.len()).filter(|&i| t[i].is_ident("include")) {
+        let at = (t[i].line, t[i].col);
+        let member = i > 0 && t[i - 1].is_punct(".");
+        if t.get(i + 1).is_some_and(|x| x.is_punct("!")) {
+            out.insert(at, INCLUDE);
+        } else if !member && in_macro(at) {
+            out.insert(at, INCLUDE_WORD);
+        }
+    }
     out
 }
 
@@ -233,10 +250,12 @@ impl AstRule for Rule {
             Diagnostic::at(&f.path, line, col, what).help(help)
         }));
         let free = self.p.includes.iter().filter(|p| **p == f.path).count();
-        out.extend(includes(f).into_iter().skip(free).map(|(line, col)| {
-            let what = "`include!` brings in code that no rule reads";
-            Diagnostic::at(&f.path, line, col, what).help(help)
-        }));
+        out.extend(
+            includes(f)
+                .into_iter()
+                .skip(free)
+                .map(|((line, col), what)| Diagnostic::at(&f.path, line, col, what).help(help)),
+        );
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
