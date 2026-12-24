@@ -62,10 +62,20 @@ impl<'a> Names<'a> {
         let here = |root: &str| {
             matches!(root, "crate" | "self" | "super" | "$crate") || self.mods.contains(root)
         };
+        // `use a::T as U;` binds `U`, not `T`.
+        let renamed = |p: &str| {
+            let mut from = f.use_renames.iter();
+            from.any(|r| {
+                p.strip_suffix(r.name.as_str()) == Some(&format!("{}::", r.path.join("::")))
+            })
+        };
         let imported = || {
             f.use_paths.iter().any(|u| {
                 let (root, last) = (u.path.split("::").next(), u.path.rsplit("::").next());
-                last.map(bare) == Some(name) && u.path.contains("::") && !root.is_some_and(here)
+                last.map(bare) == Some(name)
+                    && u.path.contains("::")
+                    && !root.is_some_and(here)
+                    && !renamed(&u.path)
             })
         };
         declared.contains(name)
@@ -113,9 +123,9 @@ fn header(toks: &[Tok], i: usize) -> Option<Header<'_>> {
             (TokKind::Punct { .. }, "<") => j = angle_end(toks, j),
             (TokKind::Punct { .. }, ";" | "," | "=")
             | (TokKind::Open, "{")
-            | (TokKind::Close, _) => break,
+            | (TokKind::Close, _)
+            | (TokKind::Ident, "where") => break,
             (TokKind::Open, _) => j = group_end(toks, j),
-            (TokKind::Ident, "where") => break,
             // `for<'a> Fn(&'a T)` is part of a type.
             (TokKind::Ident, "for")
                 if found.is_none()
