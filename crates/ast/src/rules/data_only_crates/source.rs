@@ -521,18 +521,17 @@ impl Judge<'_> {
                     r.ident, r.rename
                 ),
             ),
-            UseTree::Rename(_) => {}
             UseTree::Glob(g) if from_std => {
                 self.say(
                     g,
                     "a glob import from the standard library hides what a name means",
                 );
             }
-            UseTree::Glob(_) => {}
+            UseTree::Rename(_) | UseTree::Glob(_) => {}
             UseTree::Name(n) => {
                 let name = bare(&n.ident.to_string());
                 let name = if name == "self" { last } else { name.as_str() };
-                if !from_std && !(first.is_none() && outside(name)) {
+                if !(from_std || first.is_none() && outside(name)) {
                     return;
                 }
                 if public {
