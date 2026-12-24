@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.93
+
+- New rule `closed_construction` (workspace): a value of a listed type is built and changed only outside the files the instance judges. For
+  plain data with `pub` fields that a generator writes: a file may name such a type, take a value, return it and read it, but a literal, a
+  variant, `T::default()`, `from_str::<T>`, a write into one of its fields, a pattern that binds into it, or a macro the rule cannot read
+  that names it is a finding. Renames and aliases are followed through the whole workspace.
+
 ## 0.8.91
 
 - `planted_controls_reached` reads the `edit` tables of an expected refusal site (cargo-verus-mutants 0.10.0: a planted control kept outside

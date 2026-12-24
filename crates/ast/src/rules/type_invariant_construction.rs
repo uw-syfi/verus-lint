@@ -99,7 +99,7 @@ fn default_derives() -> Vec<String> {
     strings(&["Default", "Deserialize"])
 }
 /// The method names the rule takes as read-only without configuration; `read_methods` adds to them.
-fn builtin_read_methods() -> Vec<String> {
+pub(super) fn builtin_read_methods() -> Vec<String> {
     strings(&[
         "len",
         "is_empty",
@@ -274,7 +274,7 @@ impl<'a> Index<'a> {
 }
 
 /// The innermost function whose body holds `at`.
-fn enclosing(f: &ParsedFile, at: (u32, u32)) -> Option<&FnInfo> {
+pub(super) fn enclosing(f: &ParsedFile, at: (u32, u32)) -> Option<&FnInfo> {
     f.fns
         .iter()
         .filter(|g| g.body_span.is_some_and(|(a, b)| a <= at && at <= b))
@@ -291,7 +291,7 @@ fn item_key(func: Option<&FnInfo>) -> String {
 }
 
 /// A `&mut` reference type, written without spaces (`&mutT`, `&'amutT`).
-fn is_mut_ref(ty: &str) -> bool {
+pub(super) fn is_mut_ref(ty: &str) -> bool {
     // With spaces gone a lifetime runs into `mut` (`&'amutT`): the lifetime is the identifier before the first `mut`.
     ty.strip_prefix("&'").map_or_else(
         || ty.starts_with("&mut"),
