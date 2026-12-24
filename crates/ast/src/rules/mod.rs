@@ -9,6 +9,7 @@ pub mod attributes;
 pub mod capability_hygiene;
 pub mod crate_classes;
 pub mod crate_hygiene;
+pub mod data_only_crates;
 pub mod declared_premises;
 pub mod declared_reads;
 pub mod doc_link_targets;
@@ -74,7 +75,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 55] = [
+    let all: [BuiltIn; 56] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -229,6 +230,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             crate_classes::ID,
             crate_classes::SUMMARY,
             crate_classes::factory,
+            &[],
+        ),
+        (
+            data_only_crates::ID,
+            data_only_crates::SUMMARY,
+            data_only_crates::factory,
             &[],
         ),
         (

@@ -686,6 +686,12 @@ impl<'a> WorkspaceCtx<'a> {
             .map(move |&i| &ws.files[i])
     }
 
+    /// Every file of one crate, in this instance's scope or not.
+    pub fn crate_files_all(&self, c: &'a CrateInfo) -> impl Iterator<Item = &'a ParsedFile> + 'a {
+        let ws = self.ws;
+        c.files.iter().map(move |&i| &ws.files[i])
+    }
+
     /// Read a workspace-relative non-source file.
     #[must_use]
     pub fn read(&self, rel: &str) -> Option<String> {
