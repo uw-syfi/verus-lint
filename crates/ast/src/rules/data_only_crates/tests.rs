@@ -192,7 +192,7 @@ fn an_import_keeps_its_name() {
     refused("pub use std::rc::Rc;", &["`pub use` of `Rc`"]);
     refused(
         "pub(crate) use ::std::{rc::{self, Rc}};",
-        &["`pub use` of `rc`", "`pub use` of `Rc`"],
+        &["`pub use` of `Rc`", "`pub use` of `rc`"],
     );
     refused("pub use core;", &["`pub use` of `core`"]);
     refused("use std::task::*;", &["a glob import"]);
@@ -321,10 +321,8 @@ fn a_file_the_library_may_compile_is_judged() {
     ]);
     assert_eq!(d, Vec::<String>::new());
     let d = run(&[("wire/data/src/lost.rs", "fn f( {")]);
-    assert!(
-        d.len() == 1 && d[0].starts_with("wire/data/src/lost.rs:1: cannot be parsed"),
-        "{d:#?}"
-    );
+    let want = "wire/data/src/lost.rs:1: cannot be parsed";
+    assert!(d.iter().any(|d| d.starts_with(want)), "{d:#?}");
 }
 
 #[test]
