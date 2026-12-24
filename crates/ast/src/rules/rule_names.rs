@@ -756,8 +756,10 @@ mod tests {
     fn every_declared_key_is_a_parameter_of_its_rule() {
         let r = RuleRegistry::with_builtins();
         for (id, _) in r.list() {
-            let file = format!("{}/src/rules/{id}.rs", env!("CARGO_MANIFEST_DIR"));
-            let src = std::fs::read_to_string(&file).unwrap();
+            let dir = format!("{}/src/rules/{id}", env!("CARGO_MANIFEST_DIR"));
+            let src = std::fs::read_to_string(format!("{dir}.rs"))
+                .or_else(|_| std::fs::read_to_string(format!("{dir}/mod.rs")))
+                .unwrap();
             for n in r
                 .names(id)
                 .expect("every built-in rule says which parameters hold names")

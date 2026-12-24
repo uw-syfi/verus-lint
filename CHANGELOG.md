@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.78
+## 0.8.79
 
 - New rule `rule_names`: every name another enabled instance uses resolves in the workspace, read the way that
   instance's rule reads it (a type of `tracked_types`, a constructor's `function`, the identifiers of a token pattern,
@@ -17,6 +17,15 @@
   `pub` struct with ghost state that is not `pub` is named in `tracked_types` or `exempt`.
 - `forbid_path_in_external_body_ensures`: also judges `axiom fn` and `assume_specification`. Parser:
   `AssumeSpecInfo::ensures`.
+
+## 0.8.78
+
+- New rule `unchecked_requires`: a call of a verified function with a `requires` from code Verus does not check (plain
+  Rust, an `external_body` or `external` function, `cfg(not(verus_keep_ghost))` code, a crate Verus does not compile) is
+  a finding with the callee and its clause; so is such a function named as a value. Paths are followed through imports,
+  renames, globs, re-exports and crates, receivers by the types that are written. A call that cannot be settled is a
+  finding that lists the functions it may be, and a last finding counts them. `requires true` and a type's own type
+  invariant count for nothing. `callers = "verified"` judges only the crates Verus compiles.
 
 ## 0.8.77
 
