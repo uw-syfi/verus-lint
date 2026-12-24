@@ -22,6 +22,7 @@
 
 use crate::diag::Diagnostic;
 use crate::ledger::{Ledger, backticked};
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::{WorkspaceCtx, globset};
@@ -35,6 +36,12 @@ pub const ID: &str = "restricted_constructors";
 /// One-line summary.
 pub const SUMMARY: &str =
     "capability constructors called only from allowlisted files; no renames that hide them";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    NameParam::new("constructors[].name", NameKind::Fn),
+    NameParam::new("constructors[].type", NameKind::Type),
+    NameParam::new("constructors[].function", NameKind::Fn),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

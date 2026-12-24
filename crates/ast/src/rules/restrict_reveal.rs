@@ -13,6 +13,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam};
 use crate::parse::ParsedFile;
 use crate::registry::{AstRule, params};
 use crate::workspace::{WorkspaceCtx, globset};
@@ -25,6 +26,8 @@ use std::collections::BTreeMap;
 pub const ID: &str = "restrict_reveal";
 /// One-line summary.
 pub const SUMMARY: &str = "configured symbols are revealed only in their allowed files";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[NameParam::new("symbols{}", NameKind::Item)];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

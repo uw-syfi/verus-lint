@@ -165,6 +165,8 @@ pub struct AssumeSpecInfo {
     pub output_tree: Option<TypeTree>,
     /// The return value is declared `tracked`.
     pub output_tracked: bool,
+    /// The tokens of the `ensures` clause (empty without one).
+    pub ensures: Vec<Tok>,
     /// Line of the `assume_specification` keyword.
     pub line: u32,
     /// Column.
@@ -518,6 +520,10 @@ pub struct TypeDef {
 
 /// One field of a struct, named (`pub a: u64`) or positional (`pub u64` in a tuple struct).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one field"
+)]
 pub struct StructField {
     /// The name; `None` for a positional field.
     pub name: Option<String>,
@@ -533,6 +539,8 @@ pub struct StructField {
     /// A ghost field: declared `ghost` or `tracked`, or of type `Ghost<..>` or `Tracked<..>` (by the last segment of
     /// its path).
     pub ghost: bool,
+    /// Declared `tracked`: it holds its type's authority as `Tracked<..>` does.
+    pub tracked: bool,
     /// Line of the name, or of the type for a positional field.
     pub line: u32,
     /// Column.
@@ -2247,6 +2255,7 @@ fn struct_fields(fields: &verus_syn::Fields) -> Vec<StructField> {
                 public: is_pub(&f.vis),
                 restricted: matches!(f.vis, verus_syn::Visibility::Restricted(_)),
                 ghost: ghost_field(f),
+                tracked: matches!(f.mode, verus_syn::DataMode::Tracked(_)),
                 line,
                 col,
             }
@@ -3334,6 +3343,7 @@ impl<'ast> Visit<'ast> for Collector {
             type_params: fn_type_params(&i.generics),
             output_tree,
             output_tracked,
+            ensures: clause_tokens(i.ensures.as_ref().map(|e| &e.exprs)),
             line,
             col,
         });

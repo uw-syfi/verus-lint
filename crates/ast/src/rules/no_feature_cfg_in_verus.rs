@@ -45,6 +45,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, params};
 use crate::rules::forbid_type_pattern::name_matches;
@@ -58,6 +59,11 @@ pub const ID: &str = "no_feature_cfg_in_verus";
 /// One-line summary.
 pub const SUMMARY: &str = "no `cfg`, `cfg_attr` or `cfg!` inside or around verified code names a cargo feature outside \
                            its allow list, or a default feature by its absence";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    NameParam::new("allow_features", NameKind::Feature),
+    NameParam::new("outer_allow_features", NameKind::Feature),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

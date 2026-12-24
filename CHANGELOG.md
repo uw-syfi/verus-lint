@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.79
+
+- New rule `rule_names`: every name another enabled instance uses resolves in the workspace, read the way that
+  instance's rule reads it (a type of `tracked_types`, a constructor's `function`, the identifiers of a token pattern,
+  a feature glob, an instance id, the code its `help` and `reason` name). A dead name is a finding at its line of the
+  config, with the number of live names of its key; when none is live, the message says that the rule guards nothing.
+- Every instance may set `absent`: names it uses that no item may define. `rule_names` refuses an entry once something
+  defines it, or when the instance does not use it.
+- Each built-in rule says which of its parameters hold names (`pub const NAMES`). A project rule says so with
+  `RuleRegistry::register_with_names`; `rule_names` refuses an instance of a rule that never did.
+- `capability_hygiene`: a type in `tracked_types` is itself a capability (a struct or an enum: no `pub` field, no
+  `Copy`, `Clone` or `Default`); before, only a struct that holds one was. A field declared `tracked p: P` counts as
+  `Tracked<P>` does (parser: `StructField::tracked`). `open_carriers = true` (default false) allows `pub` fields on a
+  struct that only carries a listed type and has no type invariant. `ghost_state_listed` globs files in which each
+  `pub` struct with ghost state that is not `pub` is named in `tracked_types` or `exempt`.
+- `forbid_path_in_external_body_ensures`: also judges `axiom fn` and `assume_specification`. Parser:
+  `AssumeSpecInfo::ensures`.
+
 ## 0.8.78
 
 - New rule `unchecked_requires`: a call of a verified function with a `requires` from code Verus does not check (plain

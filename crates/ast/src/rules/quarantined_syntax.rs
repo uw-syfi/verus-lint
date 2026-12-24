@@ -28,6 +28,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
@@ -43,6 +44,13 @@ pub const ID: &str = "quarantined_syntax";
 /// One-line summary.
 pub const SUMMARY: &str =
     "confine configured constructs and spec-signature types to allowlisted layers";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    NameParam::new("patterns", NameKind::Words),
+    NameParam::new("spec_signature_types", NameKind::Words),
+    NameParam::new("variants[].type", NameKind::Type),
+    NameParam::new("variants[].variant", NameKind::Item),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

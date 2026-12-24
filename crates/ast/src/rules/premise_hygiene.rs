@@ -26,6 +26,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -37,6 +38,14 @@ use serde::Deserialize;
 pub const ID: &str = "premise_hygiene";
 /// One-line summary.
 pub const SUMMARY: &str = "an instance premise constrains every parameter its conclusion reads; no new facts conjunct in the bundle";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    NameParam::new("names", NameKind::Fn),
+    NameParam::new("record_types", NameKind::Type),
+    NameParam::new("bundle.fn", NameKind::Fn),
+    NameParam::new("bundle.forbid", NameKind::Fn),
+    NameParam::new("bundle.allow", NameKind::Fn),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

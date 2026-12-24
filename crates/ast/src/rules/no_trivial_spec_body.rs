@@ -30,6 +30,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam};
 use crate::parse::{ClosureBody, ParsedFile};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, params};
@@ -42,6 +43,11 @@ pub const ID: &str = "no_trivial_spec_body";
 /// One-line summary.
 pub const SUMMARY: &str =
     "no placeholder definitions: identity or constant closures, configured stub expressions";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    NameParam::new("impl_types", NameKind::Type),
+    NameParam::new("forbid_exprs", NameKind::Words),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

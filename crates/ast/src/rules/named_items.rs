@@ -33,6 +33,7 @@
 
 use crate::diag::Diagnostic;
 use crate::ledger::backticked;
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnInfo, FnMode, ParsedFile};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
@@ -46,6 +47,8 @@ pub const ID: &str = "named_items";
 /// One-line summary.
 pub const SUMMARY: &str =
     "every uninterpreted or named-premise function is named by exactly one registry entry";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[NameParam::new("names", NameKind::Fn)];
 
 const fn yes() -> bool {
     true

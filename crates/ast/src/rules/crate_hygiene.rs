@@ -51,6 +51,7 @@
 //! the flag only negatively and does not count.
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam};
 use crate::parse::{FnMode, ParsedFile, TokKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::{CrateInfo, WorkspaceCtx};
@@ -61,6 +62,13 @@ use serde::Deserialize;
 pub const ID: &str = "crate_hygiene";
 /// One-line summary.
 pub const SUMMARY: &str = "crate and file size caps, forbidden macros/identifiers/crate names, constant wf, gated test modules";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[
+    NameParam::new("forbid_identifiers.pattern", NameKind::Alternatives),
+    NameParam::new("forbid_identifiers.help", NameKind::Prose),
+    NameParam::new("forbid_item_names.help", NameKind::Prose),
+    NameParam::new("const_true_predicates", NameKind::Fn),
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

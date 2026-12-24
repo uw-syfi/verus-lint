@@ -2,6 +2,7 @@
 
 use crate::config::Level;
 use crate::diag::Diagnostic;
+use crate::names::NameParam;
 use crate::parse::ParsedFile;
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
@@ -57,10 +58,18 @@ pub trait AstRule: Send + Sync {
 /// not own). Unknown or malformed parameters are errors.
 pub type Factory = fn(&toml::Table) -> Result<Box<dyn AstRule>>;
 
+/// One registered rule.
+#[derive(Clone, Copy)]
+struct Registered {
+    factory: Factory,
+    summary: &'static str,
+    names: Option<&'static [NameParam]>,
+}
+
 /// Rules by id: the built-ins, plus any a project registers.
 #[derive(Clone, Default)]
 pub struct RuleRegistry {
-    kinds: BTreeMap<&'static str, (Factory, &'static str)>,
+    kinds: BTreeMap<&'static str, Registered>,
 }
 
 impl RuleRegistry {
@@ -79,26 +88,59 @@ impl RuleRegistry {
     }
 
     /// Register a rule under `id` with a one-line summary. A later registration of the same id
-    /// replaces the earlier one.
+    /// replaces the earlier one. The `rule_names` rule refuses an instance of a rule registered this way, since it
+    /// cannot know which of its names to resolve: use [`Self::register_with_names`].
     pub fn register(
         &mut self,
         id: &'static str,
         summary: &'static str,
         factory: Factory,
     ) -> &mut Self {
-        self.kinds.insert(id, (factory, summary));
+        self.kinds.insert(
+            id,
+            Registered {
+                factory,
+                summary,
+                names: None,
+            },
+        );
         self
+    }
+
+    /// [`Self::register`], saying which of the rule's parameters hold names of the workspace (none: `&[]`).
+    pub fn register_with_names(
+        &mut self,
+        id: &'static str,
+        summary: &'static str,
+        factory: Factory,
+        names: &'static [NameParam],
+    ) -> &mut Self {
+        self.kinds.insert(
+            id,
+            Registered {
+                factory,
+                summary,
+                names: Some(names),
+            },
+        );
+        self
+    }
+
+    /// Which parameters of rule `id` hold names; `None` when it is unknown or never said.
+    #[must_use]
+    pub fn names(&self, id: &str) -> Option<&'static [NameParam]> {
+        self.kinds.get(id).and_then(|r| r.names)
     }
 
     /// The factory for `id`.
     #[must_use]
     pub fn get(&self, id: &str) -> Option<Factory> {
-        self.kinds.get(id).map(|(f, _)| *f)
+        self.kinds.get(id).map(|r| r.factory)
     }
 
     /// `(id, summary)` of every registered rule.
     pub fn list(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
-        self.kinds.iter().map(|(k, (_, s))| (*k, *s))
+        self.kinds.iter().map(|(k, r)| (*k, r.summary))
     }
 }
 

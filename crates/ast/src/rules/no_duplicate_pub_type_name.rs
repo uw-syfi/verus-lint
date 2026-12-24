@@ -21,6 +21,7 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::names::{NameKind, NameParam};
 use crate::parse::ItemKind;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::{WorkspaceCtx, globset};
@@ -33,6 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const ID: &str = "no_duplicate_pub_type_name";
 /// One-line summary.
 pub const SUMMARY: &str = "a public type name is defined in one crate only";
+/// The parameters that hold names of the workspace.
+pub const NAMES: &[NameParam] = &[NameParam::new("allow", NameKind::Type)];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
