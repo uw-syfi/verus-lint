@@ -261,6 +261,55 @@ fn each_forbidden_pair_is_refused_in_every_form() {
 }
 
 #[test]
+fn a_file_of_another_crate_mounted_by_path_is_an_edge() {
+    let mount = |to: &str| format!("#[path = \"../../{to}/src/raw.rs\"]\nmod raw;\n");
+    let with = |file: &str, text: String| {
+        let mut files = tree(&[]);
+        for d in ["core", "tcb/ffi", "server"] {
+            files.push((format!("{d}/src/raw.rs"), "pub mod b {}\n".into()));
+        }
+        files.push((file.into(), text));
+        judge(TIERS, &files)
+    };
+    for (to, says) in [("tcb/ffi", "a trusted crate"), ("server", "a shell")] {
+        one(
+            &with("engine/src/m.rs", mount(to)),
+            &[
+                "engine/Cargo.toml",
+                &format!("uses `{to}`, {says} (`#[path]` at engine/src/m.rs:2)"),
+            ],
+        );
+        let some = format!("#[cfg_attr(unix, path = \"../../{to}/src/raw.rs\")]\nmod raw;\n");
+        one(
+            &with("engine/src/m.rs", some),
+            &[&format!("uses `{to}`, {says}")],
+        );
+        // The path may stand on a module around it.
+        let around = format!("#[path = \"../../{to}/src\"]\nmod m {{ mod raw; }}\n");
+        one(
+            &with("engine/src/lib.rs", around),
+            &[&format!("uses `{to}`, {says}")],
+        );
+        // For tests only, in each way to say so.
+        let test = format!("#[cfg(test)]\n{}", mount(to));
+        for (file, text) in [
+            ("engine/src/m.rs", test),
+            ("engine/tests/t.rs", mount(to)),
+            (
+                "engine/src/m.rs",
+                format!("#[cfg(test)]\nmod t {{\n{}}}\n", mount(to)),
+            ),
+        ] {
+            assert_eq!(with(file, text), Vec::<String>::new(), "{file}");
+        }
+    }
+    // A verified crate's file, and one of its own.
+    assert_eq!(with("engine/src/m.rs", mount("core")), Vec::<String>::new());
+    let own = "#[path = \"lib.rs\"]\nmod raw;\n";
+    assert_eq!(with("engine/src/m.rs", own.into()), Vec::<String>::new());
+}
+
+#[test]
 fn two_tables_with_one_edge_are_one_finding() {
     let more = "key.workspace = true\n[build-dependencies]\nkey.workspace = true\n";
     one(

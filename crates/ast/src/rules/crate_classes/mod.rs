@@ -18,7 +18,8 @@
 //! `tests` do not narrow it, so no crate is left out unsaid.
 //!
 //! With a `tiers` table the rule also judges what each crate uses, by its normal and build dependencies (every spelling
-//! Cargo reads: renamed, `workspace = true`, `[target.*]`, optional). Test dependencies are not judged.
+//! Cargo reads: renamed, `workspace = true`, `[target.*]`, optional). A file of another crate that `#[path]` compiles into
+//! it is such a use too. Test dependencies are not judged.
 //!
 //! | A crate that is | may use |
 //! | --- | --- |

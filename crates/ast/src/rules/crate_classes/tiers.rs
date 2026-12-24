@@ -2,6 +2,7 @@
 
 use crate::diag::Diagnostic;
 use crate::manifest::{Source, dependencies, read, under};
+use crate::modules::Place;
 use crate::parse::FnMode;
 use crate::pattern::Pattern;
 use crate::rules::data_only_crates;
@@ -126,6 +127,8 @@ struct Run<'a> {
     ctx: &'a WorkspaceCtx<'a>,
     class: &'a dyn Fn(&CrateInfo) -> Option<&'static str>,
     data: GlobSet,
+    /// Files that only a test build compiles.
+    tests: BTreeSet<&'a str>,
     /// Each breach with its message, in the order found.
     breaches: Vec<(Breach, String)>,
     /// Entries of `ground` a crate uses.
@@ -174,6 +177,7 @@ impl Tiers {
             ctx,
             class,
             data,
+            tests: ctx.ws.cfg_test_module_files(),
             breaches: Vec::new(),
             ground: BTreeSet::new(),
             picks: BTreeSet::new(),
@@ -247,24 +251,10 @@ impl<'a> Run<'a> {
         let mut found: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
         for d in dependencies(c, &doc, &root).into_iter().filter(|d| !d.dev) {
             let (uses, what) = match &d.source {
-                Source::Path(p) => {
-                    let to = ctx.crates().iter().find(|c| c.dir == *p);
-                    let to_tier = to.map(|to| self.tier(to));
-                    if to_tier == Some(Some(Tier::Ground)) {
-                        self.ground
-                            .extend(self.t.ground.iter().find(|g| *g == p).map(String::as_str));
-                    }
-                    if matches!(to_tier, Some(Some(Tier::Trusted | Tier::Assembly))) {
-                        self.picks.insert(&c.dir);
-                    }
-                    let what = match to_tier {
-                        Some(Some(to)) if tier.may_use(to) => continue,
-                        Some(Some(to)) => to.word(),
-                        Some(None) => "a crate with no single class",
-                        None => "a directory that is no crate of the workspace",
-                    };
-                    (p.clone(), what)
-                }
+                Source::Path(p) => match self.used(c, tier, p) {
+                    Some(what) => (p.clone(), what),
+                    None => continue,
+                },
                 Source::Outside => {
                     if let Some(g) = self.t.ground.iter().find(|g| **g == d.package) {
                         self.ground.insert(g);
@@ -297,6 +287,14 @@ impl<'a> Run<'a> {
                 .or_insert_with(|| (what.to_string(), vec![]));
             places.push(at);
         }
+        for (dir, at) in self.mounted(c) {
+            if let Some(what) = self.used(c, tier, &dir) {
+                let (_, places) = found
+                    .entry(dir)
+                    .or_insert_with(|| (what.to_string(), vec![]));
+                places.push(at);
+            }
+        }
         for (uses, (what, places)) in found {
             let m = format!(
                 "{file}: `{}` is {} and uses `{uses}`, {what} ({})",
@@ -306,6 +304,55 @@ impl<'a> Run<'a> {
             );
             self.breaches.push((Breach::Edge(c.dir.clone(), uses), m));
         }
+    }
+
+    /// `c` uses the crate at `dir`: what that is, when it may not.
+    fn used(&mut self, c: &'a CrateInfo, tier: Tier, dir: &str) -> Option<&'static str> {
+        let Some(to) = self.ctx.crates().iter().find(|c| c.dir == dir) else {
+            return Some("a directory that is no crate of the workspace");
+        };
+        let Some(to) = self.tier(to) else {
+            return Some("a crate with no single class");
+        };
+        match to {
+            Tier::Ground => {
+                let entry = self.t.ground.iter().find(|g| *g == dir);
+                self.ground.extend(entry.map(String::as_str));
+            }
+            Tier::Trusted | Tier::Assembly => {
+                self.picks.insert(&c.dir);
+            }
+            _ => {}
+        }
+        (!tier.may_use(to)).then(|| to.word())
+    }
+
+    /// The crates whose files `c` compiles as its own by `#[path]`, outside test code, each with the place: that needs no
+    /// line in the manifest.
+    fn mounted(&self, c: &CrateInfo) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let files = self.ctx.crate_files_all(c);
+        for f in files.filter(|f| !f.is_test_file && !self.tests.contains(f.path.as_str())) {
+            for m in f.mods.iter().filter(|m| m.external && !m.cfg_test) {
+                if f.is_test_line(m.line) {
+                    continue;
+                }
+                for file in Place::by_name(&f.path).candidates(m).unwrap_or_default() {
+                    let holds = |c: &&CrateInfo| {
+                        let rest = file.path.strip_prefix(&c.dir);
+                        c.dir.is_empty() || rest.is_some_and(|r| r.starts_with('/'))
+                    };
+                    let home = self.ctx.crates().iter().filter(holds);
+                    if let Some(home) = home.max_by_key(|c| c.dir.len())
+                        && home.dir != c.dir
+                    {
+                        let at = format!("`#[path]` at {}:{}", f.path, m.line);
+                        out.push((home.dir.clone(), at));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Every trusted word in any file of `c`, tests included.
