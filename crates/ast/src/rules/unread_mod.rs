@@ -10,16 +10,18 @@
 //! * a `mod` whose file was read and does not parse, or could not be read: rules see at most its tokens;
 //! * a `mod` with no file: what a later step writes there is not read either;
 //! * a `mod` that a macro writes, or whose `path` attribute the lint cannot settle: its file is not known;
-//! * a root file of a crate that was not read.
+//! * a root file of a crate that was not read;
+//! * an `include!`, which brings in a file's code the same way, and an import that renames it. An entry of `includes`
+//!   lets one `include!` of the file it names pass (repeat it for a second); one that lets none pass is a finding.
 //!
-//! It takes no parameters and names no crate, so a new crate is judged like the rest. A file that no `mod` and no
-//! manifest reaches is judged too, by its name. Set `tests = true`: a test file is compiled as well. `include!` is
-//! not followed.
+//! It names no crate, so a new crate is judged like the rest. A file that no `mod` and no
+//! manifest reaches is judged too, by its name. Set `tests = true`: a test file is compiled as well.
 //!
 //! ```toml
 //! [ast.rules.unread-mod]
 //! kind = "unread_mod"
 //! tests = true
+//! includes = ["server/src/table.rs"]   # its table is written by the build script
 //! ```
 
 use crate::diag::Diagnostic;
@@ -42,6 +44,8 @@ const HELP: &str =
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
+    #[serde(default)]
+    includes: Vec<String>,
     help: Option<String>,
 }
 
@@ -104,6 +108,22 @@ fn roots(ctx: &WorkspaceCtx<'_>, c: &CrateInfo) -> Vec<(String, String)> {
             .filter(|p| ctx.ws.is_file(p))
             .map(|p| (p, "by its place a crate root".into())),
     );
+    out
+}
+
+/// Each `include` of `f` that is a macro call or an import (line, column); a method or a field of that name is neither.
+fn includes(f: &ParsedFile) -> Vec<(u32, u32)> {
+    let imported = f.use_paths.iter().filter(|u| {
+        let path = u.path.trim_start_matches("::");
+        matches!(path, "std::include" | "core::include")
+    });
+    let called = f
+        .tokens
+        .windows(2)
+        .filter(|w| w[0].is_ident("include") && w[1].is_punct("!"));
+    let mut out: Vec<_> = imported.map(|u| (u.line, u.col)).collect();
+    out.extend(called.map(|w| (w[0].line, w[0].col)));
+    out.sort_unstable();
     out
 }
 
@@ -212,6 +232,11 @@ impl AstRule for Rule {
             let what = "`mod` inside a macro: its file is known only once the macro is expanded";
             Diagnostic::at(&f.path, line, col, what).help(help)
         }));
+        let free = self.p.includes.iter().filter(|p| **p == f.path).count();
+        out.extend(includes(f).into_iter().skip(free).map(|(line, col)| {
+            let what = "`include!` brings in code that no rule reads";
+            Diagnostic::at(&f.path, line, col, what).help(help)
+        }));
     }
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
@@ -275,6 +300,18 @@ impl AstRule for Rule {
                 w.follow(i, Place::by_name(&files[i].path));
             }
         }
+        let unused = self.p.includes.iter().filter(|p| {
+            let used = ctx
+                .files()
+                .find(|f| f.path == **p)
+                .map_or(0, |f| includes(f).len());
+            used < self.p.includes.iter().filter(|q| q == p).count()
+        });
+        out.extend(unused.map(|p| {
+            Diagnostic::workspace(format!(
+                "`includes` entry `{p}` lets no `include!` pass: delete it"
+            ))
+        }));
         let help = self.p.help.as_deref().unwrap_or(HELP);
         for d in &mut out[start..] {
             d.help = Some(help.to_string());

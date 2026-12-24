@@ -19,6 +19,7 @@ reason = "nowhere"
 [ast.rules.unread-mod]
 kind = "unread_mod"
 tests = true
+includes = []
 "#;
 /// What each hidden file holds: `markers` refuses it wherever it is read.
 const TRUSTED: &str = "#[verifier::external_body]\npub fn f() {}\n";
@@ -52,8 +53,13 @@ fn workspace(files: &[(&str, &str)], links: &[(&str, &str)]) -> tempfile::TempDi
 
 /// The findings as `rule file:line message`.
 fn findings(files: &[(&str, &str)], links: &[(&str, &str)]) -> Vec<String> {
+    findings_with(CFG, files, links)
+}
+
+/// [`findings`] under the configuration `cfg`.
+fn findings_with(cfg: &str, files: &[(&str, &str)], links: &[(&str, &str)]) -> Vec<String> {
     let t = workspace(files, links);
-    let cfg = AstConfig::from_toml(CFG).unwrap();
+    let cfg = AstConfig::from_toml(cfg).unwrap();
     let ws = Workspace::load(&t.path().join("ws"), &cfg.test_files, &cfg.skip_dirs).unwrap();
     let out = run(
         &ws,
@@ -443,4 +449,32 @@ fn a_root_file_and_a_module_file_look_in_different_places() {
         &[],
         "a/tests/t.rs:1 `mod x`: no file at `a/tests/x.rs` or `a/tests/x/mod.rs`",
     );
+}
+
+#[test]
+fn an_include_is_refused_but_for_one_in_each_file_listed() {
+    let includes =
+        |line: u32| format!("a/src/lib.rs:{line} `include!` brings in code that no rule reads");
+    for src in [
+        "include!(\"x.inc\");",
+        "pub const T: u8 = std::include!(concat!(env!(\"OUT_DIR\"), \"/t.rs\"));",
+        "macro_rules! m { () => { include!(\"x.inc\"); } }",
+        "use std::include as bring;",
+        "verus! { include!(\"x.inc\"); }",
+    ] {
+        refused(
+            &[("a/src/lib.rs", src), ("a/src/x.inc", TRUSTED)],
+            &[],
+            &includes(1),
+        );
+    }
+    let listed = CFG.replace("includes = []", "includes = [\"a/src/lib.rs\"]");
+    let got = |src: &str| findings_with(&listed, &[("a/src/lib.rs", src)], &[]);
+    assert_eq!(got("include!(\"x.inc\");"), [""; 0]);
+    assert_eq!(
+        got("include!(\"x.inc\");\ninclude!(\"y.inc\");"),
+        [format!("unread-mod {}", includes(2))]
+    );
+    let unused = "unread-mod :0 `includes` entry `a/src/lib.rs` lets no `include!` pass: delete it";
+    assert_eq!(got("const T: &str = include_str!(\"x.inc\");"), [unused]);
 }
