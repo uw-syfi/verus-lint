@@ -1539,7 +1539,8 @@ mod tests {
             assert!(m.iter().any(|x| x.contains("is built in `a`")), "{m:#?}");
         }
         // Without the option no such struct is judged.
-        assert!(run_with("", &[(FILE, GUARDED), (OTHER, twice)]).is_empty());
+        let m = run_with("", &[(FILE, GUARDED), (OTHER, twice)]);
+        assert!(m.is_empty(), "{m:?}");
         // No `allow` entry covers the name: neither one for the function nor one for code outside a function.
         let cfg = format!(
             "guarded_fields = true\nallow = [{{ file = \"{OTHER}\", item = \"a\", count = 1 }}, \
