@@ -992,6 +992,17 @@ struct FnFront {
     controls: BTreeSet<String>,
 }
 
+/// What the impl around a function implements.
+#[derive(Default, Clone, Copy)]
+enum ImplOf<'a> {
+    /// No trait, or there is no impl.
+    #[default]
+    Nothing,
+    Trait(&'a str),
+    /// A trait the macro is given.
+    Given,
+}
+
 /// A function written in a `macro_rules!` body.
 #[derive(Default)]
 struct MacroFn<'a> {
@@ -999,8 +1010,7 @@ struct MacroFn<'a> {
     name: Option<&'a str>,
     /// An entry point by its own attributes or modifiers, or `main`.
     entry: bool,
-    /// The trait its impl implements; `Some(None)` when the macro is given it.
-    of_trait: Option<Option<&'a str>>,
+    of: ImplOf<'a>,
     /// Test or planted code: it runs nothing.
     skip: bool,
     mentions: HashSet<Mention<'a>>,
@@ -1028,6 +1038,8 @@ struct MacroFnSpan<'a> {
 struct Pre<'a> {
     /// Names of the `macro_rules!` macros (rule `planted_controls_reached`).
     macros: HashSet<&'a str>,
+    /// Names of the functions written in their bodies.
+    macro_fns: HashSet<&'a str>,
     /// Names of exec functions and of re-export renames: the only names worth recording.
     known: HashSet<&'a str>,
     /// Per file path: its module names (its file's, `#[path]` names, its crate's at a crate root).
@@ -1192,9 +1204,8 @@ fn macro_fn_end(toks: &[Tok], from: usize) -> Option<usize> {
     None
 }
 
-/// The trait that the impl whose `{` is at `open` implements, `impl` at `from`: `None` for an inherent impl,
-/// `Some(None)` for a trait the macro is given.
-fn impl_of(toks: &[Tok], from: usize, open: usize) -> Option<Option<&str>> {
+/// What the impl whose `{` is at `open` implements, `impl` at `from`.
+fn impl_of(toks: &[Tok], from: usize, open: usize) -> ImplOf<'_> {
     let mut depth = 0usize;
     let mut last: Option<usize> = None;
     for k in from + 1..open {
@@ -1207,16 +1218,15 @@ fn impl_of(toks: &[Tok], from: usize, open: usize) -> Option<Option<&str>> {
             _ if depth > 0 => {}
             // `for<'a>` is a bound, not the end of the trait.
             _ if t.is_ident("for") && !toks.get(k + 1).is_some_and(|n| n.is_punct("<")) => {
-                return Some(
-                    last.filter(|&l| l == 0 || !toks[l - 1].is_punct("$"))
-                        .map(|l| ident(&toks[l])),
-                );
+                return last
+                    .filter(|&l| !toks[l - 1].is_punct("$"))
+                    .map_or(ImplOf::Given, |l| ImplOf::Trait(ident(&toks[l])));
             }
             TokKind::Ident => last = Some(k),
             _ => {}
         }
     }
-    None
+    ImplOf::Nothing
 }
 
 /// The token ranges `(open, close)` of every `macro_rules!` body.
@@ -1591,7 +1601,7 @@ impl Rule {
         test_feature: &dyn Fn(&str) -> bool,
     ) -> Vec<MacroFnSpan<'a>> {
         let mut out: Vec<MacroFnSpan<'a>> = Vec::new();
-        let mut impls: Vec<(usize, usize, Option<Option<&'a str>>)> = Vec::new();
+        let mut impls: Vec<(usize, usize, ImplOf<'a>)> = Vec::new();
         let mut k = open + 1;
         while k < close {
             if toks[k].is_ident("impl")
@@ -1620,11 +1630,11 @@ impl Rule {
                     found: MacroFn {
                         name,
                         entry: front.entry || name == Some("main"),
-                        of_trait: impls
+                        of: impls
                             .iter()
                             .filter(|i| i.0 < k && last <= i.1)
                             .max_by_key(|i| i.0)
-                            .and_then(|i| i.2),
+                            .map_or(ImplOf::Nothing, |i| i.2),
                         skip: front.test || front.planted,
                         ..MacroFn::default()
                     },
@@ -2022,12 +2032,9 @@ impl Rule {
             found.retain(|m| fc.pre.known.contains(m.name()));
             // The macros it names: any mention, since a macro can be handed to another one.
             let mut macros: Vec<&'a str> = Vec::new();
-            if tok.kind == TokKind::Ident
-                && !fc.pre.macros.is_empty()
-                && !ghost[at]
-                && !in_pattern
-                && !(at >= 2 && toks[at - 1].is_punct("!") && toks[at - 2].is_ident("macro_rules"))
-            {
+            let defined =
+                at >= 2 && toks[at - 1].is_punct("!") && toks[at - 2].is_ident("macro_rules");
+            if tok.kind == TokKind::Ident && !(ghost[at] || in_pattern || defined) {
                 let name = ident(tok);
                 macros.extend(
                     std::iter::once(name)
@@ -2104,6 +2111,10 @@ impl Rule {
                             }
                             if out.is_empty() && glob {
                                 out.push(m);
+                            }
+                            // A macro used in this file may have defined it here.
+                            if out.is_empty() && fc.pre.macro_fns.contains(n) {
+                                out.push(Mention::InFile(file.path.as_str(), n));
                             }
                             out
                         }
@@ -2461,9 +2472,11 @@ impl<'g, 'a> Reach<'g, 'a> {
                         todo.extend(body.mentions.iter().map(|&m| Step::Mention(m, None)));
                         todo.extend(body.macros.iter().map(|&m| Step::Macro(m)));
                         for (f, func) in body.fns.iter().enumerate() {
-                            let outside = func
-                                .of_trait
-                                .is_some_and(|t| t.is_none_or(|t| !graph.traits.contains(t)));
+                            let outside = match func.of {
+                                ImplOf::Nothing => false,
+                                ImplOf::Trait(t) => !graph.traits.contains(t),
+                                ImplOf::Given => true,
+                            };
                             match func.name {
                                 Some(n) if !func.entry && !outside && !said.contains(n) => {
                                     waiting.entry(n).or_default().push((name, b, f));
@@ -2514,19 +2527,23 @@ impl Rule {
             }
         }
         let mut macros: HashSet<&'a str> = HashSet::new();
+        let mut macro_fns: HashSet<&'a str> = HashSet::new();
         if self.mode == Mode::Planted {
             for f in files {
                 let toks = &f.tokens;
                 for (open, close) in macro_bodies(toks) {
                     macros.insert(ident(&toks[open - 1]));
-                    // A function written there can have a name that no other function has.
-                    known.extend((open..close).filter_map(|k| {
-                        (toks[k].is_ident("fn") && toks[k + 1].kind == TokKind::Ident)
-                            .then(|| ident(&toks[k + 1]))
-                    }));
+                    macro_fns.extend(
+                        (open..close)
+                            .filter(|&k| {
+                                toks[k].is_ident("fn") && toks[k + 1].kind == TokKind::Ident
+                            })
+                            .map(|k| ident(&toks[k + 1])),
+                    );
                 }
             }
         }
+        known.extend(macro_fns.iter().copied());
         // Out-of-line modules a `cfg` on their `mod name;` keeps out of the shipped build.
         let test_features = &ctx.ws.test_features;
         let gate_of = |f: &ParsedFile, m: &crate::parse::ModDecl| {
@@ -2587,6 +2604,7 @@ impl Rule {
         }
         Pre {
             macros,
+            macro_fns,
             known,
             modules,
             reexport_renames,
