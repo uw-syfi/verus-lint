@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.86
+
+- New rule `paired_cfg`: a compiler cfg that selects planted code by its value (`coral_mut = "mut-x"`) is written only as
+  `all(feature = "mutant", coral_mut = "mut-x")`, in a predicate of `cfg`, `cfg_attr` or `cfg!`. Cargo does not see a cfg
+  set with `--cfg`, so alone it must select nothing.
+- `planted_controls_reached`: `cfg_key = "<cfg>"` reads `<cfg> = ".."` as a planted control named by its value, off in
+  shipped and in test builds. `features` may then be empty. Without `cfg_key` nothing changes.
+- `ghost_cfg_allowlist`: `all(feature = "<f>", <name> = "..")` counts as the guard feature `<f>`.
+
 ## 0.8.84
 
 - New rule `closed_surface`: a facade crate shows only functions and closed types. A public item, and every `type` alias, is
