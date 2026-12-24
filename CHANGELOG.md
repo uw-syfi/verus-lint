@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.82
+## 0.8.84
 
 - New rule `closed_surface`: a facade crate shows only functions and closed types. Refused are a `pub trait`, a `pub enum`, a
   generic parameter on a `pub` item or an `impl`, `impl Trait` and `dyn` in an interface, a `pub` field, an impl or derive of a
