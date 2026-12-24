@@ -179,13 +179,20 @@ impl<'a> FileCtx<'a, '_> {
     fn told(&self, out: &mut Vec<Site<'a>>) {
         for p in self.f.expr_paths.iter().filter(|p| !p.in_pattern) {
             let named = |t: &crate::parse::TypeTree| self.idx.listed(t.ident.as_deref()?);
-            if let Some(t) = p.generic_args.iter().find_map(named) {
+            // The type before `::` stands among the written types too, `<T>::clone`: `made` judges that one.
+            let owner = p.path.rsplit("::").nth(1).and_then(|s| self.idx.listed(s));
+            if let Some(t) = p
+                .generic_args
+                .iter()
+                .find_map(named)
+                .filter(|t| owner != Some(*t))
+            {
                 let call = p.path.rsplit("::").next().unwrap_or(&p.path);
                 out.push((
                     p.line,
                     p.col,
                     t,
-                    format!("is made by `{call}`, which its turbofish tells to"),
+                    format!("is made by `{call}`, whose turbofish names it"),
                 ));
             }
             if p.path != "Default::default" && p.path != "default" {
@@ -542,7 +549,8 @@ mod tests {
         // A default of another type beside one that is only named, and a list whose elements are listed.
         let other = "fn f(p: &Plan) { let n: Need = Default::default(); let v: Vec<u8> = Default::default(); }\n\
                      fn g(p: &Plan) -> Vec<&Step> { p.steps.iter().collect::<Vec<&Step>>() }\n\
-                     fn h(p: &Plan) -> Plan { Plan::clone(p) }";
+                     fn h(p: &Plan) -> Plan { Plan::clone(p) }\n\
+                     fn i(p: &Plan) -> Plan { <Plan>::clone(p) }";
         assert_eq!(found(CFG, other), []);
     }
 
