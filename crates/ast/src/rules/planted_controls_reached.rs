@@ -3730,22 +3730,45 @@ mod tests {
         // Refused in a lemma: the exec function that the edit weakens is still the guarded one.
         let d = files(&entry("PF-boot.mut-rows", "lemma_rows", "", change, "true"));
         assert!(
-            d.len() == 1 && d[0].contains("::check_rows: exec function guarded by planted control `PF-boot.mut-rows`"),
+            d.len() == 1
+                && d[0].contains(
+                    "::check_rows: exec function guarded by planted control `PF-boot.mut-rows`"
+                ),
             "{d:#?}"
         );
         // The same for one that the compiler refuses.
         let forge = "fn = \"forged\"\nreplace = \"u > 1\"\n";
-        let d = files(&entry("PF-boot.mut-forge", "forged", "by = \"compiler\"\n", forge, "Token"));
+        let d = files(&entry(
+            "PF-boot.mut-forge",
+            "forged",
+            "by = \"compiler\"\n",
+            forge,
+            "Token",
+        ));
         assert!(d.len() == 1 && d[0].contains("::forged: "), "{d:#?}");
         // The planted function is the site itself: nothing of the clean file is guarded, and no site is missing.
         let own = "after = \"lemma_rows\"\n";
-        let d = files(&entry("PF-boot.mut-own", "control_own", "", own, "proof fn control_own() { assert(false); }"));
+        let d = files(&entry(
+            "PF-boot.mut-own",
+            "control_own",
+            "",
+            own,
+            "proof fn control_own() { assert(false); }",
+        ));
         assert_eq!(d, Vec::<String>::new());
         // An edit of a function that is gone, and a site that neither text has.
         let gone = "fn = \"check_gone\"\nreplace = \"u\"\n";
-        let d = files(&entry("PF-boot.mut-gone", "nowhere", "", gone, "fn nowhere_else() {}"));
+        let d = files(&entry(
+            "PF-boot.mut-gone",
+            "nowhere",
+            "",
+            gone,
+            "fn nowhere_else() {}",
+        ));
         assert!(
-            d.len() == 2 && d.iter().all(|m| m.contains("of `PF-boot.mut-gone` names no function")),
+            d.len() == 2
+                && d.iter()
+                    .all(|m| m.contains("of `PF-boot.mut-gone` names no function")),
             "{d:#?}"
         );
     }
