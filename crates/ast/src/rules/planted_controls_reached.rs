@@ -37,55 +37,56 @@
 //! blocks, `assert`/`assume` statements, `let ghost`/`let tracked` with any pattern, and
 //! `Ghost(..)`/`Tracked(..)`.
 //!
-//! **Run.** A shipped exec function runs when it is an entry point or a mention in run code
-//! resolves to it. Entry points: a function named `main` or matching `roots` (globs), an `extern`
-//! function, one with an attribute naming `no_mangle`, `export_name`, `proc_macro`,
-//! `proc_macro_derive` or `proc_macro_attribute`, and a method of an impl of a trait the workspace
-//! does not define (the compiler or a dependency calls `drop`, `fmt`, `next` or `from` unnamed).
-//! Run code is the body, signature and own outer attributes of a function that runs, and code
-//! outside every function (a `const`, `static`, `macro_rules!` body, an attribute of a non-function
-//! item: any identifier there, not only calls; a `use` item and a `mod` name do not count). A
-//! mention is an identifier token, resolved by how it is written:
-//! * `f` alone (a call, or `f` passed as a value): the file's own free functions `f` and the
-//!   functions its `use` items import as `f` (resolved as `Q::f` by the import's path); with neither,
-//!   every free function `f` when the file has a glob import or the mention is in a `macro_rules!`
-//!   body, and nothing otherwise (a local variable, a standard library function);
-//! * `.f`: every method `f` (a function nested in another function's body is free, never a method),
-//!   except an inherent method (`impl Type { fn f }`, no trait) of a crate the calling function's
-//!   crate does not reach through its dependencies (code names a type's own methods only through a
-//!   dependency on its crate; a trait's method stays matched, for a generic or `dyn` call);
-//! * `Q::f`: the functions `f` whose impl type, impl trait, trait, module (the file's or an inline
-//!   `mod`'s, or a `#[path]` name) or crate (for its root module) is `Q` or a `type` alias target of
-//!   `Q`; `Self::f`: every method `f`; and every function `f` when no function `f` answers to `Q`, or
-//!   a module or crate `Q` re-exports `f` or a glob (a `pub` or `pub(..)` `use`);
-//! * every function `f` for a path through a macro variable (`$m::f`), `self::`, `super::`,
-//!   `crate::`, a qualified type (`<T as Tr>::f`), and for each word of a string attribute value that
-//!   names a function (`default`, `with`, `deserialize_with`, `serialize_with`,
-//!   `skip_serializing_if`: serde's).
+//! **Run.** A shipped exec function runs when it is an entry point or run code calls it, or names it as a value. Entry
+//! points: a function named `main` or matching `roots` (globs), an `extern` function, one with an attribute naming
+//! `no_mangle`, `export_name`, `proc_macro`, `proc_macro_derive` or `proc_macro_attribute`, and a method of an impl of a
+//! trait the workspace does not define (the compiler or a dependency calls `drop`, `fmt`, `next` or `from` unnamed). Run
+//! code is the body of a function that runs, and code outside every function (the value of a `const` or `static`, what
+//! a macro called among items writes, and serde's strings that name a function: `default`, `with`, `deserialize_with`,
+//! `serialize_with`, `skip_serializing_if`; each word of one names every function so called).
 //!
-//! A `use path::f as g` rename makes a mention of `g` in that file (outside its test and planted
-//! code) count for `f`, and a `pub use path::f as g` (or `pub(..)`) makes a mention of `g` anywhere
-//! count for every function `f` (and a path `g::f` for `path::f`). A bare name a parameter or a
-//! `let` pattern binds (not a struct pattern's field name), from the end of the `let` to the end of
-//! its block (an `if let`/`while let`: in its body), names the binding when it is not called; a call
-//! `name(..)` still counts as a mention of the function, since a local closure and the function are
-//! not told apart.
+//! **What a call means** is settled by the walk of rule `unchecked_requires` ([`Calls`]), never by the bare name:
+//! * a path through imports, renames, globs, re-exports, aliases and crates, in the shipped build's `use` items;
+//! * `x.f(..)` by the type of `x`, as far as it is written: parameters, `self`, fields, `let`s, patterns, the return
+//!   types of the workspace's functions, a table of standard methods, smart pointers and `Deref`. On a type outside the
+//!   workspace (`AtomicU64::load`) it is no function of ours;
+//! * on a type parameter, `impl Trait` or `dyn Trait`: that method of every impl of the trait;
+//! * a macro of the workspace is written out at each call, and what it writes is walked there. Its text alone runs nothing.
 //!
-//! **Limits.** Resolution is by name and coarse path and errs toward running, so it misses some unrun
-//! checks: a run function's `.check` runs every trait method `check` and every inherent `check` its
-//! crate can name; a free `check` named under a glob
-//! import or in a macro body runs every free `check`; `Q::check` runs every `check` of a module named
-//! `Q`; any identifier outside every function counts (a struct field, a constant nothing reads), and
-//! so does a closure parameter, `for` or `match` binding named like a function; a call under
-//! `if cfg!(feature = "mut-x") { .. }` counts; a method of an impl of a trait outside the workspace is
-//! an entry point and never judged; a `main` in `examples/`, `benches/`, `build.rs` or a `.rs` file
-//! no module declares is an entry point.
+//! A word that is no call and no value (a field, a label, a type) names no function.
 //!
-//! It can refuse a check that a run function does call in these cases: the call is in code the rule
-//! cannot see (names a macro assembles, `paste!`; a file brought in by `include!`, from `OUT_DIR` or
-//! not); or a shipped call shares a line with a test- or planted-gated item (the parser's item
-//! spans are whole lines; rustfmt puts no two items on a line). List such a check in `roots` or
-//! `allow`.
+//! **Unresolved.** Where the text does not settle a call, it counts for no function, and the finding of a function that
+//! only such calls lead to says so ("is not known to run"), with the call and the reason: the receiver's type is not
+//! known (a closure's parameter outside the standard library's methods, a method of a library's type); a type has the
+//! method and so has its trait, and which one is meant depends on the value or the build; two impls of one type fit; or a
+//! macro cannot be written out (no rule fits, it uses its caller's names, two crates define it). It names every
+//! function with that name and number of arguments that the code can name. Writing the type (`let x: T = ..`) settles it;
+//! else it needs an `allow` entry.
+//!
+//! **Limits.** What still counts as running and may not: every impl of a trait for a generic or `dyn` call, whether or not
+//! the program makes a value of its type; every function a macro called among items writes; a function of a crate's
+//! library that its `main.rs` imports another of the same name over (the two share one root); a call under
+//! `if cfg!(feature = "mut-x") { .. }`; a method of an impl of a trait outside the workspace (an entry point, never
+//! judged); a `main` in `examples/`, `benches/`, `build.rs` or a `.rs` file no module declares.
+//!
+//! What runs and may be refused as never run, without a word that a call is unresolved: a call whose name is not in the
+//! source (`paste!`, a file brought in by `include!`, from `OUT_DIR` or not); a `const fn` called in a type
+//! (`[u8; size()]`); one on a shipped line that a test- or planted-gated item shares (the parser's item
+//! spans are whole lines; rustfmt puts no two items on a line). List such a check in `roots` or `allow`.
+//!
+//! **Rule `proof_reachable`** shares the graph, not the settling: ghost code has no such walk. There a mention is an
+//! identifier token, resolved by how it is written, erring toward reached:
+//! * `f` alone: the file's own free functions `f` and the functions its `use` items import as `f`; with neither, every
+//!   free function `f` when the file has a glob import or the mention is in a `macro_rules!` body, and nothing otherwise;
+//! * `.f`: every method `f`, except an inherent one of a crate the calling function's crate does not reach through its
+//!   dependencies;
+//! * `Q::f`: the functions `f` whose impl type, impl trait, trait, module or crate is `Q` or a `type` alias target of `Q`;
+//!   `Self::f`: every method `f`; and every function `f` when no function `f` answers to `Q`, or a module or crate `Q`
+//!   re-exports `f` or a glob;
+//! * every function `f` for a path through a macro variable, `self::`, `super::`, `crate::` or a qualified type.
+//!
+//! There a `use path::f as g` makes a mention of `g` in that file count for `f`, and a `pub use` one anywhere. A bare name a
+//! parameter or a `let` binds names the binding when it is not called.
 //!
 //! * `allow`: `[{ file, item, reason }]`, the per-function baseline (`item` is `f` for a free
 //!   function, `Type::f` or `Trait::f` for a method; `reason` says why, non-empty). An entry that
@@ -115,6 +116,7 @@ use crate::rules::forbid_type_pattern::name_matches;
 use crate::rules::no_feature_cfg_in_verus::{match_delim, match_open, split_commas, verus_bodies};
 use crate::rules::paired_cfg::is_name;
 use crate::rules::premise_intro;
+use crate::rules::unchecked_requires::calls::Calls;
 use crate::workspace::{WorkspaceCtx, globset, listed};
 use anyhow::{Result, bail};
 use globset::GlobSet;
@@ -348,6 +350,8 @@ enum Mention<'a> {
     Any(&'a str),
     /// `f` alone, defined in the file at the path: that file's free functions `f`.
     InFile(&'a str, &'a str),
+    /// The call `Calls::all[k]`: what the text says of it.
+    Call(usize),
 }
 
 impl<'a> Mention<'a> {
@@ -358,6 +362,7 @@ impl<'a> Mention<'a> {
             | Self::Path(_, n)
             | Self::Any(n)
             | Self::InFile(_, n) => n,
+            Self::Call(_) => "",
         }
     }
 }
@@ -1152,6 +1157,8 @@ struct FileCtx<'p, 'a> {
     krate: Option<&'p str>,
     pre: &'p Pre<'a>,
     test_features: &'p BTreeSet<String>,
+    /// Rule `planted_controls_reached`: where the file's calls are.
+    calls: Option<&'p HashMap<(u32, u32), Vec<usize>>>,
 }
 
 impl Rule {
@@ -1450,6 +1457,30 @@ impl Rule {
         }
         out.sort_by_key(|n| (n.head, std::cmp::Reverse(n.end)));
         out
+    }
+
+    /// What the calls of a shipped build mean.
+    fn calls<'a>(&self, ctx: &WorkspaceCtx<'a>) -> Calls<'a> {
+        let hidden = (ctx.ws.files.par_iter())
+            .map(|f| (f.path.as_str(), self.hidden_uses(ctx, f)))
+            .filter(|(_, lines)| !lines.is_empty())
+            .collect();
+        Calls::new(ctx, hidden)
+    }
+
+    /// The lines of the `use` items of `file` that a shipped build does not have.
+    fn hidden_uses(&self, ctx: &WorkspaceCtx<'_>, file: &ParsedFile) -> HashSet<u32> {
+        let krate = ctx.crate_of(file).map(|c| c.name.as_str());
+        let test_feature = |x: &str| listed(&ctx.ws.test_features, krate, x) || self.is_dev(x);
+        let lines = self.line_gates(file, file.is_test_file, &test_feature);
+        let nodes = self.file_nodes(file, file.is_test_file, &test_feature);
+        let spans = self.key_spans(file, &nodes, &test_feature);
+        let uses = file.use_paths.iter().map(|u| u.line);
+        uses.chain(file.use_renames.iter().map(|r| r.line))
+            .filter(|&l| {
+                lines.at(l) != Gate::Shipped || spans.iter().any(|&(a, b)| a <= l && l <= b)
+            })
+            .collect()
     }
 
     /// One file's nodes, mentions and facts.
@@ -1779,6 +1810,17 @@ impl Rule {
             {
                 found.extend(words(text).map(Mention::Any));
             }
+            let word = found.first().map(|m| m.name());
+            if self.mode == Mode::Planted && tok.kind == TokKind::Ident {
+                // What the call here means is settled by types ([`Calls`]); a word that is no call names no function.
+                let here = fc.calls.and_then(|c| c.get(&(tok.line, tok.col)));
+                found.retain(|_| here.is_some());
+                found = found
+                    .iter()
+                    .flat_map(|_| here.into_iter().flatten())
+                    .map(|&k| Mention::Call(k))
+                    .collect();
+            }
             // A bare name a parameter or `let` binds, not called, names the binding.
             if let (Some(Mention::Bare(n)), Some(o)) = (found.first().copied(), owner)
                 && !toks.get(at + 1).is_some_and(|t| t.is_punct("("))
@@ -1816,7 +1858,7 @@ impl Rule {
                 .iter()
                 .filter_map(|&m| match m {
                     Mention::Bare(n) => renames.get(n).map(|&o| Mention::Bare(o)),
-                    Mention::Method(_) | Mention::InFile(..) => None,
+                    Mention::Method(_) | Mention::InFile(..) | Mention::Call(_) => None,
                     Mention::Path(q, n) => renames
                         .get(q)
                         .map(|&o| Mention::Path(o, n))
@@ -1825,8 +1867,9 @@ impl Rule {
                 })
                 .collect();
             found.extend(translated);
-            found.retain(|m| fc.pre.known.contains(m.name()));
-            if !found.is_empty() {
+            found.retain(|m| matches!(m, Mention::Call(_)) || fc.pre.known.contains(m.name()));
+            let word = word.filter(|w| self.mode == Mode::Planted && fc.pre.known.contains(w));
+            if !found.is_empty() || word.is_some() {
                 let in_region = region.filter(|(u, _)| at <= *u).map(|(_, g)| g);
                 let gate = [
                     file_gate,
@@ -1841,6 +1884,9 @@ impl Rule {
                 let in_macro = macro_bodies
                     .iter()
                     .any(|&(open, close)| open < at && at < close);
+                if let Some(word) = word.filter(|_| test) {
+                    graph.in_tests.insert(word);
+                }
                 for m in found {
                     if test {
                         graph.in_tests.insert(m.name());
@@ -2050,10 +2096,28 @@ struct Reach<'g, 'a> {
     crates: Vec<BTreeSet<usize>>,
     /// `.f` from a function of crate `c`: the methods it can call (see `resolve_in`).
     memo_in: HashMap<(Mention<'a>, usize), Vec<usize>>,
+    /// Rule `planted_controls_reached`: the calls, and the node of each function they may mean.
+    calls: Option<&'g Calls<'a>>,
+    node_of: Vec<Option<usize>>,
+    /// Of the last `run`: who called each node first (`None`: code outside every function), and by which mention.
+    via: HashMap<usize, (Option<usize>, Mention<'a>)>,
 }
 
 impl<'g, 'a> Reach<'g, 'a> {
-    fn new(graph: &'g Graph<'a>, crates: Vec<BTreeSet<usize>>) -> Self {
+    fn new(
+        graph: &'g Graph<'a>,
+        crates: Vec<BTreeSet<usize>>,
+        calls: Option<&'g Calls<'a>>,
+    ) -> Self {
+        let nodes: HashMap<*const FnInfo, usize> = (graph.nodes.iter().enumerate())
+            .filter(|(_, n)| n.runs())
+            .map(|(k, n)| (std::ptr::from_ref(n.info), k))
+            .collect();
+        let node_of = calls.map_or_else(Vec::new, |c| {
+            (c.names.fns.iter())
+                .map(|f| nodes.get(&std::ptr::from_ref(f.info)).copied())
+                .collect()
+        });
         let mut by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for (k, node) in graph.nodes.iter().enumerate() {
             if node.runs() {
@@ -2066,7 +2130,24 @@ impl<'g, 'a> Reach<'g, 'a> {
             memo: HashMap::new(),
             crates,
             memo_in: HashMap::new(),
+            calls,
+            node_of,
+            via: HashMap::new(),
         }
+    }
+
+    /// The nodes call `k` means, and whether that is settled.
+    fn called(&self, k: usize) -> (Vec<usize>, bool) {
+        let Some(place) = self.calls.map(|c| &c.all[k]) else {
+            return (Vec::new(), true);
+        };
+        let nodes: Vec<usize> = (place.fns.iter())
+            .filter_map(|&f| self.node_of[f])
+            .collect();
+        // A function that a trait only declares has nothing to run.
+        let bodies = (nodes.iter()).filter(|&&n| self.graph.nodes[n].info.has_body);
+        let settled = place.open.is_none() && !(place.one && bodies.count() > 1);
+        (nodes, settled)
     }
 
     /// The nodes a mention made in crate `caller` can call: as `resolve`, except that a method call
@@ -2075,6 +2156,9 @@ impl<'g, 'a> Reach<'g, 'a> {
     /// dependency on the type's crate; a trait method stays matched everywhere (a trait object or a
     /// generic bound calls impls of crates the caller does not depend on).
     fn resolve_in(&mut self, m: Mention<'a>, caller: Option<usize>) -> Vec<usize> {
+        if let Mention::Call(k) = m {
+            return self.called(k).0;
+        }
         let (Mention::Method(_), Some(c)) = (m, caller) else {
             return self.resolve(m).to_vec();
         };
@@ -2101,6 +2185,37 @@ impl<'g, 'a> Reach<'g, 'a> {
         v
     }
 
+    /// After `run(true)`: the call that is not settled through which node `k`, not in `ran`, may run.
+    fn doubt(&self, k: usize, ran: &[bool]) -> Option<String> {
+        let nodes = &self.graph.nodes;
+        let mut at = k;
+        for _ in 0..nodes.len() {
+            let &(caller, m) = self.via.get(&at)?;
+            if caller.is_some_and(|c| !ran[c]) {
+                at = caller?;
+                continue;
+            }
+            let Mention::Call(c) = m else { return None };
+            let place = &self.calls?.all[c];
+            let by = caller.map_or_else(
+                || "code outside every function".to_string(),
+                |c| format!("`{}` ({})", nodes[c].qualified(), nodes[c].file.path),
+            );
+            let why =
+                (place.open.as_deref()).unwrap_or("several functions of that type have the name");
+            let through = if at == k {
+                String::new()
+            } else {
+                format!(", and only through `{}`", nodes[at].qualified())
+            };
+            return Some(format!(
+                "is not known to run outside tests: that `{}` is called in {by} at line {} is unresolved ({why}){through}",
+                nodes[at].info.name, place.at.0
+            ));
+        }
+        None
+    }
+
     /// The nodes a mention can call (see the module docs).
     fn resolve(&mut self, m: Mention<'a>) -> &[usize] {
         let graph = self.graph;
@@ -2115,6 +2230,7 @@ impl<'g, 'a> Reach<'g, 'a> {
                 Mention::Bare(_) => pick(&|n| !n.is_method()),
                 Mention::Method(_) | Mention::Path("Self", _) => pick(&|n| n.is_method()),
                 Mention::Any(_) => all.to_vec(),
+                Mention::Call(_) => Vec::new(),
                 Mention::InFile(path, _) => pick(&|n| !n.is_method() && n.file.path == path),
                 Mention::Path(q, name) => {
                     let mut quals = vec![q];
@@ -2135,16 +2251,16 @@ impl<'g, 'a> Reach<'g, 'a> {
     }
 
     /// Which nodes run: entry points, and every node a mention in run code resolves to.
-    fn run(&mut self) -> Vec<bool> {
+    fn run(&mut self, open: bool) -> Vec<bool> {
         let starts: Vec<usize> = (0..self.graph.nodes.len())
             .filter(|&k| self.graph.nodes[k].runs() && self.graph.nodes[k].entry)
             .collect();
-        self.run_from(&starts)
+        self.run_from(&starts, open)
     }
 
     /// Which nodes run from `starts` (and the mentions outside every function, rule
     /// `planted_controls_reached` only).
-    fn run_from(&mut self, starts: &[usize]) -> Vec<bool> {
+    fn run_from(&mut self, starts: &[usize], open: bool) -> Vec<bool> {
         let graph = self.graph;
         let mut ran = vec![false; graph.nodes.len()];
         let mut queue: Vec<usize> = Vec::new();
@@ -2154,10 +2270,19 @@ impl<'g, 'a> Reach<'g, 'a> {
                 queue.push(k);
             }
         }
+        self.via.clear();
+        let counts = |me: &Self, m| match m {
+            Mention::Call(k) => open || me.called(k).1,
+            _ => true,
+        };
         for &m in &graph.top {
-            for &k in self.resolve(m) {
+            if !counts(self, m) {
+                continue;
+            }
+            for k in self.resolve_in(m, None) {
                 if !ran[k] {
                     ran[k] = true;
+                    self.via.insert(k, (None, m));
                     queue.push(k);
                 }
             }
@@ -2181,9 +2306,13 @@ impl<'g, 'a> Reach<'g, 'a> {
                 {
                     todo.extend(body.iter().copied());
                 }
+                if !counts(self, m) {
+                    continue;
+                }
                 for k in self.resolve_in(m, from) {
                     if !ran[k] {
                         ran[k] = true;
+                        self.via.insert(k, (Some(caller), m));
                         queue.push(k);
                     }
                 }
@@ -2308,6 +2437,7 @@ impl AstRule for Rule {
             }
         };
         let pre = self.prepass(ctx);
+        let calls = (self.mode == Mode::Planted).then(|| self.calls(ctx));
         let mut graph = ctx
             .ws
             .files
@@ -2317,6 +2447,7 @@ impl AstRule for Rule {
                     krate: ctx.crate_of(f).map(|c| c.name.as_str()),
                     pre: &pre,
                     test_features: &ctx.ws.test_features,
+                    calls: calls.as_ref().and_then(|c| c.at.get(f.path.as_str())),
                 };
                 self.gather(f, &fc)
             })
@@ -2361,8 +2492,13 @@ impl AstRule for Rule {
                 graph.nodes[k].controls.insert(id.clone());
             }
         }
-        let mut reach = Reach::new(&graph, super::ghost_trait_impl::crate_graph(ctx).1);
-        let ran = reach.run();
+        let mut reach = Reach::new(
+            &graph,
+            super::ghost_trait_impl::crate_graph(ctx).1,
+            calls.as_ref(),
+        );
+        let ran = reach.run(false);
+        let may = reach.run(true);
         let mut used = vec![false; self.p.allow.len()];
         let mut found: Vec<usize> = Vec::new();
         for (k, node) in graph.nodes.iter().enumerate() {
@@ -2381,7 +2517,7 @@ impl AstRule for Rule {
             found.push(k);
         }
         found.sort_by_key(|&k| (&graph.nodes[k].file.path, graph.nodes[k].info.line));
-        self.report(&mut reach, &ran, &found, out);
+        self.report(&mut reach, &ran, &may, &found, out);
         for (a, _) in self.p.allow.iter().zip(&used).filter(|(_, u)| !**u) {
             out.push(
                 Diagnostic::at(
@@ -2507,7 +2643,7 @@ impl Rule {
                     );
                 }
             }
-            by_witness.push(reach.run_from(&starts));
+            by_witness.push(reach.run_from(&starts, true));
         }
         Some((by_witness, premises))
     }
@@ -2706,8 +2842,8 @@ impl Rule {
                 .help("fix the root (`f`, a glob, or `path.rs::f` / `path.rs::Type::f`) or the function's name"),
             );
         }
-        let mut reach = Reach::new(&graph, super::ghost_trait_impl::crate_graph(ctx).1);
-        let ran = reach.run();
+        let mut reach = Reach::new(&graph, super::ghost_trait_impl::crate_graph(ctx).1, None);
+        let ran = reach.run(true);
         let Some((by_witness, premises)) = self.witness_reach(ctx, &mut reach, out) else {
             return;
         };
@@ -2830,6 +2966,7 @@ impl Rule {
         &self,
         reach: &mut Reach<'_, '_>,
         ran: &[bool],
+        may: &[bool],
         found: &[usize],
         out: &mut Vec<Diagnostic>,
     ) {
@@ -2837,6 +2974,11 @@ impl Rule {
             return;
         }
         let graph = reach.graph;
+        // Why each function that may run is not known to.
+        let doubts: HashMap<usize, String> = (found.iter())
+            .filter(|&&k| may[k])
+            .filter_map(|&k| Some((k, reach.doubt(k, ran)?)))
+            .collect();
         let callers = unrun_callers(reach, ran);
         let help = self.p.help.clone().unwrap_or_else(|| {
             "call the check where the program needs it, or delete it with its control; until then list it in \
@@ -2861,11 +3003,14 @@ impl Rule {
                     node.info.line,
                     node.info.col,
                     format!(
-                        "{}::{}: exec function guarded by planted control {} never runs outside tests: {}",
+                        "{}::{}: exec function guarded by planted control {} {}",
                         node.file.path,
                         node.qualified(),
                         controls.join(", "),
-                        unrun_why(graph, &callers, k, "nothing outside tests calls")
+                        doubts.get(&k).cloned().unwrap_or_else(|| format!(
+                            "never runs outside tests: {}",
+                            unrun_why(graph, &callers, k, "nothing outside tests calls")
+                        ))
                     ),
                 )
                 .help(help.clone()),
@@ -2960,8 +3105,15 @@ mod tests {
                          #[cfg(not(feature = \"mut-window\"))]\n    let r = units > 4;\n    \
                          #[cfg(feature = \"mut-window\")]\n    let r = true;\n    r\n}\n";
 
+    /// The crate of LIB and MAIN is called `coral`.
+    const BOOT: (&str, &str) = ("boot/Cargo.toml", "[package]\nname = \"coral\"\n");
+
     fn run(files: &[(&str, &str)], cfg: &str) -> Vec<String> {
-        check_snippet("planted_controls_reached", cfg, files)
+        let mut files = files.to_vec();
+        if !files.iter().any(|(p, _)| *p == BOOT.0) {
+            files.push(BOOT);
+        }
+        check_snippet("planted_controls_reached", cfg, &files)
             .unwrap()
             .into_iter()
             .map(|d| format!("{}:{}: {}", d.file.unwrap_or_default(), d.line, d.message))
@@ -2992,8 +3144,8 @@ mod tests {
         let lib = CHECK.replace(
             "pub fn window_ok(units",
             "impl W {\n pub fn window_ok(&self, units",
-        ) + "}\n";
-        let main = "fn main() {\n    W.window_ok(5);\n}\n";
+        ) + "}\npub struct W;\n";
+        let main = "use crate::limits::W;\nfn main() {\n    W.window_ok(5);\n}\n";
         assert_eq!(run(&[(LIB, &lib), (MAIN, main)], ""), Vec::<String>::new());
     }
 
@@ -3250,8 +3402,9 @@ mod tests {
                    false\n    }\n}\n";
         let d = run(&[(LIB, lib), (MAIN, "fn main() {}\n")], "");
         assert!(d.len() == 1 && d[0].contains("::P::certify: "), "{d:#?}");
-        let main = "fn main() {\n    let ok = P.certify();\n}\n";
-        assert_eq!(run(&[(LIB, lib), (MAIN, main)], ""), Vec::<String>::new());
+        let main = "use crate::limits::*;\nfn main() {\n    let ok = P.certify();\n}\n";
+        let lib = format!("pub struct P;\n{lib}");
+        assert_eq!(run(&[(LIB, &lib), (MAIN, main)], ""), Vec::<String>::new());
         // A `static`, an attribute string and `roots`.
         let main = "use crate::limits::window_ok;\nstatic CHECKS: &[fn(u64) -> bool] = &[window_ok];\nfn main() {}\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], ""), Vec::<String>::new());
@@ -3396,6 +3549,7 @@ mod tests {
                     let ghost (a, b) = (limits::window_ok(u), 1int);\n    \
                     let tracked t = if u > 1 { limits::window_ok(u) } else { false };\n    \
                     helper(Ghost(limits::window_ok(u)));\n    u > 4\n}\nfn helper(g: Ghost<bool>) {}\n}\n";
+        let spec = &format!("use crate::limits;\n{spec}");
         let main = "use crate::spec::run;\nfn main() { run(1); }\n";
         let d = run(
             &[(LIB, CHECK), ("boot/src/spec.rs", spec), (MAIN, main)],
@@ -3600,13 +3754,12 @@ mod tests {
     }
 
     #[test]
-    fn a_call_of_a_bound_name_still_counts() {
-        // A local closure and the function are not told apart: the call is taken as a call.
+    fn a_call_of_a_bound_name_is_no_call_of_the_function() {
         let lib = format!(
             "{CHECK}pub fn plan(u: u64) -> bool {{\n    let window_ok = |x: u64| x > 2;\n    window_ok(u)\n}}\n"
         );
-        let main = "fn main() { boot::limits::plan(3); }\n";
-        assert_eq!(run(&[(LIB, &lib), (MAIN, main)], ""), Vec::<String>::new());
+        let main = "fn main() { coral::limits::plan(3); }\n";
+        assert_eq!(run(&[(LIB, &lib), (MAIN, main)], "").len(), 1);
     }
 
     #[test]
@@ -3654,7 +3807,7 @@ mod tests {
     fn a_binding_named_like_the_check_is_not_the_check() {
         let lib =
             format!("{CHECK}pub fn plan(u: u64) -> bool {{ let window_ok = u > 2; window_ok }}\n");
-        let main = "fn main() { boot::limits::plan(3); }\n";
+        let main = "fn main() { coral::limits::plan(3); }\n";
         let d = run(&[(LIB, &lib), (MAIN, main)], "");
         assert!(d.len() == 1 && d[0].contains("::window_ok: "), "{d:#?}");
         // A parameter too; a call of the name still counts, and so does a use after the binding's block.
@@ -3737,21 +3890,29 @@ mod tests {
             d.len() == 1 && d[0].starts_with("layout/src/bind_check.rs:1: "),
             "{d:#?}"
         );
-        // A re-exporting module, or an unknown qualifier, reaches every function of the name.
+        // A re-export is the function; a qualifier that nothing explains is not settled.
         let facade = "pub use layout::bind_check::check_bindings;\n";
         let main = "fn main() { facade::check_bindings(); }\n";
+        let on = |name: &str, dep: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\n[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n"
+            )
+        };
+        let (of_facade, of_boot) = (on("facade", "layout"), on("coral", "facade"));
+        let layout_lib = "pub mod bind_check;\n";
         let files = [
             ("kernels/src/bind.rs", kernels),
-            ("layout/src/bind_check.rs", &layout),
+            ("layout/src/bind_check.rs", layout.as_str()),
+            ("layout/src/lib.rs", layout_lib),
+            ("facade/Cargo.toml", of_facade.as_str()),
             ("facade/src/lib.rs", facade),
+            (BOOT.0, of_boot.as_str()),
             (MAIN, main),
         ];
         assert_eq!(run(&files, ""), Vec::<String>::new());
-        let main = "fn main() { T::check_bindings(); }\n";
-        assert_eq!(
-            run(&[("layout/src/bind_check.rs", &layout), (MAIN, main)], ""),
-            Vec::<String>::new()
-        );
+        let main = "fn main() { T::check_bindings(1); }\n";
+        let d = run(&[("boot/src/bind_check.rs", &layout), (MAIN, main)], "");
+        assert!(d.len() == 1 && d[0].contains("is unresolved"), "{d:#?}");
         // `.f()` runs methods only; `f()` runs free functions only.
         let main = "fn main() { x.window_ok(1); }\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, main)], "").len(), 1);
@@ -3781,8 +3942,11 @@ mod tests {
             (MAIN, main),
         ];
         assert_eq!(run(&files, ""), Vec::<String>::new());
-        let mac = "macro_rules! m { () => { window_ok(1) } }\nfn main() {}\n";
-        assert_eq!(run(&[(LIB, CHECK), (MAIN, mac)], ""), Vec::<String>::new());
+        // The text of a macro runs where the macro is called.
+        let mac = "use crate::limits::window_ok;\nmacro_rules! m { () => { window_ok(1) } }\nfn main() {}\n";
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, mac)], "").len(), 1);
+        let mac = mac.replace("main() {}", "main() { m!(); }");
+        assert_eq!(run(&[(LIB, CHECK), (MAIN, &mac)], ""), Vec::<String>::new());
     }
 
     #[test]
@@ -3823,7 +3987,7 @@ mod tests {
             ("a/src/lib.rs", emit),
         ];
         // `b` does not depend on `a`: its `.admit()` calls some other type's method.
-        let main = "fn main() { let t = Other; t.admit(); }\n";
+        let main = "use a::*;\nfn main() { let t = other(); t.admit(); }\n";
         let mut files = a.to_vec();
         files.extend([
             ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
@@ -3843,21 +4007,33 @@ mod tests {
             ),
             ("b/src/main.rs", main),
         ]);
+        // Of what type `other()` is, nothing says: one that does may be `Emit`.
+        let d = run(&files, "");
+        assert!(d.len() == 1 && d[0].contains("is unresolved"), "{d:#?}");
+        let typed = main.replace("let t", "let t: Emit");
+        if let Some(f) = files.iter_mut().find(|f| f.0 == "b/src/main.rs") {
+            f.1 = &typed;
+        }
         assert_eq!(run(&files, ""), Vec::<String>::new());
         // A trait method stays matched across crates (a generic or `dyn` call).
+        let needs_c = "[package]\nname = \"b\"\n[dependencies]\nc = { path = \"../c\" }\n";
+        let of_a = needs_c.replace("\"b\"", "\"a\"");
+        let dynamic = "fn go(t: &dyn c::Admit) { t.admit(); }\nfn main() { go(todo!()); }\n";
         let tr = emit
-            .replace(
-                "impl Emit {",
-                "pub trait Admit { fn admit(&self) -> bool; }\nimpl Admit for Emit {",
-            )
+            .replace("impl Emit {", "use c::Admit;\nimpl Admit for Emit {")
             .replace("pub fn admit", "fn admit");
         let mut files = vec![
-            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/Cargo.toml", of_a.as_str()),
             ("a/src/lib.rs", tr.as_str()),
         ];
         files.extend([
-            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
-            ("b/src/main.rs", main),
+            ("b/Cargo.toml", needs_c),
+            ("c/Cargo.toml", "[package]\nname = \"c\"\n"),
+            (
+                "c/src/lib.rs",
+                "pub trait Admit { fn admit(&self) -> bool; }\n",
+            ),
+            ("b/src/main.rs", dynamic),
         ]);
         assert_eq!(run(&files, ""), Vec::<String>::new());
     }

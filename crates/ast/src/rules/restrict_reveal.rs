@@ -26,7 +26,7 @@
 //! * a `reveal` or `reveal_with_fuel` of a protected function, wherever it stands: in a `by` block, a broadcast proof, the
 //!   arguments or the body of a macro;
 //! * a path that no function of the workspace, the standard library or vstd answers to, whatever its name: an import a macro
-//!   writes, a function a macro defines, a module under another name (`#[path]`, `extern crate .. as`, a `[lib] name`).
+//!   writes, a function a macro defines, a module under a second name (`#[path]`, `extern crate .. as`, a `[lib] name`).
 //!   Name the function by its path from its crate;
 //! * a `reveal` whose path holds a macro's variable (`reveal($f)`): the macro opens whatever it is given.
 //!
@@ -336,8 +336,8 @@ impl<'a> Protected<'a> {
         crates.any(|on| self.names.reaches(c, on))
     }
 
-    fn check(&self, ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> Vec<(u32, u32, String)> {
-        let module_at = Names::module_by_line(ctx, f);
+    fn check(&self, f: &ParsedFile) -> Vec<(u32, u32, String)> {
+        let module_at = self.names.module_by_line(f);
         let near = f.crate_index.is_some_and(|c| self.within_reach(c));
         let mut out = Vec::new();
         for (keyword, path) in reveals(&f.tokens) {
@@ -434,7 +434,7 @@ impl AstRule for Rule {
         let found: Vec<Vec<Diagnostic>> = files
             .par_iter()
             .map(|f| {
-                let found = protected.check(ctx, f).into_iter();
+                let found = protected.check(f).into_iter();
                 found
                     .map(|(line, col, m)| {
                         let m = format!("{m}, outside the files allowed to open it ({globs})");

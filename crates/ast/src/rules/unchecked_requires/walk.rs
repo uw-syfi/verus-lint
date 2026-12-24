@@ -1,6 +1,7 @@
 //! The calls of code Verus does not check, each settled by what is written: names, imports, declared types.
 
 use super::Needs;
+use super::expand::{Macro, Macros};
 use super::names::{Def, Names};
 use super::types::{
     Env, OTHER, SMART, STD_BOUNDS, Ty, closure_takes, collected, of_type, parameter, params_of,
@@ -25,6 +26,8 @@ pub struct Place {
     pub open: Option<String>,
     /// Named without being called.
     pub value: bool,
+    /// Exactly one of `fns` is meant: the type it is called on is known.
+    pub one: bool,
     /// The function it is in.
     pub caller: String,
 }
@@ -55,6 +58,10 @@ pub struct Walk<'n, 'a> {
     pub uses: Vec<(u32, u32)>,
     /// Where types are read.
     pub env: Env,
+    /// Every call is asked for, not only those of functions with a clause ([`super::calls`]).
+    pub every: Option<&'n Macros<'a>>,
+    /// Inside a macro of the workspace that is written out: where it is called, and how many are open.
+    pub inside_macro: Option<((u32, u32), usize)>,
     /// Local names, innermost scope last.
     pub locals: Vec<HashMap<String, Ty>>,
     /// The enclosing function.
@@ -62,6 +69,36 @@ pub struct Walk<'n, 'a> {
     /// What was found.
     pub out: Vec<Place>,
 }
+
+/// Macros of the standard library that take expressions: they bind no name they are given.
+const STD_MACROS: &[&str] = &[
+    "vec",
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "matches",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "dbg",
+    "env",
+    "concat",
+    "stringify",
+    "include_str",
+    "include_bytes",
+];
 
 /// What encloses an item.
 #[derive(Clone, Copy)]
@@ -133,7 +170,7 @@ fn peel(ty: &Ty) -> Ty {
     t.clone()
 }
 
-impl Walk<'_, '_> {
+impl<'n, 'a> Walk<'n, 'a> {
     /// The source with the inside of every function body blank that holds none of `uses`, and that of every `verus!`
     /// body when Verus checks all of it; each other character stays at its place.
     fn needed_source(&self) -> String {
@@ -170,7 +207,9 @@ impl Walk<'_, '_> {
 
     /// Is one of `uses` between two positions?
     fn used_in(&self, open: (u32, u32), close: (u32, u32)) -> bool {
-        self.uses.iter().any(|&u| open < u && u < close)
+        // In the order of the text.
+        let next = self.uses.partition_point(|&u| u <= open);
+        self.uses.get(next).is_some_and(|&u| u < close)
     }
 
     /// Walk the whole file.
@@ -255,6 +294,20 @@ impl Walk<'_, '_> {
                             ..cx
                         },
                     );
+                }
+            }
+            Item::Macro(m) if self.every.is_some() && !tests_only(&m.attrs) => {
+                // The definition of a macro runs nothing: each call of it is written out.
+                if m.ident.is_none() {
+                    self.items_of_macro(&m.mac, cx);
+                }
+            }
+            Item::Struct(s) if self.inside_macro.is_some() => {
+                // A type that a macro makes is in no list of names; a tuple of its fields serves.
+                if let verus_syn::Fields::Unnamed(f) = &s.fields {
+                    let row = f.unnamed.iter().map(|f| self.read(&f.ty)).collect();
+                    let name = s.ident.to_string();
+                    self.env.params.push((name, Ty::Tuple(row)));
                 }
             }
             Item::Macro(m) if !tests_only(&m.attrs) => {
@@ -371,12 +424,15 @@ impl Walk<'_, '_> {
             verus_syn::FnMode::Default | verus_syn::FnMode::Exec(_)
         );
         let Some(body) = body else { return };
-        if ghost || !self.judged(cx, attrs) || self.file.is_test_line(pos(sig.fn_token.span).0) {
+        // What a macro writes has no place in the file.
+        let here = self.inside_macro.is_none();
+        let of_test = here && self.file.is_test_line(pos(sig.fn_token.span).0);
+        if ghost || !self.judged(cx, attrs) || of_test {
             return;
         }
         // Nothing in the body can be a function with a requires: no call to settle.
         let (open, close) = (body.brace_token.span.open(), body.brace_token.span.close());
-        if !self.used_in(pos(open), pos(close)) {
+        if here && !self.used_in(pos(open), pos(close)) {
             return;
         }
         let env = self.env.clone();
@@ -944,7 +1000,7 @@ impl Walk<'_, '_> {
             .map_or_else(|| p.span(), |s| s.ident.span()));
         match self.target(p, None) {
             Found::Fns(fns, on) => {
-                self.record(at, &fns, None, true);
+                self.record_on(at, &fns, &on, true);
                 Ty::Fun(Box::new(self.returns(&fns, &on, &[], None)))
             }
             Found::Outside(t) => match expect {
@@ -1021,8 +1077,12 @@ impl Walk<'_, '_> {
                     return self.associated(&on, &n, args);
                 }
                 Def::OfTrait(t, n) => {
+                    // `Tr::f(x)`: the type of `x`, when it is what `f` is called on.
+                    let taken = self.names.of_trait.get(&(t, n.as_str()));
+                    let taken = taken.is_some_and(|f| f.iter().all(|&f| self.names.fns[f].method));
+                    let on = if taken { first_arg() } else { Ty::Unknown };
                     return self
-                        .of_traits(&[t], &n, &first_arg())
+                        .of_traits(&[t], &n, &on)
                         .unwrap_or(Found::Outside(Ty::Unknown));
                 }
                 Def::Const(k) => {
@@ -1305,6 +1365,11 @@ impl Walk<'_, '_> {
     }
 
     fn call(&mut self, c: &verus_syn::ExprCall, expect: Option<&Ty>) -> Ty {
+        if self.every.is_some()
+            && matches!(&*c.func, Expr::Path(p) if p.path.is_ident("Ghost") || p.path.is_ident("Tracked"))
+        {
+            return Ty::Unknown; // ghost code runs nothing
+        }
         let args: Vec<Ty> = c.args.iter().map(|a| self.expr(a, None)).collect();
         let Expr::Path(p) = &*c.func else {
             return self.expr(&c.func, None).returned();
@@ -1321,7 +1386,7 @@ impl Walk<'_, '_> {
         let at = pos(last.ident.span());
         match self.target(p, Some(&args)) {
             Found::Fns(fns, on) => {
-                self.record(at, &fns, None, false);
+                self.record_on(at, &fns, &on, false);
                 let fish: Vec<Ty> = written(&last.arguments)
                     .into_iter()
                     .map(|t| self.read(t))
@@ -1396,7 +1461,13 @@ impl Walk<'_, '_> {
         let at = pos(m.method.span());
         match found {
             Found::Fns(fns, on) => {
-                self.record(at, &fns, None, false);
+                match self.rivals(&fns, &on, &name) {
+                    Some(both) => {
+                        let why = "the type has a method of its own and a trait's of this name";
+                        self.record(at, &both, Some(why.to_string()), false);
+                    }
+                    None => self.record_on(at, &fns, &on, false),
+                }
                 self.returns(&fns, &on, &args, fish.as_deref())
             }
             Found::Open(why) => {
@@ -1467,10 +1538,23 @@ impl Walk<'_, '_> {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
+        if let Some(t) = self.value_of_macro(m, expect) {
+            return t;
+        }
         let list =
             verus_syn::punctuated::Punctuated::<Expr, verus_syn::Token![,]>::parse_terminated;
         if let Ok(args) = list.parse2(m.tokens.clone()) {
             let mut item = Ty::Unknown;
+            // `bind!(s, r, s.low())`: a macro of the workspace may bind a name it is given to another value.
+            let binds = self.every.is_some() && !STD_MACROS.contains(&name.as_str());
+            self.locals.push(HashMap::new());
+            for a in args.iter().filter(|_| binds) {
+                if let Expr::Path(p) = a
+                    && let Some(i) = p.path.get_ident()
+                {
+                    self.set(&i.to_string(), Ty::Unknown);
+                }
+            }
             for a in &args {
                 // `format!("{x}", x = f())`: the name is no place.
                 let a = match a {
@@ -1480,6 +1564,7 @@ impl Walk<'_, '_> {
                 let t = self.expr(a, None);
                 item = item.filled(&t);
             }
+            self.locals.pop();
             return match name.as_str() {
                 "vec" => Ty::ext("Vec", vec![item]),
                 "format" => Ty::ext("String", Vec::new()),
@@ -1526,13 +1611,127 @@ impl Walk<'_, '_> {
         Ty::Unknown
     }
 
+    /// Walk what a macro called among items writes.
+    fn items_of_macro(&mut self, m: &verus_syn::Macro, cx: Ctx) {
+        let Some(name) = m.path.segments.last().map(|s| &s.ident) else {
+            return;
+        };
+        let written = self
+            .written_out(m)
+            .and_then(|t| verus_syn::parse2::<verus_syn::File>(t).ok());
+        let Some(f) = written else {
+            return self.not_written(m);
+        };
+        let before = self.enter(pos(name.span()));
+        self.items(&f.items, cx);
+        self.inside_macro = before;
+    }
+
+    /// The value of a macro of the workspace called in an expression; `None`: no such macro.
+    fn value_of_macro(&mut self, m: &verus_syn::Macro, expect: Option<&Ty>) -> Option<Ty> {
+        let at = pos(m.path.segments.last()?.ident.span());
+        if self.ours(m).is_empty() {
+            return None;
+        }
+        let written = self.written_out(m).and_then(|t| {
+            let block = proc_macro2::Group::new(proc_macro2::Delimiter::Brace, t);
+            verus_syn::parse2::<verus_syn::Block>(TokenTree::Group(block).into()).ok()
+        });
+        let Some(b) = written else {
+            self.not_written(m);
+            return Some(Ty::Unknown);
+        };
+        let before = self.enter(at);
+        let t = self.block(&b, expect);
+        self.inside_macro = before;
+        Some(t)
+    }
+
+    /// The macros of the workspace that `m` may call: none by the path of a library, whatever its name.
+    fn ours(&self, m: &verus_syn::Macro) -> Vec<&'n Macro<'a>> {
+        let (Some(all), Some(name)) = (self.every, m.path.segments.last()) else {
+            return Vec::new();
+        };
+        let c = self.env.module.0;
+        let first = m.path.segments[0].ident.to_string();
+        let here = m.path.segments.len() == 1 || ["crate", "self", "super"].contains(&&*first);
+        if !here && !self.names.names_crate(c, &first) {
+            return Vec::new();
+        }
+        all.named(&name.ident.to_string(), c)
+    }
+
+    fn enter(&mut self, at: (u32, u32)) -> Option<((u32, u32), usize)> {
+        let before = self.inside_macro;
+        self.inside_macro = Some(before.map_or((at, 1), |(at, n)| (at, n + 1)));
+        before
+    }
+
+    /// What `name!(input)` writes; `None` when that is not known, or macros call each other without end.
+    fn written_out(&self, m: &verus_syn::Macro) -> Option<TokenStream> {
+        if self.inside_macro.is_some_and(|(_, n)| n > 8) {
+            return None;
+        }
+        let [of] = self.ours(m)[..] else {
+            return None;
+        };
+        of.expand(self.env.module.0, &m.tokens)
+    }
+
+    /// A macro whose text is not known: each call in it, and in what it is given, is one the rule cannot settle.
+    fn not_written(&mut self, m: &verus_syn::Macro) {
+        let before = self.enter(pos(m
+            .path
+            .segments
+            .last()
+            .map_or_else(Span::call_site, |s| s.ident.span())));
+        let bodies: Vec<TokenStream> = self
+            .ours(m)
+            .into_iter()
+            .filter_map(|d| d.text.parse().ok())
+            .collect();
+        for b in bodies.iter().chain([&m.tokens]) {
+            self.tokens(b);
+        }
+        self.inside_macro = before;
+    }
+
     /// Tokens no syntax tree covers (a macro with its own grammar, a `macro_rules!` body): each call in them by its
     /// name is one the rule cannot settle.
     fn tokens(&mut self, ts: &TokenStream) {
         let trees: Vec<TokenTree> = ts.clone().into_iter().collect();
         for (i, t) in trees.iter().enumerate() {
-            let TokenTree::Group(g) = t else { continue };
             let back = |n: usize| i.checked_sub(n).and_then(|j| trees.get(j));
+            let punct = |t: Option<&TokenTree>, c: &str| matches!(t, Some(TokenTree::Punct(p)) if c.contains(p.as_char()));
+            if self.every.is_some()
+                && let TokenTree::Ident(id) = t
+                && !matches!(trees.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+                && !punct(trees.get(i + 1), "!:")
+                && !punct(back(1), "$.")
+                && !matches!(back(1), Some(TokenTree::Ident(k)) if k == "fn")
+            {
+                // A function may be passed on by its name alone.
+                let why = "it is in a macro the rule cannot read".to_string();
+                self.record_open(pos(id.span()), &id.to_string(), None, why, true);
+            }
+            if self.every.is_some()
+                && let TokenTree::Ident(id) = t
+                && punct(trees.get(i + 1), "!")
+                && let Some(TokenTree::Group(g)) = trees.get(i + 2)
+                && let Ok(path) =
+                    verus_syn::parse2::<verus_syn::Path>(TokenTree::Ident(id.clone()).into())
+            {
+                let call = verus_syn::Macro {
+                    path,
+                    bang_token: verus_syn::token::Not::default(),
+                    delimiter: verus_syn::MacroDelimiter::Paren(verus_syn::token::Paren::default()),
+                    tokens: g.stream(),
+                };
+                if self.value_of_macro(&call, None).is_some() {
+                    continue;
+                }
+            }
+            let TokenTree::Group(g) = t else { continue };
             if g.delimiter() == proc_macro2::Delimiter::Parenthesis
                 && let Some(TokenTree::Ident(id)) = back(1)
                 && !matches!(back(2), Some(TokenTree::Ident(k)) if k == "fn")
@@ -1547,6 +1746,93 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// The type's own methods `fns` and its traits' of the same name, when the text does not say which one `x.name(..)` is:
+    /// they take the receiver in different ways, or the type's own is private here or in some builds only.
+    fn rivals(&self, fns: &[usize], on: &Ty, name: &str) -> Option<Vec<usize>> {
+        let Ty::Of(k, _) = on else { return None };
+        self.every?;
+        let own = |&&i: &&usize| {
+            let f = &self.names.fns[i];
+            f.info.impl_trait.is_none() && !f.info.in_trait
+        };
+        if !fns.iter().any(|i| own(&i)) {
+            return None;
+        }
+        let mut all = self.names.of_type.get(&(*k, name))?.clone();
+        // A trait's own body serves the type as well.
+        let with = self.names.traits_with.get(name).into_iter().flatten();
+        for t in with.filter(|&&t| self.names.impls[t].types.contains(k)) {
+            let of_impl = |&i: &usize| self.names.fns[i].of_trait == Some(*t);
+            if !all.iter().any(of_impl) {
+                all.extend(self.names.of_trait.get(&(*t, name)).into_iter().flatten());
+            }
+        }
+        let (mine, traits): (Vec<usize>, Vec<usize>) = all.iter().partition(|i| own(i));
+        let form = self.names.receiver(*mine.first()?);
+        let clear = mine.iter().all(|&i| {
+            self.names.receiver(i) == form
+                && self.names.visible(i, &self.env.module)
+                && !self.names.in_some_builds(i)
+        }) && traits.iter().all(|&i| self.names.receiver(i) == form);
+        (!traits.is_empty() && !clear).then_some(all)
+    }
+
+    /// A settled call of `fns` on a value of type `on`.
+    fn record_on(&mut self, at: (u32, u32), fns: &[usize], on: &Ty, value: bool) {
+        if self.every.is_none() {
+            return self.record(at, fns, None, value);
+        }
+        // A value of any of its trait's types may be meant only where the type is a parameter or `dyn`.
+        let concrete = !matches!(on, Ty::Bound(..));
+        let mut out = Vec::new();
+        for &k in fns {
+            out.extend(self.runs(k, on));
+        }
+        out.sort_unstable();
+        out.dedup();
+        let at = self.inside_macro.map_or(at, |(site, _)| site);
+        self.out.push(Place {
+            at,
+            fns: out,
+            open: None,
+            value,
+            one: concrete,
+            caller: self.caller.clone(),
+        });
+    }
+
+    /// What runs when function `k` is called on `on`: for one a trait declares, the impl's of that type, or that of
+    /// every impl when the type is only known by its traits.
+    fn runs(&self, k: usize, on: &Ty) -> Vec<usize> {
+        let f = &self.names.fns[k];
+        let (true, Some(t)) = (f.info.in_trait, f.of_trait) else {
+            return vec![k];
+        };
+        let all = self.names.of_impls.get(&(t, f.info.name.as_str()));
+        let all = all.map_or(&[][..], Vec::as_slice);
+        let own: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&i| match on {
+                Ty::Of(j, _) => self.names.fns[i].of_type == Some(*j),
+                Ty::Ext(n, _) => {
+                    self.names.fns[i].of_type.is_none()
+                        && self.names.fns[i].info.impl_self.as_ref() == Some(n)
+                }
+                _ => false,
+            })
+            .collect();
+        if !own.is_empty() {
+            return own;
+        }
+        if matches!(on, Ty::Of(..)) && f.info.has_body {
+            return vec![k]; // the trait's own body
+        }
+        let mut out = all.to_vec();
+        out.push(k);
+        out
+    }
+
     /// A settled call: a finding when one of `fns` has a `requires`.
     fn record(&mut self, at: (u32, u32), fns: &[usize], open: Option<String>, value: bool) {
         let fns: Vec<usize> = fns
@@ -1555,11 +1841,13 @@ impl Walk<'_, '_> {
             .filter(|&f| self.needs.of(self.names, f).is_some())
             .collect();
         if !fns.is_empty() {
+            let at = self.inside_macro.map_or(at, |(site, _)| site);
             self.out.push(Place {
                 at,
                 fns,
                 open,
                 value,
+                one: false,
                 caller: self.caller.clone(),
             });
         }
@@ -1577,6 +1865,9 @@ impl Walk<'_, '_> {
     ) {
         let fits = |&f: &usize| {
             let item = &self.names.fns[f];
+            // A name alone is a free function.
+            let free = shape.is_some() || (item.of_type.is_none() && item.of_trait.is_none());
+            let seen = self.names.visible(f, &self.env.module);
             let shape_fits = shape.is_none_or(|(n, dot)| {
                 if dot {
                     item.method && item.arity == n + 1
@@ -1584,7 +1875,7 @@ impl Walk<'_, '_> {
                     item.arity == n
                 }
             });
-            shape_fits && self.names.visible(f, &self.env.module)
+            shape_fits && seen && (free || self.every.is_none())
         };
         let fns: Vec<usize> = self
             .needs
@@ -1593,6 +1884,15 @@ impl Walk<'_, '_> {
             .copied()
             .filter(fits)
             .collect();
+        if self.every.is_some() {
+            let mut out: Vec<usize> = fns
+                .iter()
+                .flat_map(|&k| self.runs(k, &Ty::Unknown))
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            return self.record(at, &out, Some(why), value);
+        }
         self.record(at, &fns, Some(why), value);
     }
 }

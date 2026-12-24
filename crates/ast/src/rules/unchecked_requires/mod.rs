@@ -51,6 +51,8 @@
 //! pending = ["app/legacy"]
 //! ```
 
+pub(crate) mod calls;
+mod expand;
 pub(crate) mod names;
 mod types;
 mod walk;
@@ -174,6 +176,19 @@ impl<'a> Needs<'a> {
             of,
             by_name,
             spoken,
+        }
+    }
+
+    /// Every function counts, as if each had a clause: what [`calls`] asks for.
+    fn every(names: &Names<'a>) -> Self {
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (k, f) in names.fns.iter().enumerate() {
+            by_name.entry(f.info.name.as_str()).or_default().push(k);
+        }
+        Self {
+            of: vec![Some(String::new()); names.fns.len()],
+            by_name,
+            spoken: Vec::new(),
         }
     }
 
@@ -625,7 +640,7 @@ impl AstRule for Rule {
             .into_par_iter()
             .filter_map(|f| {
                 let c = f.crate_index?;
-                let module = Names::module_of(ctx, f);
+                let module = names.module_of(f);
                 let mut uses = uses(f, &names, &needs, &module, verified[c]);
                 // Spec and proof functions run nothing.
                 let ghost = f.fns.iter().filter(|g| g.mode != FnMode::Exec);
@@ -648,6 +663,8 @@ impl AstRule for Rule {
                         self_ty: Ty::Unknown,
                         params: Vec::new(),
                     },
+                    every: None,
+                    inside_macro: None,
                     locals: Vec::new(),
                     caller: String::new(),
                     out: Vec::new(),

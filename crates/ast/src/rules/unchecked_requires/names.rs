@@ -1,5 +1,6 @@
 //! Names of a workspace: which item a path means, across files, re-exports and crates.
 
+use crate::modules::Place;
 use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind, TypeKind, TypeTree};
 use crate::rules::no_feature_cfg_in_verus::match_delim;
 use crate::workspace::WorkspaceCtx;
@@ -7,6 +8,29 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// How deep a chain of `use` items is followed.
 const MAX_USES: usize = 12;
+
+/// The names being looked up, innermost first: `name` as module `at` calls it, `depth` imports deep.
+struct Asked<'t> {
+    at: &'t ModId,
+    name: &'t str,
+    depth: usize,
+    by: Option<&'t Self>,
+}
+
+/// The imports that led to a name.
+type Trail<'t> = Option<&'t Asked<'t>>;
+
+/// Is this name of this module what is being looked up already? An import that leads back to itself adds nothing.
+fn asked(trail: Trail<'_>, at: &ModId, name: &str) -> bool {
+    let mut t = trail;
+    while let Some(a) = t {
+        if a.name == name && a.at == at {
+            return true;
+        }
+        t = a.by;
+    }
+    false
+}
 
 /// What a path means.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +168,8 @@ pub struct Names<'a> {
     pub of_type: HashMap<(usize, &'a str), Vec<usize>>,
     /// Functions a trait declares, by trait and name.
     pub of_trait: HashMap<(usize, &'a str), Vec<usize>>,
+    /// The functions of the impls of a trait, by trait and name.
+    pub of_impls: HashMap<(usize, &'a str), Vec<usize>>,
     /// Traits that declare a function of this name.
     pub traits_with: HashMap<&'a str, Vec<usize>>,
     /// `type Name = ..` of trait impls, by implementing type and name, with the impl's module.
@@ -157,12 +183,24 @@ pub struct Names<'a> {
     mode: FnMode,
     /// Test code counts: its functions, and what only tests depend on.
     tests: bool,
+    /// Per file, the lines of the `use` items that are not in the build asked about.
+    hidden: HashMap<&'a str, HashSet<u32>>,
+    /// Per crate, the crates outside the workspace that its code can name. `None`: not asked for, and a path that starts with
+    /// a name nothing explains is taken to start in one.
+    outside: Option<Vec<HashSet<String>>>,
+    /// The module path of each file.
+    homes: HashMap<&'a str, String>,
+    /// Files that only some builds compile, by the `cfg` on their `mod`.
+    gated: HashSet<String>,
 }
 
 /// The module path of a file, from its place in its crate.
 fn file_module(dir: &str, path: &str) -> String {
     let rel = path.strip_prefix(dir).unwrap_or(path);
     let rel = rel.trim_start_matches('/');
+    if rel == "build.rs" {
+        return String::new(); // the build script; `src/build.rs` is a module
+    }
     let rel = rel.strip_prefix("src/").unwrap_or(rel);
     let rel = rel.strip_suffix(".rs").unwrap_or(rel);
     let mut segs: Vec<&str> = rel.split('/').collect();
@@ -174,10 +212,67 @@ fn file_module(dir: &str, path: &str) -> String {
             String::new()
         };
     }
-    if matches!(segs.last(), Some(&("mod" | "lib" | "main" | "build"))) {
+    if matches!(segs.last(), Some(&("mod" | "lib" | "main"))) {
         segs.pop();
     }
     segs.join("::")
+}
+
+/// The module path of each file, by the `mod` items that lead to it from a file with none: `#[path]` gives a file another
+/// name than its own. One that no `mod` leads to has the path its place suggests.
+fn homes<'a>(ctx: &WorkspaceCtx<'a>) -> HashMap<&'a str, String> {
+    let files: HashMap<&str, &'a ParsedFile> =
+        ctx.ws.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut out: HashMap<&'a str, String> = HashMap::new();
+    let mut todo: Vec<(&'a ParsedFile, Place)> = Vec::new();
+    for f in &ctx.ws.files {
+        let Some(c) = f.crate_index else { continue };
+        if file_module(&ctx.crates()[c].dir, &f.path).is_empty() {
+            out.insert(&f.path, String::new());
+            todo.push((f, Place::root(&f.path)));
+        }
+    }
+    // A file that two `mod`s lead to is where the one without a `#[path]` puts it.
+    let mut late: Vec<(&'a ParsedFile, Place, String)> = Vec::new();
+    loop {
+        let Some((f, place)) = todo.pop() else {
+            let Some((g, place, module)) = late.pop() else {
+                break;
+            };
+            if !out.contains_key(g.path.as_str()) {
+                out.insert(&g.path, module);
+                todo.push((g, place));
+            }
+            continue;
+        };
+        for m in f.mods.iter().filter(|m| m.external) {
+            let mut inside = out[f.path.as_str()].clone();
+            for (name, _) in &m.inline {
+                inside = join(&inside, name);
+            }
+            let module = join(&inside, m.name.trim_start_matches("r#"));
+            for to in place.candidates(m).into_iter().flatten() {
+                if let Some(&g) = files.get(to.path.as_str())
+                    && g.crate_index == f.crate_index
+                    && !out.contains_key(g.path.as_str())
+                {
+                    if m.path_attr.is_some() || !m.cfg_paths.is_empty() {
+                        late.push((g, to.place, module.clone()));
+                    } else {
+                        out.insert(&g.path, module.clone());
+                        todo.push((g, to.place));
+                    }
+                }
+            }
+        }
+    }
+    for f in &ctx.ws.files {
+        if let Some(c) = f.crate_index {
+            out.entry(&f.path)
+                .or_insert_with(|| file_module(&ctx.crates()[c].dir, &f.path));
+        }
+    }
+    out
 }
 
 /// A file's inline modules: first line, last line, name.
@@ -308,6 +403,23 @@ fn type_parameters(toks: &[Tok]) -> Vec<String> {
 }
 
 /// The visibility of the function whose name is at `at`, read from the tokens before it.
+/// Is `info` written in the body of another function of its own `impl` or trait? The parser's facts give it their type, but
+/// it is a free function.
+fn nested(f: &ParsedFile, info: &FnInfo) -> bool {
+    if info.impl_self.is_none() && !info.in_trait {
+        return false;
+    }
+    let at = (info.line, info.col);
+    let around = f.fns.iter().filter(|g| {
+        g.body_span
+            .is_some_and(|(open, close)| open < at && at < close)
+    });
+    let of = |g: &FnInfo| (g.impl_self.clone(), g.impl_trait.clone(), g.in_trait);
+    around
+        .max_by_key(|g| (g.line, g.col))
+        .is_some_and(|g| of(g) == of(info))
+}
+
 fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
     if info.in_trait || info.impl_trait.is_some() || info.declared_pub {
         return Vis::Open;
@@ -410,6 +522,34 @@ fn dep_names(ctx: &WorkspaceCtx<'_>, tests: bool) -> Vec<HashMap<String, usize>>
     out
 }
 
+/// Per crate, the crates outside the workspace that its code can name: the libraries and its manifest's dependencies.
+fn outside_crates(ctx: &WorkspaceCtx<'_>) -> Vec<HashSet<String>> {
+    let of = |c: &crate::workspace::CrateInfo| {
+        let path = format!("{}/Cargo.toml", c.dir);
+        let text = ctx.read(path.trim_start_matches('/'));
+        let doc: toml::Table = text
+            .and_then(|t| toml::from_str(&t).ok())
+            .unwrap_or_default();
+        let mut out: HashSet<String> = LIBRARIES.map(String::from).into();
+        out.extend(["proc_macro".to_string(), "test".to_string()]);
+        let targets = doc.get("target").and_then(toml::Value::as_table);
+        let tables = targets.into_iter().flat_map(|t| t.values());
+        for t in std::iter::once(&doc).chain(tables.filter_map(toml::Value::as_table)) {
+            for kind in ["dependencies", "build-dependencies", "dev-dependencies"] {
+                let names = t.get(kind).and_then(toml::Value::as_table);
+                out.extend(
+                    names
+                        .into_iter()
+                        .flat_map(|n| n.keys())
+                        .map(|k| k.replace('-', "_")),
+                );
+            }
+        }
+        out
+    };
+    ctx.crates().iter().map(of).collect()
+}
+
 fn closure_of(deps: &[HashMap<String, usize>]) -> Vec<BTreeSet<usize>> {
     (0..deps.len())
         .map(|start| {
@@ -458,8 +598,24 @@ impl<'a> Names<'a> {
         Self::of_mode(ctx, FnMode::Exec, false)
     }
 
+    /// As [`Self::new`], without the `use` items at the lines `hidden` lists for a file. A path starts outside the workspace only
+    /// when its first name is a library's or a crate its manifest depends on.
+    pub fn without(ctx: &WorkspaceCtx<'a>, hidden: HashMap<&'a str, HashSet<u32>>) -> Self {
+        Self::index(ctx, FnMode::Exec, false, hidden, true)
+    }
+
     /// Index the workspace with its functions of `mode`; with `tests`, test code too.
     pub fn of_mode(ctx: &WorkspaceCtx<'a>, mode: FnMode, tests: bool) -> Self {
+        Self::index(ctx, mode, tests, HashMap::new(), false)
+    }
+
+    fn index(
+        ctx: &WorkspaceCtx<'a>,
+        mode: FnMode,
+        tests: bool,
+        hidden: HashMap<&'a str, HashSet<u32>>,
+        strict: bool,
+    ) -> Self {
         let deps = dep_names(ctx, tests);
         let reach = closure_of(&deps);
         let mut n = Names {
@@ -470,6 +626,7 @@ impl<'a> Names<'a> {
             impls: Vec::new(),
             of_type: HashMap::new(),
             of_trait: HashMap::new(),
+            of_impls: HashMap::new(),
             traits_with: HashMap::new(),
             assoc: HashMap::new(),
             modules: HashMap::new(),
@@ -477,6 +634,14 @@ impl<'a> Names<'a> {
             reach,
             mode,
             tests,
+            hidden,
+            homes: homes(ctx),
+            outside: strict.then(|| outside_crates(ctx)),
+            gated: (ctx.ws)
+                .gated_module_files(&|_, m| !m.cfg_features.is_empty())
+                .into_iter()
+                .map(|(path, ..)| path.to_string())
+                .collect(),
         };
         let files: Vec<&'a ParsedFile> = ctx
             .ws
@@ -490,7 +655,7 @@ impl<'a> Names<'a> {
                 let c = f.crate_index.unwrap_or(0);
                 (
                     c,
-                    file_module(&ctx.crates()[c].dir, &f.path),
+                    n.homes.get(f.path.as_str()).cloned().unwrap_or_default(),
                     inline_modules(f),
                 )
             })
@@ -614,8 +779,13 @@ impl<'a> Names<'a> {
     /// The `use` items of one file; `at`: the module of a line.
     fn imports(&mut self, f: &'a ParsedFile, at: &impl Fn(u32) -> ModId) {
         let renamed: HashSet<(u32, u32)> = f.use_renames.iter().map(|r| (r.line, r.col)).collect();
+        let hidden = self
+            .hidden
+            .get(f.path.as_str())
+            .cloned()
+            .unwrap_or_default();
         for u in &f.use_paths {
-            if renamed.contains(&(u.line, u.col)) {
+            if renamed.contains(&(u.line, u.col)) || hidden.contains(&u.line) {
                 continue;
             }
             let m = self.modules.entry(at(u.line)).or_default();
@@ -627,7 +797,7 @@ impl<'a> Names<'a> {
             let name = path.rsplit("::").next().unwrap_or(path);
             m.uses.entry(name).or_default().push(path.to_string());
         }
-        for r in &f.use_renames {
+        for r in f.use_renames.iter().filter(|r| !hidden.contains(&r.line)) {
             let m = self.modules.entry(at(r.line)).or_default();
             let mut path = r.path.clone();
             if r.name != "self" {
@@ -801,11 +971,14 @@ impl<'a> Names<'a> {
             .filter(|g| g.mode == mode && (tests || !f.is_test_line(g.line)))
         {
             let module = (c, module_at(base, inline, info.line));
-            let of_type = info.impl_self.as_deref().and_then(|t| {
+            let nested = nested(f, info);
+            let of_type = info.impl_self.as_deref().filter(|_| !nested).and_then(|t| {
                 let me = selves.entry((module.clone(), t));
                 *me.or_insert_with(|| self.self_type(&module, t).0)
             });
-            let of_trait = if info.in_trait {
+            let of_trait = if nested {
+                None
+            } else if info.in_trait {
                 let above = traits.iter().filter(|(l, _)| *l <= info.line);
                 above.max().map(|&(_, k)| k)
             } else {
@@ -830,7 +1003,13 @@ impl<'a> Names<'a> {
                     with.push(t);
                 }
             }
-            if !info.in_trait && info.impl_self.is_none() && info.impl_trait.is_none() {
+            if !info.in_trait
+                && let Some(t) = of_trait
+            {
+                self.of_impls.entry((t, &info.name)).or_default().push(k);
+            }
+            let owned = info.in_trait || info.impl_self.is_some() || info.impl_trait.is_some();
+            if nested || !owned {
                 self.modules
                     .entry(module.clone())
                     .or_default()
@@ -908,17 +1087,15 @@ impl<'a> Names<'a> {
     }
 
     /// The module of file `f`.
-    pub fn module_of(ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> ModId {
+    pub fn module_of(&self, f: &ParsedFile) -> ModId {
         let c = f.crate_index.unwrap_or(0);
-        (c, file_module(&ctx.crates()[c].dir, &f.path))
+        let home = self.homes.get(f.path.as_str());
+        (c, home.cloned().unwrap_or_default())
     }
 
     /// The module of each line of file `f`, its inline modules counted.
-    pub fn module_by_line<'f>(
-        ctx: &WorkspaceCtx<'_>,
-        f: &'f ParsedFile,
-    ) -> impl Fn(u32) -> ModId + 'f {
-        let (c, base) = Self::module_of(ctx, f);
+    pub fn module_by_line<'f>(&self, f: &'f ParsedFile) -> impl Fn(u32) -> ModId + use<'f> {
+        let (c, base) = self.module_of(f);
         let inline = inline_modules(f);
         move |line| (c, module_at(&base, &inline, line))
     }
@@ -929,6 +1106,29 @@ impl<'a> Names<'a> {
         let at = |line: u32| (base.0, module_at(&base.1, &inline, line));
         let all = inline.iter().map(|&(first, ..)| at(first));
         all.filter(|m| self.modules.contains_key(m)).collect()
+    }
+
+    /// How method `k` takes its receiver: `self`, `&self`, `&mutself`, or another form as written.
+    pub fn receiver(&self, k: usize) -> &str {
+        let sig = self.fns[k].info.signature.as_str();
+        let end = sig.find("self").map_or(0, |i| i + 4);
+        let from = sig[..end].rfind(['(', ',']).map_or(0, |i| i + 1);
+        let form = &sig[from..end];
+        if sig[end..].starts_with(':') {
+            sig // `self: Box<Self>`: like no other
+        } else {
+            form.trim_start_matches("mut")
+        }
+    }
+
+    /// Do only some builds have function `k`?
+    pub fn in_some_builds(&self, k: usize) -> bool {
+        let f = &self.fns[k];
+        let line = f.info.line;
+        f.info.attrs.iter().any(|a| a == "cfg")
+            || (f.file.feature_spans.iter()).any(|(a, b, _)| *a <= line && line <= *b)
+            || f.file.attrs.iter().any(|a| a.inner && a.path == "cfg")
+            || self.gated.contains(&f.file.path)
     }
 
     /// May code in `module` name function `k`?
@@ -946,6 +1146,11 @@ impl<'a> Names<'a> {
         f.module.0 == c || f.vis == Vis::Open && self.reaches(c, f.module.0)
     }
 
+    /// Is `name` a crate of the workspace, as crate `c` writes it?
+    pub fn names_crate(&self, c: usize, name: &str) -> bool {
+        self.deps[c].contains_key(name)
+    }
+
     /// Does crate `c` depend on crate `on` (or is it the same)?
     pub fn reaches(&self, c: usize, on: usize) -> bool {
         self.reach[c].contains(&on)
@@ -954,13 +1159,10 @@ impl<'a> Names<'a> {
     /// What `path` (segments joined by `::`, no generic arguments) means in `module`. Empty: nothing
     /// known answers to it. Several: the name is declared more than once (`cfg` twins).
     pub fn path(&self, module: &ModId, path: &str) -> Vec<Def> {
-        self.follow(module, path, 0)
+        self.follow(module, path, None)
     }
 
-    fn follow(&self, module: &ModId, path: &str, depth: usize) -> Vec<Def> {
-        if depth > MAX_USES {
-            return Vec::new();
-        }
+    fn follow(&self, module: &ModId, path: &str, trail: Trail<'_>) -> Vec<Def> {
         let mut segs = path
             .split("::")
             .filter(|s| !s.is_empty())
@@ -976,7 +1178,7 @@ impl<'a> Names<'a> {
             "self" => vec![Def::Mod(module.clone())],
             "super" => vec![Def::Mod((module.0, parent(&module.1)))],
             _ => {
-                let mut d = self.lookup(module, first, depth, ghost && segs.peek().is_none());
+                let mut d = self.lookup(module, first, trail, ghost && segs.peek().is_none());
                 if d.is_empty() {
                     d.extend(
                         self.deps[module.0]
@@ -996,7 +1198,7 @@ impl<'a> Names<'a> {
             for d in here {
                 match d {
                     Def::Mod(m) if s == "super" => next.push(Def::Mod((m.0, parent(&m.1)))),
-                    Def::Mod(m) => next.extend(self.lookup(&m, s, depth, every)),
+                    Def::Mod(m) => next.extend(self.lookup(&m, s, trail, every)),
                     Def::Type(k) => next.push(Def::OfType(k, s.to_string())),
                     Def::Trait(k) => next.push(Def::OfTrait(k, s.to_string())),
                     Def::Ext(_) => next.push(Def::Ext(s.to_string())),
@@ -1009,7 +1211,7 @@ impl<'a> Names<'a> {
     }
 
     /// What module `m` itself calls `name`: its items and its imports by name.
-    fn own(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
+    fn own(&self, m: &ModId, name: &str, trail: Trail<'_>) -> Vec<Def> {
         let Some(module) = self.modules.get(m) else {
             return Vec::new();
         };
@@ -1022,7 +1224,14 @@ impl<'a> Names<'a> {
         if module.subs.contains(name) {
             out.push(Def::Mod((m.0, join(&m.1, name))));
         }
-        for p in module.uses.get(name).into_iter().flatten() {
+        let here = Asked {
+            at: m,
+            name,
+            depth: trail.map_or(0, |t| t.depth) + 1,
+            by: trail,
+        };
+        let again = here.depth > MAX_USES || asked(trail, m, name);
+        for p in (module.uses.get(name).into_iter().flatten()).filter(|_| !again) {
             // `use name;` or `use name::{self}` of a crate: not this same import again.
             let found = if p == name {
                 self.deps[m.0]
@@ -1031,14 +1240,18 @@ impl<'a> Names<'a> {
                     .into_iter()
                     .collect()
             } else {
-                self.import(m, p, depth + 1)
+                self.import(m, p, Some(&here))
             };
             // An import that leads nowhere is outside only when its path starts outside: one of the workspace is an item
             // the rule cannot see (a macro writes it), and stays unexplained.
             let head = p.split("::").next().unwrap_or(p);
             let ours = ["crate", "self", "super"].contains(&head)
                 || self.deps[m.0].contains_key(head)
-                || module.subs.contains(head);
+                || module.subs.contains(head)
+                || self
+                    .outside
+                    .as_ref()
+                    .is_some_and(|o| !o[m.0].contains(head));
             if found.is_empty() && !ours {
                 out.push(Def::Ext(p.rsplit("::").next().unwrap_or(p).to_string()));
             }
@@ -1050,8 +1263,8 @@ impl<'a> Names<'a> {
 
     /// What `name` means in module `m`: its own items and imports, else what its globs bring in, nearest first. With `every`,
     /// what all of them bring in that `m` may name: only one can be meant, and the nearest may be private.
-    fn lookup(&self, m: &ModId, name: &str, depth: usize, every: bool) -> Vec<Def> {
-        let mut out = self.own(m, name, depth);
+    fn lookup(&self, m: &ModId, name: &str, trail: Trail<'_>, every: bool) -> Vec<Def> {
+        let mut out = self.own(m, name, trail);
         if !out.is_empty() {
             return out;
         }
@@ -1066,7 +1279,7 @@ impl<'a> Names<'a> {
             {
                 match d {
                     Def::Mod(t) if seen.insert(t) => {
-                        let own = self.own(t, name, depth);
+                        let own = self.own(t, name, trail);
                         // What a module itself calls by this name hides what its globs bring in.
                         if own.is_empty() || !every {
                             next.push(t);
@@ -1108,7 +1321,7 @@ impl<'a> Names<'a> {
         if let Some(uses) = uses {
             return uses.iter().all(|p| library(p));
         }
-        let meant = self.lookup(module, &head, 0, false);
+        let meant = self.lookup(module, &head, None, false);
         if library(path) {
             return meant.is_empty();
         }
@@ -1125,8 +1338,11 @@ impl<'a> Names<'a> {
                 .iter()
                 .filter(|(_, m)| !m.globs.is_empty())
                 .map(|(id, m)| {
-                    let mut to: Vec<Def> =
-                        m.globs.iter().flat_map(|g| self.import(id, g, 1)).collect();
+                    let mut to: Vec<Def> = m
+                        .globs
+                        .iter()
+                        .flat_map(|g| self.import(id, g, None))
+                        .collect();
                     to.retain(|d| matches!(d, Def::Mod(t) if t != id) || matches!(d, Def::Type(_)));
                     (id.clone(), to)
                 })
@@ -1140,10 +1356,7 @@ impl<'a> Names<'a> {
     }
 
     /// The path of a `use` item: its first segment is a crate, `crate`/`self`/`super`, or a local name.
-    fn import(&self, m: &ModId, path: &str, depth: usize) -> Vec<Def> {
-        if depth > MAX_USES {
-            return Vec::new();
-        }
+    fn import(&self, m: &ModId, path: &str, trail: Trail<'_>) -> Vec<Def> {
         let first = path.split("::").next().unwrap_or(path);
         // A local import bound to the same name as the path's own first segment would loop: go by the crate.
         if let Some(&c) = self.deps[m.0].get(first) {
@@ -1152,10 +1365,10 @@ impl<'a> Names<'a> {
             return if rest.is_empty() {
                 vec![Def::Mod(root)]
             } else {
-                self.follow(&root, &format!("self::{rest}"), depth)
+                self.follow(&root, &format!("self::{rest}"), trail)
             };
         }
-        self.follow(m, path, depth)
+        self.follow(m, path, trail)
     }
 
     /// Is `name` a variant of enum `k`?

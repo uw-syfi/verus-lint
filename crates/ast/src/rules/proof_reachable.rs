@@ -2,8 +2,8 @@
 //! theorem) through calls, so no lemma is dead weight that a proof effort keeps alive by hand.
 //!
 //! A lemma nothing reachable calls costs review and solver time and can mislead a reader into
-//! thinking a fact is used. This rule finds such lemmas. It shares the call graph and name
-//! resolution of rule `planted_controls_reached` (see that module for how a mention resolves),
+//! thinking a fact is used. This rule finds such lemmas. It shares the call graph of rule
+//! `planted_controls_reached` (see the end of that module's text for how a mention resolves here),
 //! with these differences:
 //!
 //! * **Roots** (`roots`, required): globs matching a function's name (`compose_simt`), or a

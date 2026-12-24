@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.89
+
+- `planted_controls_reached` settles what a call means by types and imports, with the walk of `unchecked_requires`, and no
+  longer by the function's bare name. `AtomicU64::load`, a builder's `.build()` or another type's `.open(..)` no longer count
+  as calls of the workspace's functions of the same name, nor does a field's name. A `macro_rules!` of the workspace is
+  written out where it is called. A call the text does not settle counts for nothing: a function that only such calls lead to
+  is a finding that names the call and the reason, and needs an `allow` entry or a written type. A workspace whose checks
+  were reached by a shared name only gets new findings. `proof_reachable` resolves as before.
+- `unchecked_requires` and `restrict_reveal`: an import that leads back to itself is followed once; a file `src/build.rs` is
+  the module `build`, not the build script; a function nested in a method is a free function; `Trait::new(x)` is no longer
+  taken for a function of the type of `x`.
+
 ## 0.8.88
 
 - `unread_mod` also refuses a source file of a member crate that no crate root leads to, by `mod` or by an `include!` with
