@@ -1595,7 +1595,9 @@ impl Rule {
         let mut k = open + 1;
         while k < close {
             if toks[k].is_ident("impl")
-                && toks[k - 1].kind != TokKind::Ident
+                && (toks[k - 1].kind != TokKind::Ident
+                    || toks[k - 1].is_ident("unsafe")
+                    || toks[k - 1].is_ident("default"))
                 && !toks[k - 1].is_punct(">")
                 && !toks[k - 1].is_punct(":")
                 && let Some(body) = (k + 1..close)
@@ -2063,7 +2065,10 @@ impl Rule {
                     None
                 };
                 let (words, names) = match (owner, body) {
-                    (Some(o), _) => (&mut nodes[o].mentions, &mut nodes[o].macros),
+                    (Some(o), _) => {
+                        let node = &mut nodes[o];
+                        (&mut node.mentions, &mut node.macros)
+                    }
                     (None, Some((_, _, body, fns))) => {
                         match fns.iter_mut().find(|f| f.first <= at && at <= f.last) {
                             Some(f) => (&mut f.found.mentions, &mut f.found.macros),
@@ -2404,6 +2409,8 @@ impl<'g, 'a> Reach<'g, 'a> {
     /// `planted_controls_reached` only).
     fn run_from(&mut self, starts: &[usize]) -> Vec<bool> {
         let graph = self.graph;
+        self.macros_used.clear();
+        self.macro_fns_ran.clear();
         let mut ran = vec![false; graph.nodes.len()];
         let mut todo: Vec<Step<'a>> = starts.iter().map(|&k| Step::Node(k)).collect();
         todo.extend(graph.top.iter().map(|&m| Step::Mention(m, None)));
@@ -3139,6 +3146,7 @@ impl Rule {
         }
         let graph = reach.graph;
         let callers = unrun_callers(reach, ran);
+        let in_macros = unrun_macro_callers(reach);
         let help = self.p.help.clone().unwrap_or_else(|| {
             "call the check where the program needs it, or delete it with its control; until then list it in \
              `allow` with a reason"
@@ -3156,17 +3164,23 @@ impl Rule {
                 })
                 .map(|c| format!("`{c}`"))
                 .collect();
+            let mut why = unrun_why(graph, &callers, k, "nothing outside tests calls");
+            if !callers.contains_key(&k)
+                && let Some(places) = in_macros.get(node.info.name.as_str())
+            {
+                let places: Vec<&str> = places.iter().take(3).map(String::as_str).collect();
+                why = format!("{why}, but for {}", places.join(", "));
+            }
             out.push(
                 Diagnostic::at(
                     &node.file.path,
                     node.info.line,
                     node.info.col,
                     format!(
-                        "{}::{}: exec function guarded by planted control {} never runs outside tests: {}",
+                        "{}::{}: exec function guarded by planted control {} never runs outside tests: {why}",
                         node.file.path,
                         node.qualified(),
                         controls.join(", "),
-                        unrun_why(graph, &callers, k, "nothing outside tests calls")
                     ),
                 )
                 .help(help.clone()),
@@ -3189,6 +3203,37 @@ fn unrun_callers(reach: &mut Reach<'_, '_>, ran: &[bool]) -> HashMap<usize, Vec<
         }
     }
     callers
+}
+
+/// Per name, the places in macro bodies that mention it and do not run, for the message.
+fn unrun_macro_callers<'a>(reach: &Reach<'_, 'a>) -> HashMap<&'a str, BTreeSet<String>> {
+    let mut out: HashMap<&'a str, BTreeSet<String>> = HashMap::new();
+    for (&name, bodies) in &reach.graph.macros {
+        let used = reach.macros_used.contains(name);
+        for (b, body) in bodies.iter().enumerate() {
+            let unused = format!("the macro `{name}`, which no code that runs uses");
+            if !used {
+                for m in &body.mentions {
+                    out.entry(m.name()).or_default().insert(unused.clone());
+                }
+            }
+            for (f, func) in body.fns.iter().enumerate() {
+                if reach.macro_fns_ran.contains(&(name, b, f)) {
+                    continue;
+                }
+                let place = match func.name {
+                    Some(n) if used => {
+                        format!("`{n}` in the macro `{name}`, which no code that runs calls")
+                    }
+                    _ => unused.clone(),
+                };
+                for m in &func.mentions {
+                    out.entry(m.name()).or_default().insert(place.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `(file, line, Type::name)` of a node, for a message.
@@ -4082,8 +4127,134 @@ mod tests {
             (MAIN, main),
         ];
         assert_eq!(run(&files, ""), Vec::<String>::new());
-        let mac = "macro_rules! m { () => { window_ok(1) } }\nfn main() {}\n";
+        let mac = "macro_rules! m { () => { window_ok(1) } }\nfn main() { m!(); }\n";
         assert_eq!(run(&[(LIB, CHECK), (MAIN, mac)], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_macro_body_is_read_where_the_macro_is_used() {
+        const GLUE: &str = "boot/src/glue.rs";
+        let none = Vec::<String>::new();
+        let mac = "#[macro_export]\nmacro_rules! m { () => { window_ok(1) } }\n";
+        // No code uses it, or only a test does.
+        let d = run(&[(LIB, CHECK), (GLUE, mac), (MAIN, "fn main() {}\n")], "");
+        assert!(
+            d.len() == 1
+                && d[0].contains(
+                    "nothing calls it, but for the macro `m`, which no code that runs uses"
+                ),
+            "{d:#?}"
+        );
+        for main in [
+            "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { m!(); }\n}\n",
+            "fn idle() { m!(); }\nfn main() {}\n",
+            "macro_rules! n { () => { m!() } }\nfn main() {}\n",
+        ] {
+            let d = run(&[(LIB, CHECK), (GLUE, mac), (MAIN, main)], "");
+            assert_eq!(d.len(), 1, "{main}: {d:#?}");
+        }
+        for main in [
+            "fn idle() { m!(); }\nfn main() { idle(); }\n",
+            "fn main() { boot::m! {} }\n",
+            "static OK: bool = m!();\nfn main() {}\n",
+            // Through another macro, handed to another macro, and under another name.
+            "macro_rules! n { () => { m!() } }\nfn main() { n!(); }\n",
+            "macro_rules! each { ($f:ident) => { $f!() } }\nfn main() { each!(m); }\n",
+            "use boot::m as fits;\nfn main() { fits!(); }\n",
+        ] {
+            let d = run(&[(LIB, CHECK), (GLUE, mac), (MAIN, main)], "");
+            assert_eq!(d, none, "{main}");
+        }
+    }
+
+    /// The glue macro's text, with `sig` for its function's signature, in an impl of `of`.
+    fn glue(of: &str, sig: &str) -> String {
+        format!(
+            "macro_rules! glue {{ ($s:ident) => {{\n    pub struct $s;\n    impl {of} for $s {{\n        \
+             {sig} -> bool {{ window_ok(1) }}\n    }}\n}} }}\n"
+        )
+    }
+
+    fn with_glue(glue: &str, main: &str) -> Vec<String> {
+        let lib = format!("{CHECK}pub trait Hosted {{\n    fn submit(&self) -> bool;\n}}\n");
+        run(&[(LIB, &lib), ("boot/src/glue.rs", glue), (MAIN, main)], "")
+    }
+
+    #[test]
+    fn a_function_in_a_macro_runs_when_run_code_mentions_its_name() {
+        let none = Vec::<String>::new();
+        let hosted = glue("$crate::Hosted", "fn submit(&self)");
+        // The macro is used, and nothing that runs calls `submit`: the server lost its call.
+        let d = with_glue(&hosted, "glue! { Session }\nfn main() {}\n");
+        assert!(
+            d.len() == 1
+                && d[0].contains(
+                    "but for `submit` in the macro `glue`, which no code that runs calls"
+                ),
+            "{d:#?}"
+        );
+        for main in [
+            "glue! { Session }\nfn idle() { s.submit(); }\nfn main() {}\n",
+            // The call is there, and the macro is not used.
+            "fn main() { s.submit(); }\n",
+        ] {
+            assert_eq!(with_glue(&hosted, main).len(), 1, "{main}");
+        }
+        for main in [
+            "glue! { Session }\nfn main() { s.submit(); }\n",
+            "fn main() { s.submit(); }\nglue! { Session }\n",
+            "glue! { Session }\nfn main() { step(); }\nfn step() { s.submit(); }\n",
+        ] {
+            assert_eq!(with_glue(&hosted, main), none, "{main}");
+        }
+    }
+
+    #[test]
+    fn a_function_in_a_macro_that_others_call_runs_with_the_macro() {
+        let main = "glue! { Session }\nfn main() {}\n";
+        let none = Vec::<String>::new();
+        // The compiler calls a method of a trait that the workspace does not define; one that the macro is given may be such.
+        for of in ["Drop", "std::fmt::Display", "Iterator<Item = u8>", "$t"] {
+            let d = with_glue(&glue(of, "fn submit(&self)"), main);
+            assert_eq!(d, none, "{of}");
+        }
+        for sig in [
+            "fn $f(&self)",
+            "fn main()",
+            "extern \"C\" fn submit()",
+            "#[no_mangle]\n        fn submit()",
+        ] {
+            let d = with_glue(&glue("$crate::Hosted", sig), main);
+            assert_eq!(d, none, "{sig}");
+        }
+        // Test and planted functions in it call nothing.
+        for attr in [
+            "#[test]",
+            "#[cfg(test)]",
+            "#[cfg(feature = \"mut-window\")]",
+        ] {
+            let text = glue(
+                "$crate::Hosted",
+                &format!("{attr}\n        fn submit(&self)"),
+            );
+            let d = with_glue(&text, "glue! { Session }\nfn main() { s.submit(); }\n");
+            assert_eq!(d.len(), 1, "{attr}: {d:#?}");
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_macro_are_its_own_or_of_one_function_in_it() {
+        let none = Vec::<String>::new();
+        // A brace group in a clause is not the body.
+        let text = "macro_rules! glue { () => {\n    fn a(x: u64) -> bool\n        requires match x { 0 => true, _ => false } == true,\n    \
+                    { window_ok(x) }\n    fn b() { a(1); }\n} }\n";
+        assert_eq!(with_glue(text, "glue!();\nfn main() {}\n").len(), 1);
+        assert_eq!(with_glue(text, "glue!();\nfn main() { b(); }\n"), none);
+        // What stands outside its functions runs with the macro.
+        let text =
+            "macro_rules! glue { () => {\n    fn b() {}\n    static T: bool = window_ok(1);\n} }\n";
+        assert_eq!(with_glue(text, "glue!();\nfn main() {}\n"), none);
+        assert_eq!(with_glue(text, "fn main() {}\n").len(), 1);
     }
 
     #[test]
