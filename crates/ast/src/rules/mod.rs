@@ -56,12 +56,13 @@ mod tautology;
 pub mod tcb_boundary;
 pub mod type_invariant_construction;
 pub mod typed_field_reads;
+pub mod unchecked_requires;
 pub mod wall_clock_asserts;
 
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [(&'static str, &'static str, crate::Factory); 51] = [
+    let all: [(&'static str, &'static str, crate::Factory); 52] = [
         (
             doc_link_targets::ID,
             doc_link_targets::SUMMARY,
@@ -284,6 +285,11 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             asserted_causes::ID,
             asserted_causes::SUMMARY,
             asserted_causes::factory,
+        ),
+        (
+            unchecked_requires::ID,
+            unchecked_requires::SUMMARY,
+            unchecked_requires::factory,
         ),
         (
             wall_clock_asserts::ID,

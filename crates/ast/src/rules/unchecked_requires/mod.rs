@@ -1,0 +1,336 @@
+//! `unchecked_requires`: code Verus does not check calls no function that has a `requires`.
+//!
+//! Verus checks a `requires` only at the calls it verifies. A call from plain Rust, or from the body of an
+//! `external_body` function, is checked by nobody: `rustc` erases the clause, and the callee's proof then rests on
+//! something no one shows. This rule finds each such place.
+//!
+//! **The functions with a `requires`.** An exec function inside `verus!`, in a crate Verus compiles
+//! (`[package.metadata.verus] verify = true`), outside test code, whose `requires` says something: a conjunct `true`
+//! says nothing, and neither does a type's own `#[verifier::type_invariant]` function applied to `self` or a
+//! parameter (every value of the type has it). An impl's method has the `requires` of the trait that declares it.
+//!
+//! **The callers.** The body of a function (and the value of a `const` or `static`) outside `verus!`; one marked
+//! `verifier::external_body` or `verifier::external` (or inside an item marked so), or compiled only without Verus
+//! (`cfg(not(verus_keep_ghost))`); and every exec function of a crate Verus does not compile. Test code is judged only
+//! with `tests = true`.
+//!
+//! **What a call means.** The rule reads syntax and has no compiler. It resolves a path through imports, renames,
+//! globs, re-exports, aliases and crates, and finds a receiver's type from what is written: parameters, `self`, fields,
+//! annotated `let`s, the declared return types of the workspace's functions, and a table of standard methods. Three ends:
+//!
+//! * the call reaches a function with a `requires`: a finding, with the clause;
+//! * it reaches something else: nothing;
+//! * it is not settled, and a function with a `requires` that this code can name has its name, its number of arguments
+//!   and its form: a finding that says so and lists those functions. A last finding counts these. Writing the
+//!   receiver's type (`let x: T = ..`) settles one.
+//!
+//! A function that is named without being called (passed on as a value) counts at the place that names it.
+//!
+//! **Not seen.** A call whose callee's name is not in the source (`paste!`, `include!`); a `requires` a crate outside
+//! the workspace, or an `assume_specification`, puts on a function; whether the caller in fact meets the clause: a
+//! correct plain caller is a finding too, since nobody checks it. Fix: check the condition inside `verus!` and return
+//! a refusal by name, so that the function plain Rust calls has no `requires`.
+//!
+//! ```toml
+//! [ast.rules.unchecked-requires]
+//! kind = "unchecked_requires"
+//! level = "warn"
+//! ```
+
+mod names;
+mod types;
+mod walk;
+
+use crate::config::Level;
+use crate::diag::Diagnostic;
+use crate::parse::{FnMode, ParsedFile, Tok, TokKind};
+use crate::registry::{AstRule, Scope, params};
+use crate::rules::no_feature_cfg_in_verus::split_commas;
+use crate::workspace::WorkspaceCtx;
+use anyhow::Result;
+use names::Names;
+use proc_macro2::{TokenStream, TokenTree};
+use rayon::prelude::*;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use types::{Env, Ty};
+use walk::{Place, Walk};
+
+/// Rule id.
+pub const ID: &str = "unchecked_requires";
+/// One-line summary.
+pub const SUMMARY: &str = "code Verus does not check (plain Rust, external_body) calls no verified function that has a requires";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    help: Option<String>,
+}
+
+struct Rule(Params);
+
+/// Build the rule.
+///
+/// # Errors
+/// Unknown or malformed parameters.
+pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
+    Ok(Box::new(Rule(params(ID, t)?)))
+}
+
+/// What functions require.
+pub struct Needs<'a> {
+    /// Per function, the clause that counts.
+    of: Vec<Option<String>>,
+    /// Functions with such a clause, by name.
+    by_name: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Needs<'a> {
+    fn new(names: &Names<'a>, files: &'a [ParsedFile], verified: &[bool]) -> Self {
+        // Type invariants: `(type, function)`, by the names in their files.
+        let mut invariants: HashSet<(&str, &str)> = HashSet::new();
+        for f in files {
+            for g in &f.fns {
+                if g.attrs.iter().any(|a| a == "verifier::type_invariant")
+                    && let Some(t) = &g.impl_self
+                {
+                    invariants.insert((t, &g.name));
+                }
+            }
+        }
+        let of: Vec<Option<String>> = names
+            .fns
+            .iter()
+            .map(|f| {
+                let counts = f.info.in_verus && verified[f.module.0] && f.info.mode == FnMode::Exec;
+                counts.then(|| clause(f.info, &invariants)).flatten()
+            })
+            .collect();
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (k, f) in names.fns.iter().enumerate() {
+            if of[k].is_some() {
+                by_name.entry(f.info.name.as_str()).or_default().push(k);
+            }
+        }
+        Self { of, by_name }
+    }
+
+    /// What function `k` requires: its own clause, or the one its trait declares.
+    pub fn of(&self, names: &Names<'_>, k: usize) -> Option<&str> {
+        self.of[k].as_deref().or_else(|| {
+            let f = &names.fns[k];
+            f.info.impl_trait.as_ref()?;
+            names.of_trait.get(&(f.of_trait?, f.info.name.as_str()))?.iter().find_map(|&t| self.of[t].as_deref())
+        })
+    }
+
+    /// The functions called `name` with a clause.
+    pub fn named(&self, name: &str) -> &[usize] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Does `ts` hold the name of one?
+    pub fn named_in(&self, ts: &TokenStream) -> bool {
+        ts.clone().into_iter().any(|t| match t {
+            TokenTree::Ident(i) => self.by_name.contains_key(i.to_string().as_str()),
+            TokenTree::Group(g) => self.named_in(&g.stream()),
+            _ => false,
+        })
+    }
+}
+
+/// `toks` as text a person reads.
+fn show(toks: &[Tok]) -> String {
+    let mut s = String::new();
+    for (i, t) in toks.iter().enumerate() {
+        let word = |t: &Tok| matches!(t.kind, TokKind::Ident | TokKind::Literal);
+        let glued = i == 0
+            || matches!(toks[i - 1].kind, TokKind::Punct { joint: true } | TokKind::Open)
+            || t.kind == TokKind::Close
+            || t.is_punct(",")
+            || t.is_punct(".")
+            || toks[i - 1].is_punct(".")
+            || (t.is_punct("(") || t.is_punct("[")) && word(&toks[i - 1])
+            || t.is_punct(":") && matches!(t.kind, TokKind::Punct { joint: true })
+            || i >= 2 && toks[i - 1].is_punct(":") && toks[i - 2].is_punct(":")
+            || t.is_punct("@")
+            || t.is_punct("'")
+            || toks[i - 1].is_punct("!")
+            || toks[i - 1].is_punct("&") && word(t);
+        if !glued {
+            s.push(' ');
+        }
+        s.push_str(&t.text);
+    }
+    s
+}
+
+/// The conjuncts of a `requires` that say more than a type invariant, joined by `; `.
+fn clause(f: &crate::parse::FnInfo, invariants: &HashSet<(&str, &str)>) -> Option<String> {
+    let mut left = Vec::new();
+    for c in split_commas(&f.requires).into_iter().flat_map(conjuncts) {
+        if !(matches!(c, [t] if t.is_ident("true")) || is_invariant(c, f, invariants)) {
+            left.push(show(c));
+        }
+    }
+    (!left.is_empty()).then(|| left.join("; "))
+}
+
+/// `toks` split at its top-level `&&` and `&&&`; not when it also holds a weaker connective there.
+fn conjuncts(toks: &[Tok]) -> Vec<&[Tok]> {
+    let (mut out, mut depth, mut from) = (Vec::new(), 0usize, 0usize);
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        let pair = |a: &str, b: &str| t.is_punct(a) && toks.get(i + 1).is_some_and(|n| n.is_punct(b));
+        match t.kind {
+            TokKind::Open => depth += 1,
+            TokKind::Close => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            _ if pair("=", "=") && toks.get(i + 2).is_some_and(|n| n.is_punct(">")) || pair("|", "|") => return vec![toks],
+            _ if ["forall", "exists", "matches", "let", "if", "match"].iter().any(|k| t.is_ident(k)) => return vec![toks],
+            _ if pair("&", "&") => {
+                if i > from {
+                    out.push(&toks[from..i]);
+                }
+                while toks.get(i).is_some_and(|n| n.is_punct("&")) {
+                    i += 1;
+                }
+                from = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if toks.len() > from {
+        out.push(&toks[from..]);
+    }
+    out
+}
+
+/// Is `toks` exactly a type invariant of `self` or a parameter: `x.inv()`, `old(x).inv()`?
+fn is_invariant(toks: &[Tok], f: &crate::parse::FnInfo, invariants: &HashSet<(&str, &str)>) -> bool {
+    let (who, rest) = match toks {
+        [old, open, x, close, rest @ ..] if old.is_ident("old") && open.is_punct("(") && close.is_punct(")") => (x, rest),
+        [x, rest @ ..] => (x, rest),
+        [] => return false,
+    };
+    let [dot, name, open, close] = rest else { return false };
+    if !(dot.is_punct(".") && open.is_punct("(") && close.is_punct(")")) {
+        return false;
+    }
+    let ty = if who.is_ident("self") {
+        f.impl_self.as_deref()
+    } else {
+        f.params.iter().find(|p| p.name.as_deref() == Some(&who.text)).map(|p| {
+            let t = p.ty.trim_start_matches('&').trim_start_matches("mut");
+            let t = t.split('<').next().unwrap_or(t);
+            t.rsplit("::").next().unwrap_or(t)
+        })
+    };
+    ty.is_some_and(|t| invariants.contains(&(t, name.text.as_str())))
+}
+
+impl Rule {
+    fn finding(&self, names: &Names<'_>, needs: &Needs<'_>, f: &ParsedFile, p: &Place) -> Diagnostic {
+        let one = |&k: &usize| {
+            let g = &names.fns[k];
+            format!("`{}` ({}:{})", g.label(names), g.file.path, g.info.line)
+        };
+        let verb = if p.value { "names" } else { "calls" };
+        let message = match &p.open {
+            None => {
+                let k = p.fns[0];
+                let trusted = names.fns[k].info.attrs.iter().any(|a| a == "verifier::external_body");
+                format!(
+                    "`{}`, which Verus does not check, {verb} {}{}, whose requires nobody checks here: {}",
+                    p.caller,
+                    p.fns.iter().map(one).collect::<Vec<_>>().join(", "),
+                    if trusted { ", an external_body function" } else { "" },
+                    needs.of(names, k).unwrap_or_default()
+                )
+            }
+            Some(why) => format!(
+                "not settled: `{}`, which Verus does not check, {verb} something that may be {}: {why}",
+                p.caller,
+                p.fns.iter().map(one).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        let help = self.0.help.clone().unwrap_or_else(|| match p.open {
+            None => "check the condition inside `verus!` and return a refusal by name, so that this code calls a function without a requires".into(),
+            Some(_) => "write the receiver's type (`let x: T = ..`) or a full path, so that the rule can tell which function this is".into(),
+        });
+        Diagnostic::at(&f.path, p.at.0, p.at.1, message).help(help)
+    }
+}
+
+/// Could unverified code of `f` name one of the functions with a clause? (A cheap test before parsing it again.)
+fn may_name(f: &ParsedFile, needs: &Needs<'_>, verified: bool) -> bool {
+    let plain = |g: &crate::parse::FnInfo| !g.in_verus || g.attrs.iter().chain(&g.cfg_attrs).any(|a| a.starts_with("verifier::external"));
+    let any = !verified || f.fns.iter().any(plain) || f.attrs.iter().any(|a| a.path == "cfg" || a.path.starts_with("verifier")) || !f.macros.is_empty();
+    any && f.tokens.iter().any(|t| t.kind == TokKind::Ident && needs.by_name.contains_key(t.text.as_str()))
+}
+
+impl AstRule for Rule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn default_level(&self) -> Level {
+        Level::Deny
+    }
+
+    fn scope(&self) -> Scope {
+        Scope::Workspace
+    }
+
+    fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let names = Names::new(ctx);
+        let verified: Vec<bool> = ctx.crates().iter().map(|c| c.verified).collect();
+        let needs = Needs::new(&names, &ctx.ws.files, &verified);
+        let files: Vec<&ParsedFile> = ctx.files().filter(|f| f.crate_index.is_some()).collect();
+        let found: Vec<(&ParsedFile, Result<Vec<Place>, String>)> = files
+            .into_par_iter()
+            .filter_map(|f| {
+                let c = f.crate_index?;
+                if !may_name(f, &needs, verified[c]) {
+                    return None;
+                }
+                let mut w = Walk {
+                    names: &names,
+                    needs: &needs,
+                    file: f,
+                    verified: verified[c],
+                    env: Env { module: names.module_of(ctx, f), self_ty: Ty::Unknown, params: Vec::new() },
+                    locals: Vec::new(),
+                    caller: String::new(),
+                    out: Vec::new(),
+                };
+                let r = w.file();
+                Some((f, r.map(|()| w.out)))
+            })
+            .collect();
+        let mut open = 0usize;
+        for (f, places) in found {
+            match places {
+                Ok(places) => {
+                    for p in places {
+                        open += usize::from(p.open.is_some());
+                        out.push(self.finding(&names, &needs, f, &p));
+                    }
+                }
+                Err(e) => out.push(Diagnostic::at(&f.path, 1, 1, format!("not read, so none of its calls is judged: {e}"))),
+            }
+        }
+        if open > 0 {
+            out.push(Diagnostic::workspace(format!(
+                "{open} call{} of code Verus does not check could not be settled (each is listed)",
+                if open == 1 { "" } else { "s" }
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
