@@ -1086,6 +1086,22 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// Enter an impl that a macro called in `module` writes: of the trait `path`, for the type whose name is `ty`; `every`: the
+    /// name is a parameter of the impl. A type the macro makes itself is in no list, and a value of it has no known type.
+    pub fn enter_impl(&mut self, module: &ModId, path: &str, ty: Option<&str>, every: bool) {
+        let Some(t) = self.trait_named(module, path) else {
+            return;
+        };
+        let (own, outside) = match ty {
+            Some(ty) if !every => self.self_type(module, ty),
+            _ => (None, None),
+        };
+        let who = &mut self.impls[t];
+        who.types.extend(own);
+        who.outside.extend(outside);
+        who.blanket |= every;
+    }
+
     /// The module of file `f`.
     pub fn module_of(&self, f: &ParsedFile) -> ModId {
         let c = f.crate_index.unwrap_or(0);

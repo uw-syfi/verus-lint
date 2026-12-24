@@ -58,8 +58,8 @@
 //! **Unresolved.** Where the text does not settle a call, it counts for no function, and the finding of a function that
 //! only such calls lead to says so ("is not known to run"), with the call and the reason: the receiver's type is not
 //! known (a closure's parameter outside the standard library's methods, a method of a library's type); a type has the
-//! method and so has its trait, and which one is meant depends on the value or the build; two impls of one type fit; or a
-//! macro cannot be written out (no rule fits, it uses its caller's names, two crates define it). It names every
+//! method and so has its trait, and which one is meant depends on the value or the build; two impls of one type fit; a trait with
+//! the method has an impl for a type parameter, whose bounds the type may not meet; or a macro cannot be written out (no rule fits, it uses its caller's names, two crates define it). It names every
 //! function with that name and number of arguments that the code can name. Writing the type (`let x: T = ..`) settles it;
 //! else it needs an `allow` entry.
 //!

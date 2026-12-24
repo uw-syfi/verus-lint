@@ -49,7 +49,7 @@ fn group(t: Option<&TokenTree>, d: Delimiter) -> Option<&Group> {
 }
 
 /// The text between tokens `open` and `close` of `f`.
-fn between<'a>(f: &'a ParsedFile, open: &Tok, close: &Tok) -> &'a str {
+pub fn between<'a>(f: &'a ParsedFile, open: &Tok, close: &Tok) -> &'a str {
     let at = |t: &Tok| -> usize {
         let mut from = 0;
         for _ in 1..t.line {
@@ -96,6 +96,11 @@ impl<'a> Macros<'a> {
         self.0.keys().copied()
     }
 
+    /// Is one of them called `name`?
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
     /// The macros called `name` that code of crate `c` may mean: its own before those of others.
     pub fn named(&self, name: &str, c: usize) -> Vec<&Macro<'a>> {
         let all = self.0.get(name).map_or(&[][..], Vec::as_slice);
@@ -109,6 +114,17 @@ impl<'a> Macros<'a> {
 }
 
 impl Macro<'_> {
+    /// May it write an impl of the trait `name`? By the words after an `impl` in its text: the name, or a parameter.
+    pub fn implements(&self, name: &str) -> bool {
+        self.text.split("impl").skip(1).any(|rest| {
+            let head = rest.split('{').next().unwrap_or(rest);
+            let of = head.split(" for ").next().unwrap_or(head);
+            let mut words = of.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'));
+            head.contains(" for ")
+                && words.any(|w| w == name || w.starts_with('$') && w != "$crate")
+        })
+    }
+
     /// What its call with `input` in crate `c` writes. `None`: not known.
     pub fn expand(&self, c: usize, input: &TokenStream) -> Option<TokenStream> {
         let text = trees(self.text.parse().ok()?);

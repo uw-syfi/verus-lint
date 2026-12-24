@@ -2,11 +2,12 @@
 //! receivers by their written types.
 
 use super::Needs;
-use super::expand::Macros;
+use super::expand::{Macros, between};
 use super::names::Names;
 use super::types::{Env, Ty};
 use super::walk::{Place, Walk};
-use crate::parse::{FnMode, ParsedFile, TokKind};
+use crate::parse::{FnMode, ParsedFile, TokKind, type_tree};
+use crate::rules::no_feature_cfg_in_verus::match_delim;
 use crate::workspace::WorkspaceCtx;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -28,20 +29,26 @@ impl<'a> Calls<'a> {
     ///
     /// `hidden`: per file, the lines of the `use` items that are not in the build asked about.
     pub fn new(ctx: &WorkspaceCtx<'a>, hidden: HashMap<&'a str, HashSet<u32>>) -> Self {
-        let names = Names::without(ctx, hidden);
+        let mut names = Names::without(ctx, hidden);
+        let macros = Macros::new(&ctx.ws.files, |c| ctx.crates()[c].name.clone());
+        let blind = enter_written(ctx, &mut names, &macros);
         let needs = Needs::every(&names);
         let mut spoken: HashSet<&str> = needs.by_name.keys().copied().collect();
         // A rename of a rename: until nothing is added.
         let renames = || ctx.ws.files.iter().flat_map(|f| &f.use_renames);
         while renames().any(|r| spoken.contains(r.name.as_str()) && spoken.insert(&r.rename)) {}
-        let macros = Macros::new(&ctx.ws.files, |c| ctx.crates()[c].name.clone());
         spoken.extend(macros.names());
         let read: Vec<(&'a str, Result<Vec<Place>, String>)> = ctx
             .ws
             .files
             .par_iter()
             .filter(|f| f.crate_index.is_some() && !f.is_test_file)
-            .filter_map(|f| Some((f.path.as_str(), walk(f, &names, &needs, &spoken, &macros)?)))
+            .filter_map(|f| {
+                Some((
+                    f.path.as_str(),
+                    walk(f, &names, &needs, &spoken, (&macros, &blind))?,
+                ))
+            })
             .collect();
         drop(needs);
         let mut out = Self {
@@ -66,13 +73,79 @@ impl<'a> Calls<'a> {
     }
 }
 
+/// Enter the impls that the macros called among items write. Gives the traits of which there may be more: those that the text
+/// of a macro may implement whose call cannot be written out.
+fn enter_written<'a>(
+    ctx: &WorkspaceCtx<'a>,
+    names: &mut Names<'a>,
+    macros: &Macros<'a>,
+) -> HashSet<usize> {
+    let mut blind = HashSet::new();
+    for f in ctx.ws.files.iter().filter(|f| !f.is_test_file) {
+        let toks = &f.tokens;
+        let mut inside = 0; // the end of the last function's body
+        let mut bodies: Vec<_> = f.fns.iter().filter_map(|g| g.body_span).collect();
+        bodies.sort_unstable();
+        for k in 1..toks.len().saturating_sub(2) {
+            let at = (toks[k].line, toks[k].col);
+            while bodies.get(inside).is_some_and(|&(_, close)| close < at) {
+                inside += 1;
+            }
+            let called = toks[k + 1].is_punct("!") && toks[k + 2].kind == TokKind::Open;
+            if !called
+                || !macros.has(&toks[k].text)
+                || f.is_test_line(toks[k].line)
+                || bodies.get(inside).is_some_and(|&(open, _)| open < at)
+            {
+                continue;
+            }
+            let Some(close) = match_delim(toks, k + 2) else {
+                continue;
+            };
+            let module = names.module_of(f);
+            let of = macros.named(&toks[k].text, module.0);
+            let input = between(f, &toks[k + 2], &toks[close]).parse().ok();
+            let written = match (&of[..], input) {
+                ([m], Some(input)) => m.expand(module.0, &input),
+                _ => None,
+            };
+            let file = written.and_then(|t| verus_syn::parse2::<verus_syn::File>(t).ok());
+            let whole = file.as_ref().is_some_and(|f| {
+                !(f.items.iter())
+                    .any(|i| matches!(i, verus_syn::Item::Macro(m) if m.ident.is_none()))
+            });
+            if !whole {
+                let may = (0..names.traits.len())
+                    .filter(|&t| of.iter().any(|m| m.implements(names.traits[t].name)));
+                blind.extend(may);
+            }
+            for i in file.into_iter().flat_map(|f| f.items) {
+                let verus_syn::Item::Impl(i) = i else {
+                    continue;
+                };
+                let Some((_, path, _)) = &i.trait_ else {
+                    continue;
+                };
+                let path: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+                let ty = type_tree(&i.self_ty).ident;
+                let every = i
+                    .generics
+                    .type_params()
+                    .any(|p| Some(p.ident.to_string()) == ty);
+                names.enter_impl(&module, &path.join("::"), ty.as_deref(), every);
+            }
+        }
+    }
+    blind
+}
+
 /// The calls of one file; `None` when it names no function of the workspace.
 fn walk<'a>(
     file: &'a ParsedFile,
     names: &Names<'a>,
     needs: &Needs<'a>,
     spoken: &HashSet<&str>,
-    macros: &Macros<'a>,
+    (macros, blind): (&Macros<'a>, &HashSet<usize>),
 ) -> Option<Result<Vec<Place>, String>> {
     let ghost: Vec<_> = file
         .fns
@@ -103,6 +176,7 @@ fn walk<'a>(
             params: Vec::new(),
         },
         every: Some(macros),
+        blind,
         inside_macro: None,
         locals: Vec::new(),
         caller: String::new(),

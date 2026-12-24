@@ -636,6 +636,7 @@ impl AstRule for Rule {
         let verified: Vec<bool> = ctx.crates().iter().map(|c| c.verified).collect();
         let needs = Needs::new(&names, &ctx.ws.files, &verified);
         let files: Vec<&ParsedFile> = ctx.files().filter(|f| f.crate_index.is_some()).collect();
+        let none = HashSet::new();
         let found: Vec<(&ParsedFile, Result<Vec<Place>, String>)> = files
             .into_par_iter()
             .filter_map(|f| {
@@ -664,6 +665,7 @@ impl AstRule for Rule {
                         params: Vec::new(),
                     },
                     every: None,
+                    blind: &none,
                     inside_macro: None,
                     locals: Vec::new(),
                     caller: String::new(),

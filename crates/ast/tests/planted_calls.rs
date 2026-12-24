@@ -599,3 +599,31 @@ fn a_module_is_where_its_mod_says() {
         assert_eq!(answer(&files, "Gate::open"), want, "{dep}");
     }
 }
+
+#[test]
+fn an_impl_that_no_list_names_is_not_passed_over() {
+    let every = "pub trait Shown { fn shown(&self); }\nimpl<T: Copy> Shown for T { fn shown(&self) { any_gate().open(5); } }\n";
+    let made = "pub trait Shown { fn shown(&self) { any_gate().open(5); } }\nmacro_rules! show { ($($t:ty),*) => { $(impl Shown for $t {})* }; }\nshow!(u64, Shop);\n";
+    // A call of the macro that cannot be written out: its text says which trait it is about.
+    let odd = made.replace("show!(u64, Shop)", "show!(u64 Shop)");
+    for (name, more, all) in [
+        ("for a type parameter", every, true),
+        ("by a macro", made, false),
+        ("by a macro that is not known", odd.as_str(), true),
+    ] {
+        for on in ["1u64", "Shop", "vec![1u8]", "[1u8].iter()"] {
+            // Only what the macro writes is an impl.
+            if !all && on.starts_with(['v', '[']) {
+                let main = format!("fn main() {{ let x = {on}; x.shown(); }}\n");
+                assert_eq!(gate(more, &main), NotReached, "{name}: {on}");
+                continue;
+            }
+            let main = format!("fn main() {{ let x = {on}; x.shown(); }}\n");
+            assert_ne!(gate(more, &main), NotReached, "{name}: {on}");
+            let main = format!("fn main() {{ let x = {on}; Shown::shown(&x); }}\n");
+            assert_ne!(gate(more, &main), NotReached, "{name}, by the trait: {on}");
+        }
+    }
+    // A method no trait of ours has is the library's.
+    assert_eq!(gate(every, "fn main() { vec![1u8].open(5); }"), NotReached);
+}

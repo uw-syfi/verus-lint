@@ -11,7 +11,7 @@ use crate::parse::{ParsedFile, type_tree};
 use crate::rules::no_feature_cfg_in_verus::verus_bodies;
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use verus_syn::parse::Parser;
 use verus_syn::spanned::Spanned;
 use verus_syn::{Expr, GenericArgument, Item, Pat, PathArguments, Stmt, Type, TypeParamBound};
@@ -60,6 +60,8 @@ pub struct Walk<'n, 'a> {
     pub env: Env,
     /// Every call is asked for, not only those of functions with a clause ([`super::calls`]).
     pub every: Option<&'n Macros<'a>>,
+    /// Traits that a macro may implement for a type that no list names.
+    pub blind: &'n HashSet<usize>,
     /// Inside a macro of the workspace that is written out: where it is called, and how many are open.
     pub inside_macro: Option<((u32, u32), usize)>,
     /// Local names, innermost scope last.
@@ -1264,7 +1266,7 @@ impl<'n, 'a> Walk<'n, 'a> {
                     if has.iter().any(|&t| self.risky(t, name)) {
                         return Found::Open("the receiver's type is not known".into());
                     }
-                    return Found::Outside(on);
+                    return self.blanket(name, &on);
                 }
                 Ty::Ext(n, a) => {
                     let with = self.names.traits_with.get(name).into_iter().flatten();
@@ -1311,6 +1313,15 @@ impl<'n, 'a> Walk<'n, 'a> {
     /// No item of the type is called `name`: a trait implemented for every type may still have it.
     fn blanket(&self, name: &str, on: &Ty) -> Found {
         let with = self.names.traits_with.get(name).into_iter().flatten();
+        if self.every.is_some() {
+            // Of any type, a library's too: whether the type meets the impl's bounds is not known.
+            let mut with = with.copied();
+            return if with.any(|t| self.names.impls[t].blanket || self.blind.contains(&t)) {
+                Found::Open("a trait with this method has an impl for a type parameter, or one that a macro writes".into())
+            } else {
+                Found::Outside(on.clone())
+            };
+        }
         let risky = with
             .copied()
             .any(|t| self.names.impls[t].blanket && self.risky(t, name));
