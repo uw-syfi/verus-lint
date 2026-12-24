@@ -64,16 +64,64 @@ struct Rule {
 /// # Errors
 /// Unknown or malformed parameters, or a bad glob.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
+    Ok(Box::new(build(t)?))
+}
+
+fn build(t: &toml::Table) -> Result<Rule> {
     let p: Params = params(ID, t)?;
     let proposer = globset(&p.proposer).map_err(|e| anyhow!("rule `{ID}`: proposer: {e}"))?;
     let trusted = globset(&p.trusted).map_err(|e| anyhow!("rule `{ID}`: trusted: {e}"))?;
     let shell = globset(&p.shell).map_err(|e| anyhow!("rule `{ID}`: shell: {e}"))?;
-    Ok(Box::new(Rule {
+    Ok(Rule {
         p,
         proposer,
         trusted,
         shell,
-    }))
+    })
+}
+
+/// The classes a config file gives, for a rule that judges by class: the file's one instance of this rule.
+pub(crate) struct Classes(Rule);
+
+impl Classes {
+    /// The names a crate's class can have.
+    pub const ALL: [&'static str; 4] = ["verified", "proposer", "trusted", "shell"];
+
+    /// Read `file` (workspace-relative).
+    pub fn read(ctx: &WorkspaceCtx<'_>, file: &str) -> Result<Self> {
+        let text = ctx
+            .read(file)
+            .ok_or_else(|| anyhow!("`{file}` cannot be read"))?;
+        let doc: toml::Table = toml::from_str(&text).map_err(|e| anyhow!("`{file}`: {e}"))?;
+        let rules = doc
+            .get("ast")
+            .and_then(|a| a.get("rules")?.as_table())
+            .into_iter()
+            .flatten();
+        let mut found = rules.filter(|(id, t)| {
+            let kind = t.get("kind").and_then(toml::Value::as_str);
+            kind.unwrap_or(id) == ID
+        });
+        let (Some((_, t)), None) = (found.next(), found.next()) else {
+            return Err(anyhow!("`{file}` holds no single instance of rule `{ID}`"));
+        };
+        // Only the lists: the other keys are the runner's.
+        let lists = ["proposer", "trusted", "shell", "trusted_verified"];
+        let own = t.as_table().into_iter().flatten();
+        let own: toml::Table = own
+            .filter(|(k, _)| lists.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Ok(Self(build(&own)?))
+    }
+
+    /// The one class of `c`; `None` when it is in none or in several.
+    pub fn of(&self, c: &CrateInfo) -> Option<&'static str> {
+        let [one] = self.0.classes(c)[..] else {
+            return None;
+        };
+        Self::ALL.into_iter().find(|n| one.starts_with(n))
+    }
 }
 
 impl Rule {

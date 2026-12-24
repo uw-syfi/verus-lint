@@ -33,13 +33,17 @@
 //! correct plain caller is a finding too, since nobody checks it. Fix: check the condition inside `verus!` and return
 //! a refusal by name, so that the function plain Rust calls has no `requires`.
 //!
-//! `callers = "verified"` judges only callers in crates Verus compiles; `"all"` (the default) every crate.
+//! `classes` names the config file with the workspace's `crate_classes` instance. The rule then prints one line, at
+//! level `note`, with the number of these calls by the class of the caller's crate. With `callers`, a list of classes,
+//! only a call from a crate of one of them has the instance's level; any other stays a `note`, still listed and
+//! counted. A crate in no class, or in several, is judged as if listed.
 //!
 //! ```toml
 //! [ast.rules.unchecked-requires]
 //! kind = "unchecked_requires"
 //! level = "warn"
-//! callers = "verified"
+//! classes = "lints/crate-classes.toml"
+//! callers = ["verified", "proposer", "shell"]
 //! ```
 
 mod names;
@@ -50,13 +54,14 @@ use crate::config::Level;
 use crate::diag::Diagnostic;
 use crate::parse::{FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
+use crate::rules::crate_classes::Classes;
 use crate::rules::no_feature_cfg_in_verus::{match_delim, verus_bodies};
 use crate::workspace::WorkspaceCtx;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use names::{Def, ModId, Names};
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use types::{Env, Ty};
 use walk::{Place, Walk};
 
@@ -68,20 +73,9 @@ pub const SUMMARY: &str = "code Verus does not check (plain Rust, external_body)
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
-    #[serde(default)]
-    callers: Callers,
+    classes: Option<String>,
+    callers: Option<Vec<String>>,
     help: Option<String>,
-}
-
-/// Whose calls are judged.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Callers {
-    /// Code of every crate.
-    #[default]
-    All,
-    /// Code of the crates Verus compiles.
-    Verified,
 }
 
 struct Rule(Params);
@@ -89,9 +83,23 @@ struct Rule(Params);
 /// Build the rule.
 ///
 /// # Errors
-/// Unknown or malformed parameters.
+/// Unknown or malformed parameters, `callers` without `classes`, or a name in it that is no class.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
-    Ok(Box::new(Rule(params(ID, t)?)))
+    let p: Params = params(ID, t)?;
+    if let Some(callers) = &p.callers {
+        if p.classes.is_none() {
+            bail!(
+                "rule `{ID}`: `callers` lists classes, so it needs `classes`, the file that gives them"
+            );
+        }
+        if let Some(c) = callers.iter().find(|c| !Classes::ALL.contains(&c.as_str())) {
+            bail!(
+                "rule `{ID}`: callers: `{c}` is no class ({})",
+                Classes::ALL.join(", ")
+            );
+        }
+    }
+    Ok(Box::new(Rule(p)))
 }
 
 /// What functions require.
@@ -344,6 +352,14 @@ fn is_invariant(
 }
 
 impl Rule {
+    /// Has a call from a crate of `class` the instance's level? One of a crate with no single class has.
+    fn refuses(&self, class: Option<&str>) -> bool {
+        let Some(judged) = &self.0.callers else {
+            return true;
+        };
+        class.is_none_or(|c| judged.iter().any(|j| j == c))
+    }
+
     fn finding(
         &self,
         names: &Names<'_>,
@@ -561,9 +577,6 @@ impl AstRule for Rule {
             .filter_map(|f| {
                 let c = f.crate_index?;
                 let module = Names::module_of(ctx, f);
-                if self.0.callers == Callers::Verified && !verified[c] {
-                    return None;
-                }
                 let mut uses = uses(f, &names, &needs, &module, verified[c]);
                 // Spec and proof functions run nothing.
                 let ghost = f.fns.iter().filter(|g| g.mode != FnMode::Exec);
@@ -594,13 +607,31 @@ impl AstRule for Rule {
                 Some((f, r.map(|()| w.out)))
             })
             .collect();
+        let classes = self.0.classes.as_ref().map(|f| Classes::read(ctx, f));
+        let classes = match classes.transpose() {
+            Ok(c) => c,
+            Err(e) => {
+                out.push(Diagnostic::workspace(format!(
+                    "no class is known, so every call is judged: {e}"
+                )));
+                None
+            }
+        };
+        let class_of = |f: &ParsedFile| classes.as_ref()?.of(&ctx.crates()[f.crate_index?]);
+        let mut by_class: BTreeMap<&str, usize> = BTreeMap::new();
         let mut open = 0usize;
         for (f, places) in found {
             match places {
                 Ok(places) => {
+                    let class = class_of(f);
+                    *by_class.entry(class.unwrap_or("no class")).or_default() += places.len();
                     for p in places {
                         open += usize::from(p.open.is_some());
-                        out.push(self.finding(&names, &needs, f, &p));
+                        let mut d = self.finding(&names, &needs, f, &p);
+                        if !self.refuses(class) {
+                            d.level = Level::Note;
+                        }
+                        out.push(d);
                     }
                 }
                 Err(e) => out.push(Diagnostic::at(
@@ -610,6 +641,20 @@ impl AstRule for Rule {
                     format!("not read, so none of its calls is judged: {e}"),
                 )),
             }
+        }
+        if classes.is_some() {
+            let count = |c: &&str| format!("{c} {}", by_class.get(*c).copied().unwrap_or(0));
+            let mut row: Vec<String> = Classes::ALL.iter().map(count).collect();
+            row.extend(by_class.get("no class").map(|n| format!("no class {n}")));
+            let judged = self.0.callers.as_ref().map_or_else(String::new, |c| {
+                format!("; judged: {}, the others are notes", c.join(", "))
+            });
+            let mut d = Diagnostic::workspace(format!(
+                "calls Verus does not check, by the class of the calling crate: {}{judged}",
+                row.join(", ")
+            ));
+            d.level = Level::Note; // a line of the report, never a finding
+            out.push(d);
         }
         if open > 0 {
             out.push(Diagnostic::workspace(format!(
