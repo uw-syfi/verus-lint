@@ -54,6 +54,7 @@ impl Ty {
     pub fn unwrapped(&self) -> Self {
         match self {
             Self::Ext(n, _) if n == "Option" || n == "Result" => self.arg(0),
+            Self::Ext(n, _) if n == OTHER => self.clone(),
             _ => Self::Unknown,
         }
     }
@@ -63,6 +64,7 @@ impl Ty {
         match self {
             Self::Ext(n, _) if ["HashMap", "BTreeMap"].contains(&n.as_str()) => Self::Tuple(vec![self.arg(0), self.arg(1)]),
             Self::Ext(n, _) if SEQS.contains(&n.as_str()) || n == "Option" => self.arg(0),
+            Self::Ext(n, _) if n == OTHER => self.clone(),
             _ => Self::Unknown,
         }
     }
@@ -78,6 +80,26 @@ impl Ty {
         }
     }
 
+    /// Does it hold only types outside the workspace? Then no method of it gives a type of the workspace.
+    pub fn outside(&self) -> bool {
+        match self {
+            Self::Ext(_, a) | Self::Tuple(a) => a.iter().all(Self::outside),
+            Self::Unknown | Self::Of(..) | Self::Bound(..) | Self::Fun(_) => false,
+        }
+    }
+
+    /// `self` with what it leaves open filled from `seen`.
+    pub fn filled(self, seen: &Self) -> Self {
+        let each = |a: Vec<Self>, b: &[Self]| a.into_iter().zip(b).map(|(x, y)| x.filled(y)).collect::<Vec<_>>();
+        match (self, seen) {
+            (Self::Unknown, s) => s.clone(),
+            (Self::Ext(n, a), Self::Ext(m, b)) if a.len() == b.len() && (n == *m || n == "[]" && m == "Vec") => Self::Ext(n, each(a, b)),
+            (Self::Of(k, a), Self::Of(j, b)) if k == *j && a.len() == b.len() => Self::Of(k, each(a, b)),
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => Self::Tuple(each(a, b)),
+            (d, _) => d,
+        }
+    }
+
     /// The other type when this one is not known.
     pub fn or(self, other: Self) -> Self {
         match self {
@@ -86,6 +108,9 @@ impl Ty {
         }
     }
 }
+
+/// Some type that holds none of the workspace's.
+pub const OTHER: &str = "?";
 
 /// Things that hold a sequence of one element type.
 const SEQS: &[&str] = &["Iter", "Vec", "[]", "VecDeque", "HashSet", "BTreeSet", "BinaryHeap", "LinkedList", "SmallVec"];
@@ -196,7 +221,7 @@ pub const STD_BOUNDS: &[&str] = &[
 
 /// The type parameters of type `k` standing for `args`.
 pub fn params_of(names: &Names<'_>, k: usize, args: &[Ty]) -> Vec<(String, Ty)> {
-    let ps = names.types[k].def.type_params.as_deref().unwrap_or_default();
+    let ps = &names.types[k].params;
     ps.iter().enumerate().map(|(i, p)| (p.clone(), args.get(i).cloned().unwrap_or(Ty::Unknown))).collect()
 }
 
@@ -339,8 +364,17 @@ fn number(n: &str) -> bool {
 
 /// What method `m` of the type `on`, outside the workspace, returns. `args`: the arguments' types; `closure`: what
 /// the last closure argument returns; `fish`: the turbofish type.
+pub fn std_returns(on: &Ty, m: &str, args: &[Ty], closure: Option<&Ty>, fish: Option<Ty>) -> Ty {
+    let outside = on.outside() && fish.is_none() && args.iter().all(Ty::outside) && closure.is_none_or(Ty::outside);
+    match table(on, m, args, closure.unwrap_or(&Ty::Unknown), fish) {
+        Ty::Unknown if outside => Ty::ext(OTHER, Vec::new()),
+        t => t,
+    }
+}
+
+/// [`std_returns`], for the methods it lists.
 #[allow(clippy::too_many_lines, reason = "one table: a method, what it returns")]
-pub fn std_returns(on: &Ty, m: &str, args: &[Ty], closure: &Ty, fish: Option<Ty>) -> Ty {
+fn table(on: &Ty, m: &str, args: &[Ty], closure: &Ty, fish: Option<Ty>) -> Ty {
     let Ty::Ext(n, _) = on else { return Ty::Unknown };
     let n = n.as_str();
     let first = args.first().cloned().unwrap_or(Ty::Unknown);
@@ -370,7 +404,8 @@ pub fn std_returns(on: &Ty, m: &str, args: &[Ty], closure: &Ty, fish: Option<Ty>
             "map" => Ty::ext(n, vec![closure.clone(), on.arg(1)]),
             "map_err" => Ty::ext(n, vec![on.arg(0), closure.clone()]),
             "and_then" | "map_or_else" => closure.clone(),
-            "map_or" | "and" => first.or(closure.clone()),
+            "map_or" => first.filled(closure),
+            "and" => first,
             "iter" | "iter_mut" | "into_iter" => Ty::iter(on.arg(0)),
             "flatten" => on.arg(0),
             "zip" => Ty::option(Ty::Tuple(vec![on.arg(0), first.unwrapped()])),
@@ -475,7 +510,7 @@ fn sequence(on: &Ty, m: &str, first: &Ty, closure: &Ty, fish: Option<Ty>) -> Ty 
             Ty::Ext(n, _) if n == "str" || n == "String" => Ty::ext("String", Vec::new()),
             _ => Ty::Unknown,
         },
-        "fold" => first.clone(),
+        "fold" => first.clone().filled(closure),
         "sum" | "product" => fish.unwrap_or(item),
         "partition" => Ty::Tuple(vec![Ty::ext("Vec", vec![item.clone()]), Ty::ext("Vec", vec![item])]),
         "unzip" => match &item {

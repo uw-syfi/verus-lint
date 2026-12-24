@@ -84,6 +84,13 @@ fn a_method_is_found_by_the_receivers_type() {
         "let v = Some(lib_a::Table::new()); if let Some(t) = &v { t.row(1); }",
         "let mut v = Vec::new(); v.push(lib_a::Table::new()); v.first().unwrap().row(1);",
         "lib_a::Table::row(&lib_a::Table::new(), 1);",
+        "let v = [lib_a::Table::new()]; let w = v.iter().next().map_or(&[][..], |t| std::slice::from_ref(t)); w[0].row(1);",
+        "struct P<'a, B> { b: &'a mut [B] } fn g(p: P<'_, lib_a::Table>) { p.b[0].row(1); }",
+        "enum E<'k> { A(&'k lib_a::Table), B { t: &'k mut lib_a::Table } } fn g(e: E<'_>) { if let E::A(t) = e { t.row(1); } }",
+        "enum E<'k> { A(&'k lib_a::Table), B { t: &'k mut lib_a::Table } } fn g(e: E<'_>) { if let E::B { t } = e { t.row(1); } }",
+        "type Many<'a> = &'a [lib_a::Table]; fn g(m: Many<'_>) { m[0].row(1); }",
+        "#[derive(Clone)] struct W { t: lib_a::Table } fn g(w: &W) { w.clone().t.row(1); }",
+        "let (a, mut b) = (0u8, lib_a::Table::new()); b = b; match (a, &b) { (0, t) if t.row(1) > 0 => {} _ => {} }",
     ] {
         let found = plain(body);
         assert_eq!(hits(&found), ["p/src/main.rs:2"], "{body}: {found:?}");
@@ -94,6 +101,7 @@ fn a_method_is_found_by_the_receivers_type() {
 fn another_type_with_the_same_method_passes() {
     let src = "struct Grid;\nimpl Grid { fn row(&self, i: u64) -> u64 { i } fn len(&self) -> u64 { 0 } }\n\
         struct Has { g: Grid, v: Vec<u64> }\n\
+        fn chain(f: &std::fs::File) { let mut l = f.metadata().unwrap().modified(); l.row(1); }\n\
         impl Has { fn f(&self) { self.g.row(1); let _ = self.v.len(); Grid.row(2); lib_a::Table::new().len(); } }\n";
     let found = run(&[("a/src/lib.rs", LIB), ("a/src/inner.rs", INNER), ("p/src/main.rs", src)]);
     assert!(found.is_empty(), "{found:?}");

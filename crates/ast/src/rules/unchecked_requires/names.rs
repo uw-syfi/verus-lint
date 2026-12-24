@@ -85,6 +85,8 @@ pub struct TypeItem<'a> {
     pub module: ModId,
     /// An alias's target.
     pub target: Option<TypeTree>,
+    /// Its type and const parameters, lifetimes left out.
+    pub params: Vec<String>,
 }
 
 /// A trait of the workspace.
@@ -222,26 +224,70 @@ fn tree_of(toks: &[Tok]) -> Option<TypeTree> {
     Some(crate::parse::type_tree(&ty))
 }
 
-/// `T` written without spaces (as facts keep it), parsed.
-pub fn tree_of_text(text: &str) -> Option<TypeTree> {
-    let mut spaced = String::with_capacity(text.len() + 4);
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        let word_start = !spaced.ends_with(|p: char| p.is_alphanumeric() || p == '_');
-        let keyword = ["&'static", "&mut", "dyn", "impl"].into_iter().find(|k| {
-            rest.strip_prefix(k).is_some_and(|r| {
-                k.starts_with('&') || (word_start && r.starts_with(|n: char| n.is_uppercase()))
-            })
-        });
-        let n = keyword.map_or(c.len_utf8(), str::len);
-        spaced.push_str(&rest[..n]);
-        if keyword.is_some() {
-            spaced.push(' ');
+/// The first token from `from` that is one of `ends` outside groups and generic arguments.
+fn type_end(toks: &[Tok], from: usize, ends: &[&str]) -> usize {
+    let (mut angle, mut i) = (0i32, from);
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == TokKind::Close || angle <= 0 && ends.iter().any(|e| t.is_punct(e)) {
+            return i;
         }
-        rest = &rest[n..];
+        if t.kind == TokKind::Open {
+            i = match_delim(toks, i).unwrap_or(toks.len());
+        } else if t.is_punct("<") {
+            angle += 1;
+        } else if t.is_punct(">") && !(i > 0 && toks[i - 1].is_punct("-")) {
+            angle -= 1;
+        }
+        i += 1;
     }
-    let ty: verus_syn::Type = verus_syn::parse_str(&spaced).ok()?;
-    Some(crate::parse::type_tree(&ty))
+    toks.len()
+}
+
+/// The type written at an interface position: after the name and `:` when it has a name.
+pub fn site_type(f: &ParsedFile, s: &crate::parse::TypeSite) -> Option<TypeTree> {
+    let mut at = f.token_index((s.line, s.col));
+    if s.index.is_none() {
+        at = (at..f.tokens.len()).find(|&i| f.tokens[i].is_punct(":"))? + 1;
+    }
+    // A site's line and column may be the type's own (a tuple field) or its `pub`'s.
+    if f.tokens.get(at)?.is_ident("pub") {
+        at += 1;
+        if f.tokens.get(at)?.is_punct("(") {
+            at = match_delim(&f.tokens, at)? + 1;
+        }
+    }
+    let end = type_end(&f.tokens, at, &[",", ";", "="]);
+    tree_of(&f.tokens[at..end])
+}
+
+/// The target of the alias whose name is `toks[0]`.
+fn alias_target(toks: &[Tok]) -> Option<TypeTree> {
+    let eq = type_end(toks, 1, &["=", ";"]);
+    let end = type_end(toks, eq + 1, &[";"]);
+    toks.get(eq)?.is_punct("=").then(|| tree_of(&toks[eq + 1..end])).flatten()
+}
+
+/// The type and const parameters of the type whose name is `toks[0]`.
+fn type_parameters(toks: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    if !toks.get(1).is_some_and(|t| t.is_punct("<")) {
+        return out;
+    }
+    let mut at = 2;
+    loop {
+        let end = type_end(toks, at, &[",", ">"]);
+        let p = &toks[at..end];
+        match p {
+            [k, n, ..] if k.is_ident("const") => out.push(n.text.clone()),
+            [n, ..] if n.kind == TokKind::Ident => out.push(n.text.clone()),
+            _ => {}
+        }
+        if !toks.get(end).is_some_and(|t| t.is_punct(",")) {
+            return out;
+        }
+        at = end + 1;
+    }
 }
 
 /// The visibility of the function whose name is at `at`, read from the tokens before it.
@@ -408,11 +454,11 @@ impl<'a> Names<'a> {
         for t in &f.types {
             let module = at(t.line);
             let k = self.types.len();
-            let target = (t.kind == TypeKind::Alias)
-                .then(|| t.target.as_deref().and_then(tree_of_text))
-                .flatten();
+            let name_at = f.token_index((t.line, t.col));
+            let target = (t.kind == TypeKind::Alias).then(|| alias_target(&f.tokens[name_at..])).flatten();
+            let params = type_parameters(&f.tokens[name_at..]);
             self.modules.entry(module.clone()).or_default().types.entry(&t.name).or_default().push(k);
-            self.types.push(TypeItem { file: f, def: t, module, target });
+            self.types.push(TypeItem { file: f, def: t, module, target, params });
         }
         let mut lines = Vec::new();
         for t in &f.traits {
@@ -430,7 +476,7 @@ impl<'a> Names<'a> {
         }
         for s in &f.type_sites {
             if matches!(s.kind, crate::parse::SiteKind::Const | crate::parse::SiteKind::Static)
-                && let Some(tree) = s.nodes.first().and_then(|t| tree_of_text(t))
+                && let Some(tree) = site_type(f, s)
             {
                 let module = at(s.line);
                 let k = self.consts.len();

@@ -3,7 +3,7 @@
 use super::Needs;
 use super::names::{Def, Names};
 use super::types::{
-    Env, SMART, Ty, closure_takes, collected, of_type, params_of, parameter, projected, read, std_returns, with_supers,
+    Env, OTHER, SMART, Ty, closure_takes, collected, of_type, params_of, parameter, projected, read, std_returns, with_supers,
 };
 use crate::parse::{ParsedFile, type_tree};
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -106,21 +106,6 @@ fn written(a: &PathArguments) -> Vec<&Type> {
             })
             .collect(),
         _ => Vec::new(),
-    }
-}
-
-/// `declared` with what it leaves open filled from `seen`.
-fn fill(declared: Ty, seen: &Ty) -> Ty {
-    match (declared, seen) {
-        (Ty::Unknown, s) => s.clone(),
-        (Ty::Ext(n, a), Ty::Ext(m, b)) if n == *m && a.len() == b.len() => {
-            Ty::Ext(n, a.into_iter().zip(b).map(|(x, y)| fill(x, y)).collect())
-        }
-        (Ty::Of(k, a), Ty::Of(j, b)) if k == *j && a.len() == b.len() => {
-            Ty::Of(k, a.into_iter().zip(b).map(|(x, y)| fill(x, y)).collect())
-        }
-        (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => Ty::Tuple(a.into_iter().zip(b).map(|(x, y)| fill(x, y)).collect()),
-        (d, _) => d,
     }
 }
 
@@ -360,7 +345,7 @@ impl<'a> Walk<'_, 'a> {
         let mut ty = declared.clone().unwrap_or(Ty::Unknown);
         if let Some(init) = &l.init {
             let seen = self.expr(&init.expr, declared.as_ref());
-            ty = fill(ty, &seen);
+            ty = ty.filled(&seen);
             if let Some((_, e)) = &init.diverge {
                 self.expr(e, None);
             }
@@ -382,7 +367,7 @@ impl<'a> Walk<'_, 'a> {
                 }
             }
             Pat::Type(t) => {
-                let ty = fill(self.read(&t.ty), ty);
+                let ty = self.read(&t.ty).filled(ty);
                 self.bind(&t.pat, &ty);
             }
             Pat::Paren(p) => self.bind(&p.pat, ty),
@@ -474,8 +459,7 @@ impl<'a> Walk<'_, 'a> {
             .iter()
             .filter(|s| s.kind == crate::parse::SiteKind::Field && s.owner == owner)
             .map(|s| {
-                let ty = s.nodes.first().and_then(|t| super::names::tree_of_text(t));
-                let ty = ty.map_or(Ty::Unknown, |t| read(self.names, &env, &t));
+                let ty = super::names::site_type(item.file, s).map_or(Ty::Unknown, |t| read(self.names, &env, &t));
                 (s.name.clone().unwrap_or_else(|| s.index.unwrap_or(0).to_string()), ty)
             })
             .collect()
@@ -547,7 +531,7 @@ impl<'a> Walk<'_, 'a> {
                 let a = self.block(&i.then_branch, expect);
                 self.locals.pop();
                 let b = i.else_branch.as_ref().map_or(Ty::Unknown, |(_, e)| self.expr(e, expect));
-                fill(a, &b)
+                a.filled(&b)
             }
             Expr::Let(l) => {
                 let t = self.expr(&l.expr, None);
@@ -567,7 +551,7 @@ impl<'a> Walk<'_, 'a> {
                         self.expr(g, None);
                     }
                     let t = self.expr(&a.body, expect);
-                    ty = fill(ty, &t);
+                    ty = ty.filled(&t);
                     self.locals.pop();
                 }
                 ty
@@ -614,7 +598,7 @@ impl<'a> Walk<'_, 'a> {
                 let mut item = Ty::Unknown;
                 for e in &a.elems {
                     let t = self.expr(e, None);
-                    item = fill(item, &t);
+                    item = item.filled(&t);
                 }
                 Ty::ext("[]", vec![item])
             }
@@ -653,7 +637,7 @@ impl<'a> Walk<'_, 'a> {
             Expr::Assign(a) => {
                 let want = self.expr(&a.left, None);
                 let t = self.expr(&a.right, Some(&want));
-                self.learn(&a.left, |old| Some(fill(old.clone(), &t)));
+                self.learn(&a.left, |old| Some(old.clone().filled(&t)));
                 Ty::Tuple(Vec::new())
             }
             Expr::Field(f) => {
@@ -700,7 +684,7 @@ impl<'a> Walk<'_, 'a> {
         };
         let t = self.expr(&c.body, Some(&declared));
         self.locals.pop();
-        Ty::Fun(Box::new(fill(declared, &t)))
+        Ty::Fun(Box::new(declared.filled(&t)))
     }
 
     fn literal_struct(&mut self, s: &verus_syn::ExprStruct, expect: Option<&Ty>) -> Ty {
@@ -832,7 +816,7 @@ impl<'a> Walk<'_, 'a> {
     fn built(&self, on: Ty, path: &str, args: Option<&[Ty]>) -> Ty {
         let (Ty::Of(k, have), Some(args)) = (&on, args) else { return on };
         let def = self.names.types[*k].def;
-        let ps = def.type_params.clone().unwrap_or_default();
+        let ps = &self.names.types[*k].params;
         let _ = path;
         let mut out: Vec<Ty> = ps.iter().enumerate().map(|(i, _)| have.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
         for (f, a) in def.fields.iter().zip(args) {
@@ -906,6 +890,14 @@ impl<'a> Walk<'_, 'a> {
                         t => on = t,
                     }
                 }
+                Ty::Ext(n, _) if n == OTHER => {
+                    let with = self.names.traits_with.get(name).into_iter().flatten();
+                    let has: Vec<usize> = with.copied().filter(|&t| !self.names.impls[t].outside.is_empty()).collect();
+                    if has.iter().any(|&t| self.risky(t, name)) {
+                        return Found::Open("the receiver's type is not known".into());
+                    }
+                    return Found::Outside(on);
+                }
                 Ty::Ext(n, a) => {
                     let with = self.names.traits_with.get(name).into_iter().flatten();
                     let has: Vec<usize> = with.copied().filter(|&t| self.names.impls[t].outside.contains(n)).collect();
@@ -924,13 +916,15 @@ impl<'a> Walk<'_, 'a> {
         Found::Open("the receiver derefs too many times".into())
     }
 
+    /// Does trait `t` declare a `name` with a `requires`?
+    fn risky(&self, t: usize, name: &str) -> bool {
+        self.names.of_trait.get(&(t, name)).into_iter().flatten().any(|&f| self.needs.of(self.names, f).is_some())
+    }
+
     /// No item of the type is called `name`: a trait implemented for every type may still have it.
     fn blanket(&self, name: &str, on: &Ty) -> Found {
         let with = self.names.traits_with.get(name).into_iter().flatten();
-        let has: Vec<usize> = with.copied().filter(|&t| self.names.impls[t].blanket).collect();
-        let risky = has.iter().any(|&t| {
-            self.names.of_trait.get(&(t, name)).into_iter().flatten().any(|&f| self.needs.of(self.names, f).is_some())
-        });
+        let risky = with.copied().any(|t| self.names.impls[t].blanket && self.risky(t, name));
         if risky && !matches!(on, Ty::Ext(..)) {
             return Found::Open("a trait implemented for a type parameter has this method".into());
         }
@@ -987,7 +981,7 @@ impl<'a> Walk<'_, 'a> {
                 self.returns(&fns, &on, &args, (!fish.is_empty()).then_some(&fish))
             }
             Found::Outside(t) => match expect {
-                Some(e) => fill(e.clone(), &t),
+                Some(e) => e.clone().filled(&t),
                 None => t,
             },
             Found::Open(why) => {
@@ -1011,7 +1005,7 @@ impl<'a> Walk<'_, 'a> {
             _ => None,
         };
         let mut args = Vec::new();
-        let mut returned = Ty::Unknown;
+        let mut returned: Option<Ty> = None;
         for a in &m.args {
             let first = args.first().cloned().unwrap_or(Ty::Unknown);
             let t = match a {
@@ -1022,7 +1016,7 @@ impl<'a> Walk<'_, 'a> {
                 e => self.expr(e, None),
             };
             if let Ty::Fun(r) = &t {
-                returned = (**r).clone();
+                returned = Some((**r).clone());
             } else {
                 args.push(t);
             }
@@ -1049,13 +1043,16 @@ impl<'a> Walk<'_, 'a> {
                     self.fill_holes(&m.receiver, &name, &args);
                 }
                 let first = fish.and_then(|f| f.into_iter().next());
+                if matches!(s, Ty::Of(..)) && ["clone", "to_owned", "borrow", "borrow_mut", "as_ref", "as_mut", "by_ref", "min", "max"].contains(&name.as_str()) {
+                    return s; // derived, or of a standard trait
+                }
                 if name == "collect" {
                     return collected(first.or_else(|| expect.cloned()), &s.item());
                 }
                 if name == "into" || name == "try_into" {
                     return expect.cloned().unwrap_or(Ty::Unknown);
                 }
-                let t = std_returns(&s, &name, &args, &returned, first);
+                let t = std_returns(&s, &name, &args, returned.as_ref(), first);
                 if t == Ty::Unknown { expect.cloned().unwrap_or(t) } else { t }
             }
         }
@@ -1091,7 +1088,7 @@ impl<'a> Walk<'_, 'a> {
                     a => a,
                 };
                 let t = self.expr(a, None);
-                item = fill(item, &t);
+                item = item.filled(&t);
             }
             return match name.as_str() {
                 "vec" => Ty::ext("Vec", vec![item]),
