@@ -256,7 +256,8 @@ impl<'a> Run<'a> {
                     let to = ctx.crates().iter().find(|c| c.dir == *p);
                     let to_tier = to.map(|to| self.tier(to));
                     if to_tier == Some(Some(Tier::Ground)) {
-                        self.ground.extend(self.t.ground.iter().find(|g| *g == p));
+                        self.ground
+                            .extend(self.t.ground.iter().find(|g| *g == p).map(String::as_str));
                     }
                     if matches!(to_tier, Some(Some(Tier::Trusted | Tier::Assembly))) {
                         self.picks.insert(&c.dir);
