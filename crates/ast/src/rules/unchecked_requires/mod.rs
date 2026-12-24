@@ -31,10 +31,13 @@
 //! correct plain caller is a finding too, since nobody checks it. Fix: check the condition inside `verus!` and return
 //! a refusal by name, so that the function plain Rust calls has no `requires`.
 //!
+//! `callers = "verified"` judges only callers in crates Verus compiles; `"all"` (the default) every crate.
+//!
 //! ```toml
 //! [ast.rules.unchecked-requires]
 //! kind = "unchecked_requires"
 //! level = "warn"
+//! callers = "verified"
 //! ```
 
 mod names;
@@ -45,7 +48,7 @@ use crate::config::Level;
 use crate::diag::Diagnostic;
 use crate::parse::{FnMode, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
-use crate::rules::no_feature_cfg_in_verus::split_commas;
+use crate::rules::no_feature_cfg_in_verus::match_delim;
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
 use names::Names;
@@ -64,7 +67,20 @@ pub const SUMMARY: &str = "code Verus does not check (plain Rust, external_body)
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
+    #[serde(default)]
+    callers: Callers,
     help: Option<String>,
+}
+
+/// Whose calls are judged.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Callers {
+    /// Code of every crate.
+    #[default]
+    All,
+    /// Code of the crates Verus compiles.
+    Verified,
 }
 
 struct Rule(Params);
@@ -117,8 +133,14 @@ impl<'a> Needs<'a> {
         let mut spoken: HashSet<&str> = by_name.keys().copied().collect();
         let renames: Vec<_> = files.iter().flat_map(|f| &f.use_renames).collect();
         // A rename of a rename: until nothing is added.
-        while renames.iter().fold(false, |more, r| (spoken.contains(r.name.as_str()) && spoken.insert(&r.rename)) || more) {}
-        Self { of, by_name, spoken }
+        while renames.iter().fold(false, |more, r| {
+            (spoken.contains(r.name.as_str()) && spoken.insert(&r.rename)) || more
+        }) {}
+        Self {
+            of,
+            by_name,
+            spoken,
+        }
     }
 
     /// What function `k` requires: its own clause, or the one its trait declares.
@@ -126,7 +148,11 @@ impl<'a> Needs<'a> {
         self.of[k].as_deref().or_else(|| {
             let f = &names.fns[k];
             f.info.impl_trait.as_ref()?;
-            names.of_trait.get(&(f.of_trait?, f.info.name.as_str()))?.iter().find_map(|&t| self.of[t].as_deref())
+            names
+                .of_trait
+                .get(&(f.of_trait?, f.info.name.as_str()))?
+                .iter()
+                .find_map(|&t| self.of[t].as_deref())
         })
     }
 
@@ -145,24 +171,46 @@ impl<'a> Needs<'a> {
     }
 }
 
-/// `toks` as text a person reads.
+/// `toks` as text a person reads, triggers left out.
 fn show(toks: &[Tok]) -> String {
+    let word = |t: &Tok| matches!(t.kind, TokKind::Ident | TokKind::Literal);
+    let mut kept: Vec<&Tok> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let trigger = toks[i].is_punct("#") && toks.get(i + 1).is_some_and(|t| t.is_punct("["));
+        if trigger && let Some(end) = match_delim(toks, i + 1) {
+            i = end + 1;
+            continue;
+        }
+        kept.push(&toks[i]);
+        i += 1;
+    }
     let mut s = String::new();
-    for (i, t) in toks.iter().enumerate() {
-        let word = |t: &Tok| matches!(t.kind, TokKind::Ident | TokKind::Literal);
-        let glued = i == 0
-            || matches!(toks[i - 1].kind, TokKind::Punct { joint: true } | TokKind::Open)
-            || t.kind == TokKind::Close
-            || t.is_punct(",")
-            || t.is_punct(".")
-            || toks[i - 1].is_punct(".")
-            || (t.is_punct("(") || t.is_punct("[")) && word(&toks[i - 1])
-            || t.is_punct(":") && matches!(t.kind, TokKind::Punct { joint: true })
-            || i >= 2 && toks[i - 1].is_punct(":") && toks[i - 2].is_punct(":")
-            || t.is_punct("@")
-            || t.is_punct("'")
-            || toks[i - 1].is_punct("!")
-            || toks[i - 1].is_punct("&") && word(t);
+    for (i, t) in kept.iter().enumerate() {
+        let before = i.checked_sub(1).map(|j| kept[j]);
+        let glued = before.is_none_or(|p| {
+            // `*x`, `&x`, `!x`: an operator with no left side.
+            let unary = ["*", "&", "!", "-"].iter().any(|o| p.is_punct(o))
+                && !matches!(p.kind, TokKind::Punct { joint: true })
+                && i.checked_sub(2).is_none_or(|j| {
+                    !word(kept[j])
+                        && kept[j].kind != TokKind::Close
+                        && !kept[j].is_punct("@")
+                        && !kept[j].is_punct("&")
+                });
+            let path = i >= 2
+                && p.is_punct(":")
+                && matches!(kept[i - 2].kind, TokKind::Punct { joint: true });
+            matches!(p.kind, TokKind::Punct { joint: true } | TokKind::Open)
+                || p.is_punct(".")
+                || unary
+                || path
+                || t.kind == TokKind::Close
+                || [",", ".", "@", "'"].iter().any(|o| t.is_punct(o))
+                || t.is_punct(":")
+                || (t.is_punct("(") || t.is_punct("["))
+                    && (word(p) || p.kind == TokKind::Close || p.is_punct("@") || p.is_punct(">"))
+        });
         if !glued {
             s.push(' ');
         }
@@ -171,10 +219,32 @@ fn show(toks: &[Tok]) -> String {
     s
 }
 
+/// The clauses of a `requires`: `toks` split at its commas outside groups and `::<..>` arguments.
+fn clauses(toks: &[Tok]) -> Vec<&[Tok]> {
+    let (mut out, mut depth, mut angle, mut from) = (Vec::new(), 0usize, 0usize, 0usize);
+    for (i, t) in toks.iter().enumerate() {
+        match t.kind {
+            TokKind::Open => depth += 1,
+            TokKind::Close => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            _ if t.is_punct("<") && (angle > 0 || i > 0 && toks[i - 1].is_punct(":")) => angle += 1,
+            _ if t.is_punct(">") && !toks[i - 1].is_punct("-") => angle = angle.saturating_sub(1),
+            _ if angle == 0 && t.is_punct(",") => {
+                out.push(&toks[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&toks[from..]);
+    out.retain(|c| !c.is_empty());
+    out
+}
+
 /// The conjuncts of a `requires` that say more than a type invariant, joined by `; `.
 fn clause(f: &crate::parse::FnInfo, invariants: &HashSet<(&str, &str)>) -> Option<String> {
     let mut left = Vec::new();
-    for c in split_commas(&f.requires).into_iter().flat_map(conjuncts) {
+    for c in clauses(&f.requires).into_iter().flat_map(conjuncts) {
         if !(matches!(c, [t] if t.is_ident("true")) || is_invariant(c, f, invariants)) {
             left.push(show(c));
         }
@@ -188,13 +258,23 @@ fn conjuncts(toks: &[Tok]) -> Vec<&[Tok]> {
     let mut i = 0;
     while i < toks.len() {
         let t = &toks[i];
-        let pair = |a: &str, b: &str| t.is_punct(a) && toks.get(i + 1).is_some_and(|n| n.is_punct(b));
+        let pair =
+            |a: &str, b: &str| t.is_punct(a) && toks.get(i + 1).is_some_and(|n| n.is_punct(b));
         match t.kind {
             TokKind::Open => depth += 1,
             TokKind::Close => depth = depth.saturating_sub(1),
             _ if depth > 0 => {}
-            _ if pair("=", "=") && toks.get(i + 2).is_some_and(|n| n.is_punct(">")) || pair("|", "|") => return vec![toks],
-            _ if ["forall", "exists", "matches", "let", "if", "match"].iter().any(|k| t.is_ident(k)) => return vec![toks],
+            _ if pair("=", "=") && toks.get(i + 2).is_some_and(|n| n.is_punct(">"))
+                || pair("|", "|") =>
+            {
+                return vec![toks];
+            }
+            _ if ["forall", "exists", "matches", "let", "if", "match"]
+                .iter()
+                .any(|k| t.is_ident(k)) =>
+            {
+                return vec![toks];
+            }
             _ if pair("&", "&") => {
                 if i > from {
                     out.push(&toks[from..i]);
@@ -216,30 +296,49 @@ fn conjuncts(toks: &[Tok]) -> Vec<&[Tok]> {
 }
 
 /// Is `toks` exactly a type invariant of `self` or a parameter: `x.inv()`, `old(x).inv()`?
-fn is_invariant(toks: &[Tok], f: &crate::parse::FnInfo, invariants: &HashSet<(&str, &str)>) -> bool {
+fn is_invariant(
+    toks: &[Tok],
+    f: &crate::parse::FnInfo,
+    invariants: &HashSet<(&str, &str)>,
+) -> bool {
     let (who, rest) = match toks {
-        [old, open, x, close, rest @ ..] if old.is_ident("old") && open.is_punct("(") && close.is_punct(")") => (x, rest),
+        [old, open, x, close, rest @ ..]
+            if old.is_ident("old") && open.is_punct("(") && close.is_punct(")") =>
+        {
+            (x, rest)
+        }
         [x, rest @ ..] => (x, rest),
         [] => return false,
     };
-    let [dot, name, open, close] = rest else { return false };
+    let [dot, name, open, close] = rest else {
+        return false;
+    };
     if !(dot.is_punct(".") && open.is_punct("(") && close.is_punct(")")) {
         return false;
     }
     let ty = if who.is_ident("self") {
         f.impl_self.as_deref()
     } else {
-        f.params.iter().find(|p| p.name.as_deref() == Some(&who.text)).map(|p| {
-            let t = p.ty.trim_start_matches('&').trim_start_matches("mut");
-            let t = t.split('<').next().unwrap_or(t);
-            t.rsplit("::").next().unwrap_or(t)
-        })
+        f.params
+            .iter()
+            .find(|p| p.name.as_deref() == Some(&who.text))
+            .map(|p| {
+                let t = p.ty.trim_start_matches('&').trim_start_matches("mut");
+                let t = t.split('<').next().unwrap_or(t);
+                t.rsplit("::").next().unwrap_or(t)
+            })
     };
     ty.is_some_and(|t| invariants.contains(&(t, name.text.as_str())))
 }
 
 impl Rule {
-    fn finding(&self, names: &Names<'_>, needs: &Needs<'_>, f: &ParsedFile, p: &Place) -> Diagnostic {
+    fn finding(
+        &self,
+        names: &Names<'_>,
+        needs: &Needs<'_>,
+        f: &ParsedFile,
+        p: &Place,
+    ) -> Diagnostic {
         let one = |&k: &usize| {
             let g = &names.fns[k];
             format!("`{}` ({}:{})", g.label(names), g.file.path, g.info.line)
@@ -248,12 +347,20 @@ impl Rule {
         let message = match &p.open {
             None => {
                 let k = p.fns[0];
-                let trusted = names.fns[k].info.attrs.iter().any(|a| a == "verifier::external_body");
+                let trusted = names.fns[k]
+                    .info
+                    .attrs
+                    .iter()
+                    .any(|a| a == "verifier::external_body");
                 format!(
                     "`{}`, which Verus does not check, {verb} {}{}, whose requires nobody checks here: {}",
                     p.caller,
                     p.fns.iter().map(one).collect::<Vec<_>>().join(", "),
-                    if trusted { ", an external_body function" } else { "" },
+                    if trusted {
+                        ", an external_body function"
+                    } else {
+                        ""
+                    },
                     needs.of(names, k).unwrap_or_default()
                 )
             }
@@ -273,9 +380,23 @@ impl Rule {
 
 /// Could unverified code of `f` name one of the functions with a clause? (A cheap test before parsing it again.)
 fn may_name(f: &ParsedFile, needs: &Needs<'_>, verified: bool) -> bool {
-    let plain = |g: &crate::parse::FnInfo| !g.in_verus || g.attrs.iter().chain(&g.cfg_attrs).any(|a| a.starts_with("verifier::external"));
-    let any = !verified || f.fns.iter().any(plain) || f.attrs.iter().any(|a| a.path == "cfg" || a.path.starts_with("verifier")) || !f.macros.is_empty();
-    any && f.tokens.iter().any(|t| t.kind == TokKind::Ident && needs.spoken.contains(t.text.as_str()))
+    let plain = |g: &crate::parse::FnInfo| {
+        !g.in_verus
+            || g.attrs
+                .iter()
+                .chain(&g.cfg_attrs)
+                .any(|a| a.starts_with("verifier::external"))
+    };
+    let any = !verified
+        || f.fns.iter().any(plain)
+        || f.attrs
+            .iter()
+            .any(|a| a.path == "cfg" || a.path.starts_with("verifier"))
+        || !f.macros.is_empty();
+    any && f
+        .tokens
+        .iter()
+        .any(|t| t.kind == TokKind::Ident && needs.spoken.contains(t.text.as_str()))
 }
 
 impl AstRule for Rule {
@@ -300,7 +421,9 @@ impl AstRule for Rule {
             .into_par_iter()
             .filter_map(|f| {
                 let c = f.crate_index?;
-                if !may_name(f, &needs, verified[c]) {
+                if self.0.callers == Callers::Verified && !verified[c]
+                    || !may_name(f, &needs, verified[c])
+                {
                     return None;
                 }
                 let mut w = Walk {
@@ -308,7 +431,11 @@ impl AstRule for Rule {
                     needs: &needs,
                     file: f,
                     verified: verified[c],
-                    env: Env { module: names.module_of(ctx, f), self_ty: Ty::Unknown, params: Vec::new() },
+                    env: Env {
+                        module: names.module_of(ctx, f),
+                        self_ty: Ty::Unknown,
+                        params: Vec::new(),
+                    },
                     locals: Vec::new(),
                     caller: String::new(),
                     out: Vec::new(),
@@ -326,7 +453,12 @@ impl AstRule for Rule {
                         out.push(self.finding(&names, &needs, f, &p));
                     }
                 }
-                Err(e) => out.push(Diagnostic::at(&f.path, 1, 1, format!("not read, so none of its calls is judged: {e}"))),
+                Err(e) => out.push(Diagnostic::at(
+                    &f.path,
+                    1,
+                    1,
+                    format!("not read, so none of its calls is judged: {e}"),
+                )),
             }
         }
         if open > 0 {

@@ -164,7 +164,11 @@ fn file_module(dir: &str, path: &str) -> String {
     let mut segs: Vec<&str> = rel.split('/').collect();
     if segs.first() == Some(&"bin") {
         segs.remove(0);
-        return if segs.len() > 1 { segs[1..].join("::") } else { String::new() };
+        return if segs.len() > 1 {
+            segs[1..].join("::")
+        } else {
+            String::new()
+        };
     }
     if matches!(segs.last(), Some(&("mod" | "lib" | "main" | "build"))) {
         segs.pop();
@@ -196,14 +200,17 @@ fn join(m: &str, name: &str) -> String {
 }
 
 fn parent(m: &str) -> String {
-    m.rsplit_once("::").map_or_else(String::new, |(p, _)| p.to_string())
+    m.rsplit_once("::")
+        .map_or_else(String::new, |(p, _)| p.to_string())
 }
 
 /// Is module `inner` the module `outer` or below it?
 fn within(inner: &str, outer: &str) -> bool {
     outer.is_empty()
         || inner == outer
-        || inner.strip_prefix(outer).is_some_and(|r| r.starts_with("::"))
+        || inner
+            .strip_prefix(outer)
+            .is_some_and(|r| r.starts_with("::"))
 }
 
 /// The tokens' text, spaced so that it parses again.
@@ -265,7 +272,10 @@ pub fn site_type(f: &ParsedFile, s: &crate::parse::TypeSite) -> Option<TypeTree>
 fn alias_target(toks: &[Tok]) -> Option<TypeTree> {
     let eq = type_end(toks, 1, &["=", ";"]);
     let end = type_end(toks, eq + 1, &[";"]);
-    toks.get(eq)?.is_punct("=").then(|| tree_of(&toks[eq + 1..end])).flatten()
+    toks.get(eq)?
+        .is_punct("=")
+        .then(|| tree_of(&toks[eq + 1..end]))
+        .flatten()
 }
 
 /// The type and const parameters of the type whose name is `toks[0]`.
@@ -299,7 +309,9 @@ fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
     // Back over the modifiers to the visibility, if any.
     while i > 0 {
         let t = &f.tokens[i - 1];
-        let modifier = ["fn", "exec", "const", "unsafe", "async"].iter().any(|m| t.is_ident(m));
+        let modifier = ["fn", "exec", "const", "unsafe", "async"]
+            .iter()
+            .any(|m| t.is_ident(m));
         if modifier {
             i -= 1;
             continue;
@@ -329,13 +341,26 @@ fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
 /// Dependencies of each crate by the name code uses.
 fn dep_names(ctx: &WorkspaceCtx<'_>) -> Vec<HashMap<String, usize>> {
     let crates = ctx.crates();
-    let by_name: HashMap<&str, usize> = crates.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
+    let by_name: HashMap<&str, usize> = crates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
     let root: Option<toml::Table> = ctx.read("Cargo.toml").and_then(|t| toml::from_str(&t).ok());
-    let ws = root.as_ref().and_then(|r| r.get("workspace")?.get("dependencies")?.as_table());
+    let ws = root
+        .as_ref()
+        .and_then(|r| r.get("workspace")?.get("dependencies")?.as_table());
     let mut out: Vec<HashMap<String, usize>> = Vec::with_capacity(crates.len());
     for (i, c) in crates.iter().enumerate() {
-        let path = if c.dir.is_empty() { "Cargo.toml".to_string() } else { format!("{}/Cargo.toml", c.dir) };
-        let doc: toml::Table = ctx.read(&path).and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
+        let path = if c.dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{}/Cargo.toml", c.dir)
+        };
+        let doc: toml::Table = ctx
+            .read(&path)
+            .and_then(|t| toml::from_str(&t).ok())
+            .unwrap_or_default();
         let mut tables: Vec<&toml::Table> = Vec::new();
         for k in ["dependencies", "build-dependencies"] {
             tables.extend(doc.get(k).and_then(toml::Value::as_table));
@@ -387,8 +412,8 @@ fn module_at(base: &str, inline: &[(u32, u32, &str)], line: u32) -> String {
 
 /// Names outside the workspace that need no `use`, and that an `impl` may be for.
 const PRELUDE: &[&str] = &[
-    "Vec", "String", "Option", "Result", "Box", "str", "bool", "char", "u8", "u16", "u32", "u64", "u128", "usize",
-    "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+    "Vec", "String", "Option", "Result", "Box", "str", "bool", "char", "u8", "u16", "u32", "u64",
+    "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
 ];
 
 impl<'a> Names<'a> {
@@ -410,12 +435,21 @@ impl<'a> Names<'a> {
             deps,
             reach,
         };
-        let files: Vec<&'a ParsedFile> = ctx.ws.files.iter().filter(|f| f.crate_index.is_some()).collect();
+        let files: Vec<&'a ParsedFile> = ctx
+            .ws
+            .files
+            .iter()
+            .filter(|f| f.crate_index.is_some())
+            .collect();
         let places: Vec<(usize, String, Vec<(u32, u32, &'a str)>)> = files
             .iter()
             .map(|f| {
                 let c = f.crate_index.unwrap_or(0);
-                (c, file_module(&ctx.crates()[c].dir, &f.path), inline_modules(f))
+                (
+                    c,
+                    file_module(&ctx.crates()[c].dir, &f.path),
+                    inline_modules(f),
+                )
             })
             .collect();
         let mut trait_lines: Vec<Vec<(u32, usize)>> = Vec::new();
@@ -433,7 +467,13 @@ impl<'a> Names<'a> {
     }
 
     /// Types, traits, constants, modules and `use` items of one file: `(line, trait)` of its traits.
-    fn declare(&mut self, f: &'a ParsedFile, c: usize, base: &str, inline: &[(u32, u32, &'a str)]) -> Vec<(u32, usize)> {
+    fn declare(
+        &mut self,
+        f: &'a ParsedFile,
+        c: usize,
+        base: &str,
+        inline: &[(u32, u32, &'a str)],
+    ) -> Vec<(u32, usize)> {
         let at = |line: u32| (c, module_at(base, inline, line));
         self.modules.entry((c, base.to_string())).or_default();
         // A file's module is known to its parent even when the `mod` item is not read (a macro).
@@ -442,29 +482,61 @@ impl<'a> Names<'a> {
             while !m.is_empty() {
                 let p = parent(&m);
                 let name = m.rsplit("::").next().unwrap_or(&m).to_string();
-                self.modules.entry((c, p.clone())).or_default().subs.insert(name);
+                self.modules
+                    .entry((c, p.clone()))
+                    .or_default()
+                    .subs
+                    .insert(name);
                 m = p;
             }
         }
         for &(a, _, name) in inline {
-            let outer: Vec<_> = inline.iter().copied().filter(|&(x, y, z)| (x, z) != (a, name) && x <= a && a <= y).collect();
+            let outer: Vec<_> = inline
+                .iter()
+                .copied()
+                .filter(|&(x, y, z)| (x, z) != (a, name) && x <= a && a <= y)
+                .collect();
             let m = (c, module_at(base, &outer, a));
-            self.modules.entry(m).or_default().subs.insert(name.to_string());
+            self.modules
+                .entry(m)
+                .or_default()
+                .subs
+                .insert(name.to_string());
         }
         for t in &f.types {
             let module = at(t.line);
             let k = self.types.len();
             let name_at = f.token_index((t.line, t.col));
-            let target = (t.kind == TypeKind::Alias).then(|| alias_target(&f.tokens[name_at..])).flatten();
+            let target = (t.kind == TypeKind::Alias)
+                .then(|| alias_target(&f.tokens[name_at..]))
+                .flatten();
             let params = type_parameters(&f.tokens[name_at..]);
-            self.modules.entry(module.clone()).or_default().types.entry(&t.name).or_default().push(k);
-            self.types.push(TypeItem { file: f, def: t, module, target, params });
+            self.modules
+                .entry(module.clone())
+                .or_default()
+                .types
+                .entry(&t.name)
+                .or_default()
+                .push(k);
+            self.types.push(TypeItem {
+                file: f,
+                def: t,
+                module,
+                target,
+                params,
+            });
         }
         let mut lines = Vec::new();
         for t in &f.traits {
             let module = at(t.line);
             let k = self.traits.len();
-            self.modules.entry(module.clone()).or_default().traits.entry(&t.name).or_default().push(k);
+            self.modules
+                .entry(module.clone())
+                .or_default()
+                .traits
+                .entry(&t.name)
+                .or_default()
+                .push(k);
             self.traits.push(TraitItem {
                 name: &t.name,
                 module,
@@ -475,12 +547,18 @@ impl<'a> Names<'a> {
             lines.push((t.line, k));
         }
         for s in &f.type_sites {
-            if matches!(s.kind, crate::parse::SiteKind::Const | crate::parse::SiteKind::Static)
-                && let Some(tree) = site_type(f, s)
+            if matches!(
+                s.kind,
+                crate::parse::SiteKind::Const | crate::parse::SiteKind::Static
+            ) && let Some(tree) = site_type(f, s)
             {
                 let module = at(s.line);
                 let k = self.consts.len();
-                self.modules.entry(module.clone()).or_default().consts.insert(&s.owner, k);
+                self.modules
+                    .entry(module.clone())
+                    .or_default()
+                    .consts
+                    .insert(&s.owner, k);
                 self.consts.push((tree, module));
             }
         }
@@ -539,9 +617,16 @@ impl<'a> Names<'a> {
                         continue;
                     }
                     if f.tokens[i].is_ident("type") && i + 1 < close {
-                        let end = (i..close).find(|&j| f.tokens[j].is_punct(";")).unwrap_or(close);
-                        let bounds = f.tokens[i + 2..end].iter().filter(|t| t.kind == TokKind::Ident);
-                        assoc.insert(f.tokens[i + 1].text.clone(), bounds.map(|t| t.text.clone()).collect());
+                        let end = (i..close)
+                            .find(|&j| f.tokens[j].is_punct(";"))
+                            .unwrap_or(close);
+                        let bounds = f.tokens[i + 2..end]
+                            .iter()
+                            .filter(|t| t.kind == TokKind::Ident);
+                        assoc.insert(
+                            f.tokens[i + 1].text.clone(),
+                            bounds.map(|t| t.text.clone()).collect(),
+                        );
                         i = end;
                     }
                     i += 1;
@@ -567,7 +652,10 @@ impl<'a> Names<'a> {
                 depth += 1;
             } else if t.is_punct(">") {
                 depth -= 1;
-            } else if depth == 0 && t.kind == TokKind::Ident && !(i > 0 && toks[i - 1].is_punct("'")) {
+            } else if depth == 0
+                && t.kind == TokKind::Ident
+                && !(i > 0 && toks[i - 1].is_punct("'"))
+            {
                 path.push(t.text.clone());
             } else if depth == 0 && t.is_punct("+") && !path.is_empty() {
                 paths.push(std::mem::take(&mut path));
@@ -608,7 +696,10 @@ impl<'a> Names<'a> {
         }
         // `impl a::b::T`: the facts keep the last segment; the one type of that name in reach.
         let hits: Vec<usize> = (0..self.types.len())
-            .filter(|&k| self.types[k].def.name == name && self.reach[module.0].contains(&self.types[k].module.0))
+            .filter(|&k| {
+                self.types[k].def.name == name
+                    && self.reach[module.0].contains(&self.types[k].module.0)
+            })
             .collect();
         match hits.as_slice() {
             [k] => (Some(self.unalias(*k)), None),
@@ -620,14 +711,21 @@ impl<'a> Names<'a> {
     pub fn unalias(&self, k: usize) -> usize {
         let mut k = k;
         for _ in 0..MAX_USES {
-            let Some(name) = self.types[k].target.as_ref().and_then(|t| t.ident.as_ref().map(|_| &t.text)) else {
+            let Some(name) = self.types[k]
+                .target
+                .as_ref()
+                .and_then(|t| t.ident.as_ref().map(|_| &t.text))
+            else {
                 break;
             };
             let path = name.split('<').next().unwrap_or(name);
-            match self.path(&self.types[k].module, path).into_iter().find_map(|d| match d {
-                Def::Type(j) if j != k => Some(j),
-                _ => None,
-            }) {
+            match self
+                .path(&self.types[k].module, path)
+                .into_iter()
+                .find_map(|d| match d {
+                    Def::Type(j) if j != k => Some(j),
+                    _ => None,
+                }) {
                 Some(j) => k = j,
                 None => break,
             }
@@ -635,14 +733,34 @@ impl<'a> Names<'a> {
         k
     }
 
-    fn functions(&mut self, f: &'a ParsedFile, c: usize, base: &str, inline: &[(u32, u32, &'a str)], traits: &[(u32, usize)]) {
-        for info in f.fns.iter().filter(|g| g.mode == FnMode::Exec && !f.is_test_line(g.line)) {
+    fn functions(
+        &mut self,
+        f: &'a ParsedFile,
+        c: usize,
+        base: &str,
+        inline: &[(u32, u32, &'a str)],
+        traits: &[(u32, usize)],
+    ) {
+        for info in f
+            .fns
+            .iter()
+            .filter(|g| g.mode == FnMode::Exec && !f.is_test_line(g.line))
+        {
             let module = (c, module_at(base, inline, info.line));
-            let of_type = info.impl_self.as_deref().and_then(|s| self.self_type(&module, s).0);
+            let of_type = info
+                .impl_self
+                .as_deref()
+                .and_then(|s| self.self_type(&module, s).0);
             let of_trait = if info.in_trait {
-                traits.iter().filter(|(l, _)| *l <= info.line).max().map(|&(_, k)| k)
+                traits
+                    .iter()
+                    .filter(|(l, _)| *l <= info.line)
+                    .max()
+                    .map(|&(_, k)| k)
             } else {
-                info.impl_trait.as_deref().and_then(|t| self.trait_named(&module, t))
+                info.impl_trait
+                    .as_deref()
+                    .and_then(|t| self.trait_named(&module, t))
             };
             let sig = &f.tokens[f.token_index((info.line, info.col))..];
             let method = takes_self(sig);
@@ -661,7 +779,13 @@ impl<'a> Names<'a> {
                 }
             }
             if !info.in_trait && info.impl_self.is_none() && info.impl_trait.is_none() {
-                self.modules.entry(module.clone()).or_default().fns.entry(&info.name).or_default().push(k);
+                self.modules
+                    .entry(module.clone())
+                    .or_default()
+                    .fns
+                    .entry(&info.name)
+                    .or_default()
+                    .push(k);
             }
             self.fns.push(FnItem {
                 file: f,
@@ -676,10 +800,19 @@ impl<'a> Names<'a> {
         }
     }
 
-    fn implementations(&mut self, f: &'a ParsedFile, c: usize, base: &str, inline: &[(u32, u32, &'a str)]) {
+    fn implementations(
+        &mut self,
+        f: &'a ParsedFile,
+        c: usize,
+        base: &str,
+        inline: &[(u32, u32, &'a str)],
+    ) {
         for i in f.trait_impls.iter().filter(|i| !f.is_test_line(i.line)) {
             let module = (c, module_at(base, inline, i.line));
-            let (ty, ext) = i.self_type.as_deref().map_or((None, None), |s| self.self_type(&module, s));
+            let (ty, ext) = i
+                .self_type
+                .as_deref()
+                .map_or((None, None), |s| self.self_type(&module, s));
             if let Some(k) = self.trait_named(&module, &i.trait_path) {
                 let who = &mut self.impls[k];
                 match (ty, ext) {
@@ -695,7 +828,9 @@ impl<'a> Names<'a> {
             let Some(t) = ty else { continue };
             // `type Name = ..;` directly in the impl's body.
             let at = f.token_index((i.line, i.col));
-            let Some(open) = (at..f.tokens.len()).find(|&j| f.tokens[j].is_punct("{")) else { continue };
+            let Some(open) = (at..f.tokens.len()).find(|&j| f.tokens[j].is_punct("{")) else {
+                continue;
+            };
             let close = match_delim(&f.tokens, open).unwrap_or(open);
             let mut j = open + 1;
             while j < close {
@@ -704,11 +839,14 @@ impl<'a> Names<'a> {
                     continue;
                 }
                 if f.tokens[j].is_ident("type") && j + 2 < close {
-                    let end = (j..close).find(|&e| f.tokens[e].is_punct(";")).unwrap_or(close);
+                    let end = (j..close)
+                        .find(|&e| f.tokens[e].is_punct(";"))
+                        .unwrap_or(close);
                     if f.tokens[j + 2].is_punct("=")
                         && let Some(tree) = tree_of(&f.tokens[j + 3..end])
                     {
-                        self.assoc.insert((t, f.tokens[j + 1].text.clone()), (tree, module.clone()));
+                        self.assoc
+                            .insert((t, f.tokens[j + 1].text.clone()), (tree, module.clone()));
                     }
                     j = end;
                 }
@@ -727,7 +865,10 @@ impl<'a> Names<'a> {
     pub fn visible(&self, k: usize, module: &ModId) -> bool {
         let f = &self.fns[k];
         match &f.vis {
-            Vis::Open => self.reach[module.0].contains(&f.module.0) || self.reach[f.module.0].contains(&module.0),
+            Vis::Open => {
+                self.reach[module.0].contains(&f.module.0)
+                    || self.reach[f.module.0].contains(&module.0)
+            }
             Vis::In(m) => f.module.0 == module.0 && within(&module.1, m),
         }
     }
@@ -742,8 +883,13 @@ impl<'a> Names<'a> {
         if depth > MAX_USES {
             return Vec::new();
         }
-        let mut segs = path.split("::").filter(|s| !s.is_empty()).map(|s| s.strip_prefix("r#").unwrap_or(s));
-        let Some(first) = segs.next() else { return Vec::new() };
+        let mut segs = path
+            .split("::")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("r#").unwrap_or(s));
+        let Some(first) = segs.next() else {
+            return Vec::new();
+        };
         let mut here = match first {
             "crate" | "$crate" => vec![Def::Mod((module.0, String::new()))],
             "self" => vec![Def::Mod(module.clone())],
@@ -751,7 +897,11 @@ impl<'a> Names<'a> {
             _ => {
                 let mut d = self.lookup(module, first, depth);
                 if d.is_empty() {
-                    d.extend(self.deps[module.0].get(first).map(|&c| Def::Mod((c, String::new()))));
+                    d.extend(
+                        self.deps[module.0]
+                            .get(first)
+                            .map(|&c| Def::Mod((c, String::new()))),
+                    );
                 }
                 if d.is_empty() && ["std", "core", "alloc", "vstd"].contains(&first) {
                     d.push(Def::Ext(first.to_string()));
@@ -778,7 +928,9 @@ impl<'a> Names<'a> {
 
     /// What module `m` itself calls `name`: its items and its imports by name.
     fn own(&self, m: &ModId, name: &str, depth: usize) -> Vec<Def> {
-        let Some(module) = self.modules.get(m) else { return Vec::new() };
+        let Some(module) = self.modules.get(m) else {
+            return Vec::new();
+        };
         let mut out: Vec<Def> = Vec::new();
         let all = |v: Option<&Vec<usize>>| v.cloned().unwrap_or_default();
         out.extend(all(module.fns.get(name)).into_iter().map(Def::Fn));
@@ -791,7 +943,11 @@ impl<'a> Names<'a> {
         for p in module.uses.get(name).into_iter().flatten() {
             // `use name;` or `use name::{self}` of a crate: not this same import again.
             let found = if p == name {
-                self.deps[m.0].get(name).map(|&c| Def::Mod((c, String::new()))).into_iter().collect()
+                self.deps[m.0]
+                    .get(name)
+                    .map(|&c| Def::Mod((c, String::new())))
+                    .into_iter()
+                    .collect()
             } else {
                 self.import(m, p, depth + 1)
             };
@@ -811,13 +967,19 @@ impl<'a> Names<'a> {
         let mut level: Vec<&ModId> = vec![m];
         while out.is_empty() && !level.is_empty() {
             let mut next: Vec<&ModId> = Vec::new();
-            for d in level.iter().filter_map(|m| self.modules.get(*m)).flat_map(|m| &m.through) {
+            for d in level
+                .iter()
+                .filter_map(|m| self.modules.get(*m))
+                .flat_map(|m| &m.through)
+            {
                 match d {
                     Def::Mod(t) if seen.insert(t) => {
                         next.push(t);
                         out.extend(self.own(t, name, depth));
                     }
-                    Def::Type(k) if self.is_variant(*k, name) => out.push(Def::OfType(*k, name.to_string())),
+                    Def::Type(k) if self.is_variant(*k, name) => {
+                        out.push(Def::OfType(*k, name.to_string()))
+                    }
                     _ => {}
                 }
             }
@@ -835,7 +997,8 @@ impl<'a> Names<'a> {
                 .iter()
                 .filter(|(_, m)| !m.globs.is_empty())
                 .map(|(id, m)| {
-                    let mut to: Vec<Def> = m.globs.iter().flat_map(|g| self.import(id, g, 1)).collect();
+                    let mut to: Vec<Def> =
+                        m.globs.iter().flat_map(|g| self.import(id, g, 1)).collect();
                     to.retain(|d| matches!(d, Def::Mod(t) if t != id) || matches!(d, Def::Type(_)));
                     (id.clone(), to)
                 })
@@ -858,14 +1021,19 @@ impl<'a> Names<'a> {
         if let Some(&c) = self.deps[m.0].get(first) {
             let rest = path.split_once("::").map_or("", |(_, r)| r);
             let root = (c, String::new());
-            return if rest.is_empty() { vec![Def::Mod(root)] } else { self.follow(&root, &format!("self::{rest}"), depth) };
+            return if rest.is_empty() {
+                vec![Def::Mod(root)]
+            } else {
+                self.follow(&root, &format!("self::{rest}"), depth)
+            };
         }
         self.follow(m, path, depth)
     }
 
     /// Is `name` a variant of enum `k`?
     pub fn is_variant(&self, k: usize, name: &str) -> bool {
-        self.types[k].def.kind == TypeKind::Enum && name.chars().next().is_some_and(char::is_uppercase)
+        self.types[k].def.kind == TypeKind::Enum
+            && name.chars().next().is_some_and(char::is_uppercase)
     }
 }
 

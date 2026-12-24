@@ -3,7 +3,8 @@
 use super::Needs;
 use super::names::{Def, Names};
 use super::types::{
-    Env, OTHER, SMART, Ty, closure_takes, collected, of_type, params_of, parameter, projected, read, std_returns, with_supers,
+    Env, OTHER, SMART, Ty, closure_takes, collected, of_type, parameter, params_of, projected,
+    read, std_returns, with_supers,
 };
 use crate::parse::{ParsedFile, type_tree};
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -67,11 +68,18 @@ struct Ctx {
 
 fn pos(s: Span) -> (u32, u32) {
     let p = s.start();
-    (u32::try_from(p.line).unwrap_or(u32::MAX), u32::try_from(p.column + 1).unwrap_or(u32::MAX))
+    (
+        u32::try_from(p.line).unwrap_or(u32::MAX),
+        u32::try_from(p.column + 1).unwrap_or(u32::MAX),
+    )
 }
 
 fn text(t: &impl ToTokens) -> String {
-    t.to_token_stream().to_string().chars().filter(|c| !c.is_whitespace()).collect()
+    t.to_token_stream()
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
 }
 
 /// Is an item with these attributes one Verus skips, or whose body it takes on faith?
@@ -112,9 +120,19 @@ fn written(a: &PathArguments) -> Vec<&Type> {
 impl<'a> Walk<'_, 'a> {
     /// Walk the whole file.
     pub fn file(&mut self) -> Result<(), String> {
-        let src = self.file.source.strip_prefix('\u{feff}').unwrap_or(&self.file.source);
+        let src = self
+            .file
+            .source
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&self.file.source);
         let f = verus_syn::parse_file(src).map_err(|e| e.to_string())?;
-        self.items(&f.items, Ctx { in_verus: false, external: false });
+        self.items(
+            &f.items,
+            Ctx {
+                in_verus: false,
+                external: false,
+            },
+        );
         Ok(())
     }
 
@@ -129,34 +147,67 @@ impl<'a> Walk<'_, 'a> {
             Item::Fn(f) => self.function(&f.attrs, &f.sig, Some(&f.block), None, cx),
             Item::Impl(i) if !tests_only(&i.attrs) => self.an_impl(i, cx),
             Item::Trait(t) if !tests_only(&t.attrs) => {
-                let cx = Ctx { external: cx.external || skipped(&t.attrs, false), ..cx };
-                let me = self.names.trait_named(&self.env.module, &t.ident.to_string());
+                let cx = Ctx {
+                    external: cx.external || skipped(&t.attrs, false),
+                    ..cx
+                };
+                let me = self
+                    .names
+                    .trait_named(&self.env.module, &t.ident.to_string());
                 let env = self.env.clone();
                 self.env.self_ty = Ty::Bound(me.into_iter().collect(), me.is_none());
                 self.generics(&t.generics);
                 for it in &t.items {
                     if let verus_syn::TraitItem::Fn(f) = it {
-                        self.function(&f.attrs, &f.sig, f.default.as_ref(), Some(&t.ident.to_string()), cx);
+                        self.function(
+                            &f.attrs,
+                            &f.sig,
+                            f.default.as_ref(),
+                            Some(&t.ident.to_string()),
+                            cx,
+                        );
                     }
                 }
                 self.env = env;
             }
             Item::Mod(m) if !tests_only(&m.attrs) => {
                 let Some((_, items)) = &m.content else { return };
-                let cx = Ctx { external: cx.external || skipped(&m.attrs, false), ..cx };
+                let cx = Ctx {
+                    external: cx.external || skipped(&m.attrs, false),
+                    ..cx
+                };
                 let env = self.env.clone();
                 let module = &mut self.env.module.1;
-                *module = if module.is_empty() { m.ident.to_string() } else { format!("{module}::{}", m.ident) };
+                *module = if module.is_empty() {
+                    m.ident.to_string()
+                } else {
+                    format!("{module}::{}", m.ident)
+                };
                 self.items(items, cx);
                 self.env = env;
             }
-            Item::Macro(m) if m.mac.path.segments.last().is_some_and(|s| s.ident == "verus") => {
+            Item::Macro(m)
+                if m.mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "verus") =>
+            {
                 if let Ok(f) = verus_syn::parse2::<verus_syn::File>(m.mac.tokens.clone()) {
-                    self.items(&f.items, Ctx { in_verus: true, ..cx });
+                    self.items(
+                        &f.items,
+                        Ctx {
+                            in_verus: true,
+                            ..cx
+                        },
+                    );
                 }
             }
             Item::Macro(m) if !tests_only(&m.attrs) => {
-                let name = m.ident.as_ref().map_or_else(|| text(&m.mac.path), |i| format!("macro {i}"));
+                let name = m
+                    .ident
+                    .as_ref()
+                    .map_or_else(|| text(&m.mac.path), |i| format!("macro {i}"));
                 self.caller = name;
                 self.tokens(&m.mac.tokens);
             }
@@ -178,18 +229,26 @@ impl<'a> Walk<'_, 'a> {
 
     /// Is a body with these attributes code Verus does not check (and no test)?
     fn judged(&self, cx: Ctx, attrs: &[verus_syn::Attribute]) -> bool {
-        !tests_only(attrs) && (!self.verified || !cx.in_verus || cx.external || skipped(attrs, true))
+        !tests_only(attrs)
+            && (!self.verified || !cx.in_verus || cx.external || skipped(attrs, true))
     }
 
     fn an_impl(&mut self, i: &verus_syn::ItemImpl, cx: Ctx) {
-        let cx = Ctx { external: cx.external || skipped(&i.attrs, false), ..cx };
+        let cx = Ctx {
+            external: cx.external || skipped(&i.attrs, false),
+            ..cx
+        };
         let env = self.env.clone();
         self.generics(&i.generics);
         self.env.self_ty = self.read(&i.self_ty);
-        let owner = type_tree(&i.self_ty).ident.unwrap_or_else(|| text(&i.self_ty));
+        let owner = type_tree(&i.self_ty)
+            .ident
+            .unwrap_or_else(|| text(&i.self_ty));
         for it in &i.items {
             match it {
-                verus_syn::ImplItem::Fn(f) => self.function(&f.attrs, &f.sig, Some(&f.block), Some(&owner), cx),
+                verus_syn::ImplItem::Fn(f) => {
+                    self.function(&f.attrs, &f.sig, Some(&f.block), Some(&owner), cx)
+                }
                 verus_syn::ImplItem::Const(c) if self.judged(cx, &c.attrs) => {
                     self.caller = format!("{owner}::{}", c.ident);
                     self.maybe(c.expr.as_deref());
@@ -208,9 +267,15 @@ impl<'a> Walk<'_, 'a> {
         }
         let mut others: Vec<(String, Vec<&TypeParamBound>)> = Vec::new();
         for w in g.where_clause.iter().flat_map(|w| &w.predicates) {
-            let verus_syn::WherePredicate::Type(t) = w else { continue };
+            let verus_syn::WherePredicate::Type(t) = w else {
+                continue;
+            };
             let on = text(&t.bounded_ty);
-            let list = if bounds.iter().any(|(n, _)| *n == on) { &mut bounds } else { &mut others };
+            let list = if bounds.iter().any(|(n, _)| *n == on) {
+                &mut bounds
+            } else {
+                &mut others
+            };
             match list.iter_mut().find(|(n, _)| *n == on) {
                 Some((_, b)) => b.extend(&t.bounds),
                 None => list.push((on, t.bounds.iter().collect())),
@@ -239,8 +304,18 @@ impl<'a> Walk<'_, 'a> {
         }
     }
 
-    fn function(&mut self, attrs: &[verus_syn::Attribute], sig: &verus_syn::Signature, body: Option<&verus_syn::Block>, owner: Option<&str>, cx: Ctx) {
-        let ghost = !matches!(sig.mode, verus_syn::FnMode::Default | verus_syn::FnMode::Exec(_));
+    fn function(
+        &mut self,
+        attrs: &[verus_syn::Attribute],
+        sig: &verus_syn::Signature,
+        body: Option<&verus_syn::Block>,
+        owner: Option<&str>,
+        cx: Ctx,
+    ) {
+        let ghost = !matches!(
+            sig.mode,
+            verus_syn::FnMode::Default | verus_syn::FnMode::Exec(_)
+        );
         let Some(body) = body else { return };
         if ghost || !self.judged(cx, attrs) || self.file.is_test_line(pos(sig.fn_token.span).0) {
             return;
@@ -251,7 +326,8 @@ impl<'a> Walk<'_, 'a> {
         }
         let env = self.env.clone();
         let (locals, caller) = (std::mem::take(&mut self.locals), self.caller.clone());
-        self.caller = owner.map_or_else(|| sig.ident.to_string(), |o| format!("{o}::{}", sig.ident));
+        self.caller =
+            owner.map_or_else(|| sig.ident.to_string(), |o| format!("{o}::{}", sig.ident));
         self.generics(&sig.generics);
         let mut own = HashMap::from([("self".to_string(), self.env.self_ty.clone())]);
         self.locals.push(std::mem::take(&mut own));
@@ -299,7 +375,9 @@ impl<'a> Walk<'_, 'a> {
             e => e,
         };
         let Expr::Path(p) = e else { return };
-        let Some(name) = p.path.get_ident().map(ToString::to_string) else { return };
+        let Some(name) = p.path.get_ident().map(ToString::to_string) else {
+            return;
+        };
         if let Some(slot) = self.locals.iter_mut().rev().find_map(|s| s.get_mut(&name))
             && let Some(t) = seen(slot)
         {
@@ -320,7 +398,13 @@ impl<'a> Walk<'_, 'a> {
                 }
                 Stmt::Item(i) => {
                     let (locals, caller) = (std::mem::take(&mut self.locals), self.caller.clone());
-                    self.item(i, Ctx { in_verus: false, external: true });
+                    self.item(
+                        i,
+                        Ctx {
+                            in_verus: false,
+                            external: true,
+                        },
+                    );
                     self.locals = locals;
                     self.caller = caller;
                     Ty::Tuple(Vec::new())
@@ -328,7 +412,11 @@ impl<'a> Walk<'_, 'a> {
                 Stmt::Expr(e, None) if tail => self.expr(e, expect),
                 Stmt::Expr(e, semi) => {
                     let t = self.expr(e, None);
-                    if semi.is_some() { Ty::Tuple(Vec::new()) } else { t }
+                    if semi.is_some() {
+                        Ty::Tuple(Vec::new())
+                    } else {
+                        t
+                    }
                 }
                 Stmt::Macro(m) => self.a_macro(&m.mac, None),
             };
@@ -388,13 +476,22 @@ impl<'a> Walk<'_, 'a> {
                 }
             }
             Pat::TupleStruct(t) => {
-                let name = t.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                let name = t
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
                 let on = self.peel(ty);
                 let parts = match (name.as_str(), &on) {
                     ("Some" | "Ok", _) => vec![on.unwrapped()],
                     ("Err", Ty::Ext(_, a)) => vec![a.get(1).cloned().unwrap_or(Ty::Unknown)],
                     ("Err", _) => vec![Ty::Unknown],
-                    _ => self.parts(&t.path, &on).into_iter().map(|(_, t)| t).collect(),
+                    _ => self
+                        .parts(&t.path, &on)
+                        .into_iter()
+                        .map(|(_, t)| t)
+                        .collect(),
                 };
                 self.bind_row(&t.elems, &parts);
             }
@@ -403,7 +500,10 @@ impl<'a> Walk<'_, 'a> {
                 let parts = self.parts(&s.path, &on);
                 for f in &s.fields {
                     let name = text(&f.member);
-                    let ty = parts.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, t)| t.clone());
+                    let ty = parts
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map_or(Ty::Unknown, |(_, t)| t.clone());
                     self.bind(&f.pat, &ty);
                 }
             }
@@ -420,7 +520,10 @@ impl<'a> Walk<'_, 'a> {
                 Some(r) if i > r => (parts.len() + i).checked_sub(pats.len()),
                 _ => Some(i),
             };
-            let ty = at.and_then(|i| parts.get(i)).cloned().unwrap_or(Ty::Unknown);
+            let ty = at
+                .and_then(|i| parts.get(i))
+                .cloned()
+                .unwrap_or(Ty::Unknown);
             self.bind(p, &ty);
         }
     }
@@ -432,10 +535,14 @@ impl<'a> Walk<'_, 'a> {
         let last = name.rsplit("::").next().unwrap_or(&name).to_string();
         let k = match on {
             Ty::Of(k, _) => Some(*k),
-            _ => self.names.path(&self.env.module, &name).into_iter().find_map(|d| match d {
-                Def::Type(k) | Def::OfType(k, _) => Some(self.names.unalias(k)),
-                _ => None,
-            }),
+            _ => self
+                .names
+                .path(&self.env.module, &name)
+                .into_iter()
+                .find_map(|d| match d {
+                    Def::Type(k) | Def::OfType(k, _) => Some(self.names.unalias(k)),
+                    _ => None,
+                }),
         };
         let Some(k) = k else { return Vec::new() };
         let args = match on {
@@ -443,14 +550,23 @@ impl<'a> Walk<'_, 'a> {
             _ => Vec::new(),
         };
         let item = &self.names.types[k];
-        let env = Env { module: item.module.clone(), self_ty: Ty::Of(k, args.clone()), params: params_of(self.names, k, &args) };
+        let env = Env {
+            module: item.module.clone(),
+            self_ty: Ty::Of(k, args.clone()),
+            params: params_of(self.names, k, &args),
+        };
         if item.def.kind == crate::parse::TypeKind::Struct {
             return item
                 .def
                 .fields
                 .iter()
                 .enumerate()
-                .map(|(i, f)| (f.name.clone().unwrap_or_else(|| i.to_string()), read(self.names, &env, &f.tree)))
+                .map(|(i, f)| {
+                    (
+                        f.name.clone().unwrap_or_else(|| i.to_string()),
+                        read(self.names, &env, &f.tree),
+                    )
+                })
                 .collect();
         }
         let owner = format!("{}::{last}", item.def.name);
@@ -459,8 +575,14 @@ impl<'a> Walk<'_, 'a> {
             .iter()
             .filter(|s| s.kind == crate::parse::SiteKind::Field && s.owner == owner)
             .map(|s| {
-                let ty = super::names::site_type(item.file, s).map_or(Ty::Unknown, |t| read(self.names, &env, &t));
-                (s.name.clone().unwrap_or_else(|| s.index.unwrap_or(0).to_string()), ty)
+                let ty = super::names::site_type(item.file, s)
+                    .map_or(Ty::Unknown, |t| read(self.names, &env, &t));
+                (
+                    s.name
+                        .clone()
+                        .unwrap_or_else(|| s.index.unwrap_or(0).to_string()),
+                    ty,
+                )
             })
             .collect()
     }
@@ -481,12 +603,27 @@ impl<'a> Walk<'_, 'a> {
         let mut t = self.peel(base);
         for _ in 0..8 {
             match &t {
-                Ty::Tuple(p) => return name.parse::<usize>().ok().and_then(|i| p.get(i)).cloned().unwrap_or(Ty::Unknown),
+                Ty::Tuple(p) => {
+                    return name
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| p.get(i))
+                        .cloned()
+                        .unwrap_or(Ty::Unknown);
+                }
                 Ty::Of(k, a) => {
                     let item = &self.names.types[*k];
-                    let hit = item.def.fields.iter().enumerate().find(|(i, f)| f.name.as_deref().map_or_else(|| i.to_string() == name, |n| n == name));
+                    let hit = item.def.fields.iter().enumerate().find(|(i, f)| {
+                        f.name
+                            .as_deref()
+                            .map_or_else(|| i.to_string() == name, |n| n == name)
+                    });
                     if let Some((_, f)) = hit {
-                        let env = Env { module: item.module.clone(), self_ty: t.clone(), params: params_of(self.names, *k, a) };
+                        let env = Env {
+                            module: item.module.clone(),
+                            self_ty: t.clone(),
+                            params: params_of(self.names, *k, a),
+                        };
                         return read(self.names, &env, &f.tree);
                     }
                     t = self.peel(&projected(self.names, &t, "Target"));
@@ -507,7 +644,11 @@ impl<'a> Walk<'_, 'a> {
             Expr::RawAddr(r) => self.expr(&r.expr, None),
             Expr::Unary(u) => {
                 let t = self.expr(&u.expr, None);
-                if matches!(u.op, verus_syn::UnOp::Deref(_)) { self.peel(&t) } else { t }
+                if matches!(u.op, verus_syn::UnOp::Deref(_)) {
+                    self.peel(&t)
+                } else {
+                    t
+                }
             }
             Expr::Cast(c) => {
                 self.expr(&c.expr, None);
@@ -530,7 +671,10 @@ impl<'a> Walk<'_, 'a> {
                 self.expr(&i.cond, None);
                 let a = self.block(&i.then_branch, expect);
                 self.locals.pop();
-                let b = i.else_branch.as_ref().map_or(Ty::Unknown, |(_, e)| self.expr(e, expect));
+                let b = i
+                    .else_branch
+                    .as_ref()
+                    .map_or(Ty::Unknown, |(_, e)| self.expr(e, expect));
                 a.filled(&b)
             }
             Expr::Let(l) => {
@@ -592,7 +736,13 @@ impl<'a> Walk<'_, 'a> {
                     Some(Ty::Tuple(w)) => w,
                     _ => &[],
                 };
-                Ty::Tuple(t.elems.iter().enumerate().map(|(i, e)| self.expr(e, want.get(i))).collect())
+                Ty::Tuple(
+                    t.elems
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| self.expr(e, want.get(i)))
+                        .collect(),
+                )
             }
             Expr::Array(a) => {
                 let mut item = Ty::Unknown;
@@ -625,7 +775,17 @@ impl<'a> Walk<'_, 'a> {
                 use verus_syn::BinOp as B;
                 let l = self.expr(&b.left, None);
                 let r = self.expr(&b.right, None);
-                if matches!(b.op, B::Eq(_) | B::Lt(_) | B::Le(_) | B::Ne(_) | B::Ge(_) | B::Gt(_) | B::And(_) | B::Or(_)) {
+                if matches!(
+                    b.op,
+                    B::Eq(_)
+                        | B::Lt(_)
+                        | B::Le(_)
+                        | B::Ne(_)
+                        | B::Ge(_)
+                        | B::Gt(_)
+                        | B::And(_)
+                        | B::Or(_)
+                ) {
                     return Ty::ext("bool", Vec::new());
                 }
                 match (l, r) {
@@ -670,7 +830,8 @@ impl<'a> Walk<'_, 'a> {
     /// What iterating over `on` gives.
     fn item_of(&self, on: &Ty) -> Ty {
         let on = self.peel(on);
-        on.item().or_else_with(|| projected(self.names, &on, "Item"))
+        on.item()
+            .or_else_with(|| projected(self.names, &on, "Item"))
     }
 
     fn closure(&mut self, c: &verus_syn::ExprClosure, takes: &[Ty]) -> Ty {
@@ -692,18 +853,28 @@ impl<'a> Walk<'_, 'a> {
         let on = if name == "Self" || name.starts_with("Self::") {
             self.env.self_ty.clone()
         } else {
-            self.names.path(&self.env.module, &name).into_iter().find_map(|d| match d {
-                Def::Type(k) | Def::OfType(k, _) => Some(of_type(self.names, k, Vec::new(), 0)),
-                _ => None,
-            }).unwrap_or(Ty::Unknown)
+            self.names
+                .path(&self.env.module, &name)
+                .into_iter()
+                .find_map(|d| match d {
+                    Def::Type(k) | Def::OfType(k, _) => Some(of_type(self.names, k, Vec::new(), 0)),
+                    _ => None,
+                })
+                .unwrap_or(Ty::Unknown)
         };
-        let on = expect.cloned().map_or_else(|| on.clone(), |e| match (&e, &on) {
-            (Ty::Of(a, _), Ty::Of(b, _)) if a == b => e,
-            _ => on.clone(),
-        });
+        let on = expect.cloned().map_or_else(
+            || on.clone(),
+            |e| match (&e, &on) {
+                (Ty::Of(a, _), Ty::Of(b, _)) if a == b => e,
+                _ => on.clone(),
+            },
+        );
         let parts = self.parts(&s.path, &on);
         for f in &s.fields {
-            let want = parts.iter().find(|(n, _)| *n == text(&f.member)).map(|(_, t)| t.clone());
+            let want = parts
+                .iter()
+                .find(|(n, _)| *n == text(&f.member))
+                .map(|(_, t)| t.clone());
             self.expr(&f.expr, want.as_ref());
         }
         if let Some(r) = &s.rest {
@@ -720,7 +891,11 @@ impl<'a> Walk<'_, 'a> {
         {
             return t.clone();
         }
-        let at = pos(p.path.segments.last().map_or_else(|| p.span(), |s| s.ident.span()));
+        let at = pos(p
+            .path
+            .segments
+            .last()
+            .map_or_else(|| p.span(), |s| s.ident.span()));
         match self.target(p, None) {
             Found::Fns(fns, on) => {
                 self.record(at, &fns, None, true);
@@ -731,7 +906,12 @@ impl<'a> Walk<'_, 'a> {
                 _ => t,
             },
             Found::Open(why) => {
-                let name = p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                let name = p
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
                 self.record_open(at, &name, None, why, true);
                 Ty::Unknown
             }
@@ -741,15 +921,23 @@ impl<'a> Walk<'_, 'a> {
     /// What the path of a call or value names. `args`: the arguments of a call.
     fn target(&self, p: &verus_syn::ExprPath, args: Option<&[Ty]>) -> Found {
         let segs = &p.path.segments;
-        let Some(last) = segs.last() else { return Found::Open("an empty path".into()) };
+        let Some(last) = segs.last() else {
+            return Found::Open("an empty path".into());
+        };
         let name = last.ident.to_string();
         let first_arg = || args.and_then(|a| a.first()).cloned().unwrap_or(Ty::Unknown);
         if let Some(q) = &p.qself {
             let on = self.read(&q.ty);
             if q.position > 0 {
-                let path: Vec<String> = segs.iter().take(q.position).map(|s| s.ident.to_string()).collect();
+                let path: Vec<String> = segs
+                    .iter()
+                    .take(q.position)
+                    .map(|s| s.ident.to_string())
+                    .collect();
                 return match self.names.trait_named(&self.env.module, &path.join("::")) {
-                    Some(t) => self.of_traits(&[t], &name, &on).unwrap_or(Found::Outside(Ty::Unknown)),
+                    Some(t) => self
+                        .of_traits(&[t], &name, &on)
+                        .unwrap_or(Found::Outside(Ty::Unknown)),
                     None => Found::Outside(Ty::Unknown),
                 };
             }
@@ -757,7 +945,11 @@ impl<'a> Walk<'_, 'a> {
         }
         let idents: Vec<String> = segs.iter().map(|s| s.ident.to_string()).collect();
         if idents.len() >= 2 {
-            let base = if idents[0] == "Self" { Some(self.env.self_ty.clone()) } else { self.env.param(&idents[0]).cloned() };
+            let base = if idents[0] == "Self" {
+                Some(self.env.self_ty.clone())
+            } else {
+                self.env.param(&idents[0]).cloned()
+            };
             if let Some(mut base) = base {
                 for a in &idents[1..idents.len() - 1] {
                     base = projected(self.names, &base, a);
@@ -768,14 +960,22 @@ impl<'a> Walk<'_, 'a> {
             return Found::Outside(self.env.self_ty.clone());
         }
         let defs = self.names.path(&self.env.module, &idents.join("::"));
-        let fns: Vec<usize> = defs.iter().filter_map(|d| match d {
-            Def::Fn(k) => Some(*k),
-            _ => None,
-        }).collect();
+        let fns: Vec<usize> = defs
+            .iter()
+            .filter_map(|d| match d {
+                Def::Fn(k) => Some(*k),
+                _ => None,
+            })
+            .collect();
         if !fns.is_empty() {
             return Found::Fns(fns, Ty::Unknown);
         }
-        let generics = |s: &verus_syn::PathSegment| written(&s.arguments).into_iter().map(|t| self.read(t)).collect::<Vec<_>>();
+        let generics = |s: &verus_syn::PathSegment| {
+            written(&s.arguments)
+                .into_iter()
+                .map(|t| self.read(t))
+                .collect::<Vec<_>>()
+        };
         for d in defs {
             match d {
                 Def::Type(k) => {
@@ -789,22 +989,35 @@ impl<'a> Walk<'_, 'a> {
                     return self.associated(&on, &n, args);
                 }
                 Def::OfTrait(t, n) => {
-                    return self.of_traits(&[t], &n, &first_arg()).unwrap_or(Found::Outside(Ty::Unknown));
+                    return self
+                        .of_traits(&[t], &n, &first_arg())
+                        .unwrap_or(Found::Outside(Ty::Unknown));
                 }
                 Def::Const(k) => {
                     let (tree, module) = &self.names.consts[k];
-                    let env = Env { module: module.clone(), self_ty: Ty::Unknown, params: Vec::new() };
+                    let env = Env {
+                        module: module.clone(),
+                        self_ty: Ty::Unknown,
+                        params: Vec::new(),
+                    };
                     return Found::Outside(read(self.names, &env, tree));
                 }
                 Def::Ext(_) => {
-                    return Found::Outside(outside_call(&idents, args, segs.iter().rev().nth(1).map(generics).unwrap_or_default()));
+                    return Found::Outside(outside_call(
+                        &idents,
+                        args,
+                        segs.iter().rev().nth(1).map(generics).unwrap_or_default(),
+                    ));
                 }
                 _ => {}
             }
         }
         // Nothing in reach is called this: a name of the standard prelude, or one the rule cannot see.
         let head = &idents[0];
-        let std_name = ["Some", "Ok", "Err", "None", "Default", "Iterator", "From", "Into", "Clone", "drop"].contains(&head.as_str());
+        let std_name = [
+            "Some", "Ok", "Err", "None", "Default", "Iterator", "From", "Into", "Clone", "drop",
+        ]
+        .contains(&head.as_str());
         if std_name || matches!(read(self.names, &self.env, &plain_tree(head)), Ty::Ext(..)) {
             let of = segs.iter().rev().nth(1).map(generics).unwrap_or_default();
             return Found::Outside(outside_call(&idents, args, of));
@@ -814,11 +1027,17 @@ impl<'a> Walk<'_, 'a> {
 
     /// `on` built by its tuple constructor `path` from `args`: open type arguments read off the fields.
     fn built(&self, on: Ty, path: &str, args: Option<&[Ty]>) -> Ty {
-        let (Ty::Of(k, have), Some(args)) = (&on, args) else { return on };
+        let (Ty::Of(k, have), Some(args)) = (&on, args) else {
+            return on;
+        };
         let def = self.names.types[*k].def;
         let ps = &self.names.types[*k].params;
         let _ = path;
-        let mut out: Vec<Ty> = ps.iter().enumerate().map(|(i, _)| have.get(i).cloned().unwrap_or(Ty::Unknown)).collect();
+        let mut out: Vec<Ty> = ps
+            .iter()
+            .enumerate()
+            .map(|(i, _)| have.get(i).cloned().unwrap_or(Ty::Unknown))
+            .collect();
         for (f, a) in def.fields.iter().zip(args) {
             if let Some(i) = ps.iter().position(|p| *p == f.ty)
                 && out[i] == Ty::Unknown
@@ -841,15 +1060,28 @@ impl<'a> Walk<'_, 'a> {
     fn associated(&self, on: &Ty, name: &str, args: Option<&[Ty]>) -> Found {
         match on {
             Ty::Unknown => Found::Open(format!("the type before `::{name}` is not known")),
-            Ty::Of(k, _) if self.names.is_variant(*k, name) && !self.names.of_type.contains_key(&(*k, name)) => Found::Outside(on.clone()),
-            Ty::Ext(n, a) if !SMART.contains(&n.as_str()) || self.names.traits_with.get(name).is_none() => {
+            Ty::Of(k, _)
+                if self.names.is_variant(*k, name)
+                    && !self.names.of_type.contains_key(&(*k, name)) =>
+            {
+                Found::Outside(on.clone())
+            }
+            Ty::Ext(n, a)
+                if !SMART.contains(&n.as_str()) || self.names.traits_with.get(name).is_none() =>
+            {
                 match self.reach(on, name) {
-                    Found::Outside(_) => Found::Outside(outside_call(&[n.clone(), name.to_string()], args, a.clone())),
+                    Found::Outside(_) => Found::Outside(outside_call(
+                        &[n.clone(), name.to_string()],
+                        args,
+                        a.clone(),
+                    )),
                     f => f,
                 }
             }
             _ => match self.reach(on, name) {
-                Found::Outside(_) if ["new", "default", "from"].contains(&name) => Found::Outside(on.clone()),
+                Found::Outside(_) if ["new", "default", "from"].contains(&name) => {
+                    Found::Outside(on.clone())
+                }
                 Found::Outside(_) => Found::Outside(Ty::Unknown),
                 f => f,
             },
@@ -867,23 +1099,34 @@ impl<'a> Walk<'_, 'a> {
                         return f;
                     }
                     if *open {
-                        return Found::Open("a bound of the receiver's type could not be read".into());
+                        return Found::Open(
+                            "a bound of the receiver's type could not be read".into(),
+                        );
                     }
                     return self.blanket(name, &on);
                 }
                 Ty::Of(k, _) => {
                     if let Some(f) = self.names.of_type.get(&(*k, name)) {
                         // An inherent function goes before a trait's.
-                        let own: Vec<usize> = f.iter().copied().filter(|&i| self.names.fns[i].info.impl_trait.is_none()).collect();
+                        let own: Vec<usize> = f
+                            .iter()
+                            .copied()
+                            .filter(|&i| self.names.fns[i].info.impl_trait.is_none())
+                            .collect();
                         return Found::Fns(if own.is_empty() { f.clone() } else { own }, on);
                     }
                     let with = self.names.traits_with.get(name).into_iter().flatten();
-                    let has: Vec<usize> = with.copied().filter(|&t| self.names.impls[t].types.contains(k)).collect();
+                    let has: Vec<usize> = with
+                        .copied()
+                        .filter(|&t| self.names.impls[t].types.contains(k))
+                        .collect();
                     if let Some(f) = self.of_traits(&has, name, &on) {
                         return f;
                     }
                     match projected(self.names, &on, "Target") {
-                        Ty::Unknown if self.names.assoc.contains_key(&(*k, "Target".to_string())) => {
+                        Ty::Unknown
+                            if self.names.assoc.contains_key(&(*k, "Target".to_string())) =>
+                        {
                             return Found::Open("what the receiver derefs to is not known".into());
                         }
                         Ty::Unknown => return self.blanket(name, &on),
@@ -892,7 +1135,10 @@ impl<'a> Walk<'_, 'a> {
                 }
                 Ty::Ext(n, _) if n == OTHER => {
                     let with = self.names.traits_with.get(name).into_iter().flatten();
-                    let has: Vec<usize> = with.copied().filter(|&t| !self.names.impls[t].outside.is_empty()).collect();
+                    let has: Vec<usize> = with
+                        .copied()
+                        .filter(|&t| !self.names.impls[t].outside.is_empty())
+                        .collect();
                     if has.iter().any(|&t| self.risky(t, name)) {
                         return Found::Open("the receiver's type is not known".into());
                     }
@@ -900,11 +1146,25 @@ impl<'a> Walk<'_, 'a> {
                 }
                 Ty::Ext(n, a) => {
                     let with = self.names.traits_with.get(name).into_iter().flatten();
-                    let has: Vec<usize> = with.copied().filter(|&t| self.names.impls[t].outside.contains(n)).collect();
+                    let has: Vec<usize> = with
+                        .copied()
+                        .filter(|&t| self.names.impls[t].outside.contains(n))
+                        .collect();
                     if let Some(f) = self.of_traits(&has, name, &on) {
                         return f;
                     }
-                    if SMART.contains(&n.as_str()) && !["clone", "as_ref", "as_mut", "borrow", "into_inner", "into_owned"].contains(&name) && !a.is_empty() {
+                    if SMART.contains(&n.as_str())
+                        && ![
+                            "clone",
+                            "as_ref",
+                            "as_mut",
+                            "borrow",
+                            "into_inner",
+                            "into_owned",
+                        ]
+                        .contains(&name)
+                        && !a.is_empty()
+                    {
                         on = a[0].clone();
                         continue;
                     }
@@ -918,13 +1178,20 @@ impl<'a> Walk<'_, 'a> {
 
     /// Does trait `t` declare a `name` with a `requires`?
     fn risky(&self, t: usize, name: &str) -> bool {
-        self.names.of_trait.get(&(t, name)).into_iter().flatten().any(|&f| self.needs.of(self.names, f).is_some())
+        self.names
+            .of_trait
+            .get(&(t, name))
+            .into_iter()
+            .flatten()
+            .any(|&f| self.needs.of(self.names, f).is_some())
     }
 
     /// No item of the type is called `name`: a trait implemented for every type may still have it.
     fn blanket(&self, name: &str, on: &Ty) -> Found {
         let with = self.names.traits_with.get(name).into_iter().flatten();
-        let risky = with.copied().any(|t| self.names.impls[t].blanket && self.risky(t, name));
+        let risky = with
+            .copied()
+            .any(|t| self.names.impls[t].blanket && self.risky(t, name));
         if risky && !matches!(on, Ty::Ext(..)) {
             return Found::Open("a trait implemented for a type parameter has this method".into());
         }
@@ -933,9 +1200,13 @@ impl<'a> Walk<'_, 'a> {
 
     /// What calling any of `fns` on `on` returns.
     fn returns(&self, fns: &[usize], on: &Ty, args: &[Ty], fish: Option<&[Ty]>) -> Ty {
-        let Some(&k) = fns.first() else { return Ty::Unknown };
+        let Some(&k) = fns.first() else {
+            return Ty::Unknown;
+        };
         let f = &self.names.fns[k];
-        let Some(tree) = &f.info.output_tree else { return Ty::Tuple(Vec::new()) };
+        let Some(tree) = &f.info.output_tree else {
+            return Ty::Tuple(Vec::new());
+        };
         let mut params = match (on, f.of_type) {
             (Ty::Of(t, a), _) => params_of(self.names, *t, a),
             (_, Some(t)) => params_of(self.names, t, &[]),
@@ -945,16 +1216,30 @@ impl<'a> Walk<'_, 'a> {
             let given = fish.and_then(|a| a.get(i)).cloned();
             // `fn f<T>(x: T) -> T`: the argument's type.
             let skip = usize::from(f.method && args.len() == f.arity);
-            let seen = f.info.params.iter().zip(args.iter().skip(skip)).find_map(|(q, a)| {
-                (q.ty == *p || q.ty == format!("&{p}") || q.ty == format!("&mut{p}")).then(|| a.clone())
-            });
+            let seen = f
+                .info
+                .params
+                .iter()
+                .zip(args.iter().skip(skip))
+                .find_map(|(q, a)| {
+                    (q.ty == *p || q.ty == format!("&{p}") || q.ty == format!("&mut{p}"))
+                        .then(|| a.clone())
+                });
             params.push((p.clone(), given.or(seen).unwrap_or(Ty::Unknown)));
         }
         let self_ty = match (on, f.of_type) {
             (Ty::Unknown, Some(t)) => Ty::Of(t, Vec::new()),
             _ => on.clone(),
         };
-        read(self.names, &Env { module: f.module.clone(), self_ty, params }, tree)
+        read(
+            self.names,
+            &Env {
+                module: f.module.clone(),
+                self_ty,
+                params,
+            },
+            tree,
+        )
     }
 
     fn call(&mut self, c: &verus_syn::ExprCall, expect: Option<&Ty>) -> Ty {
@@ -968,14 +1253,21 @@ impl<'a> Walk<'_, 'a> {
         {
             return t.returned();
         }
-        let Some(last) = p.path.segments.last() else { return Ty::Unknown };
+        let Some(last) = p.path.segments.last() else {
+            return Ty::Unknown;
+        };
         let at = pos(last.ident.span());
         match self.target(p, Some(&args)) {
             Found::Fns(fns, on) => {
                 self.record(at, &fns, None, false);
-                let fish: Vec<Ty> = written(&last.arguments).into_iter().map(|t| self.read(t)).collect();
+                let fish: Vec<Ty> = written(&last.arguments)
+                    .into_iter()
+                    .map(|t| self.read(t))
+                    .collect();
                 let on = match expect {
-                    Some(e @ Ty::Of(k, _)) if matches!(&on, Ty::Of(j, a) if j == k && a.is_empty()) => e.clone(),
+                    Some(e @ Ty::Of(k, _)) if matches!(&on, Ty::Of(j, a) if j == k && a.is_empty()) => {
+                        e.clone()
+                    }
                     _ => on,
                 };
                 self.returns(&fns, &on, &args, (!fish.is_empty()).then_some(&fish))
@@ -985,7 +1277,13 @@ impl<'a> Walk<'_, 'a> {
                 None => t,
             },
             Found::Open(why) => {
-                self.record_open(at, &last.ident.to_string(), Some((args.len(), false)), why, false);
+                self.record_open(
+                    at,
+                    &last.ident.to_string(),
+                    Some((args.len(), false)),
+                    why,
+                    false,
+                );
                 Ty::Unknown
             }
         }
@@ -1010,7 +1308,10 @@ impl<'a> Walk<'_, 'a> {
             let first = args.first().cloned().unwrap_or(Ty::Unknown);
             let t = match a {
                 Expr::Closure(c) => {
-                    let takes = std_on.as_ref().map(|s| closure_takes(s, &name, &first)).unwrap_or_default();
+                    let takes = std_on
+                        .as_ref()
+                        .map(|s| closure_takes(s, &name, &first))
+                        .unwrap_or_default();
                     self.closure(c, &takes)
                 }
                 e => self.expr(e, None),
@@ -1022,10 +1323,13 @@ impl<'a> Walk<'_, 'a> {
             }
         }
         let fish = m.turbofish.as_ref().map(|g| {
-            g.args.iter().filter_map(|a| match a {
-                GenericArgument::Type(t) => Some(self.read(t)),
-                _ => None,
-            }).collect::<Vec<_>>()
+            g.args
+                .iter()
+                .filter_map(|a| match a {
+                    GenericArgument::Type(t) => Some(self.read(t)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         });
         let at = pos(m.method.span());
         match found {
@@ -1039,11 +1343,25 @@ impl<'a> Walk<'_, 'a> {
             }
             Found::Outside(_) => {
                 let s = std_on.unwrap_or(Ty::Unknown);
-                if ["push", "push_back", "insert", "extend", "push_front"].contains(&name.as_str()) {
+                if ["push", "push_back", "insert", "extend", "push_front"].contains(&name.as_str())
+                {
                     self.fill_holes(&m.receiver, &name, &args);
                 }
                 let first = fish.and_then(|f| f.into_iter().next());
-                if matches!(s, Ty::Of(..)) && ["clone", "to_owned", "borrow", "borrow_mut", "as_ref", "as_mut", "by_ref", "min", "max"].contains(&name.as_str()) {
+                if matches!(s, Ty::Of(..))
+                    && [
+                        "clone",
+                        "to_owned",
+                        "borrow",
+                        "borrow_mut",
+                        "as_ref",
+                        "as_mut",
+                        "by_ref",
+                        "min",
+                        "max",
+                    ]
+                    .contains(&name.as_str())
+                {
                     return s; // derived, or of a standard trait
                 }
                 if name == "collect" {
@@ -1053,7 +1371,11 @@ impl<'a> Walk<'_, 'a> {
                     return expect.cloned().unwrap_or(Ty::Unknown);
                 }
                 let t = std_returns(&s, &name, &args, returned.as_ref(), first);
-                if t == Ty::Unknown { expect.cloned().unwrap_or(t) } else { t }
+                if t == Ty::Unknown {
+                    expect.cloned().unwrap_or(t)
+                } else {
+                    t
+                }
             }
         }
     }
@@ -1077,8 +1399,14 @@ impl<'a> Walk<'_, 'a> {
     }
 
     fn a_macro(&mut self, m: &verus_syn::Macro, expect: Option<&Ty>) -> Ty {
-        let name = m.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
-        let list = verus_syn::punctuated::Punctuated::<Expr, verus_syn::Token![,]>::parse_terminated;
+        let name = m
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default();
+        let list =
+            verus_syn::punctuated::Punctuated::<Expr, verus_syn::Token![,]>::parse_terminated;
         if let Ok(args) = list.parse2(m.tokens.clone()) {
             let mut item = Ty::Unknown;
             for a in &args {
@@ -1144,13 +1472,21 @@ impl<'a> Walk<'_, 'a> {
             match t {
                 TokenTree::Group(g) => {
                     if g.delimiter() == proc_macro2::Delimiter::Parenthesis
-                        && let Some(TokenTree::Ident(id)) = i.checked_sub(1).and_then(|j| trees.get(j))
+                        && let Some(TokenTree::Ident(id)) =
+                            i.checked_sub(1).and_then(|j| trees.get(j))
                         && !(i >= 2 && matches!(&trees[i - 2], TokenTree::Ident(k) if k == "fn"))
                     {
-                        let dot = i >= 2 && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == '.');
+                        let dot = i >= 2
+                            && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == '.');
                         let list = verus_syn::punctuated::Punctuated::<Expr, verus_syn::Token![,]>::parse_terminated;
                         let shape = list.parse2(g.stream()).ok().map(|a| (a.len(), dot));
-                        self.record_open(pos(id.span()), &id.to_string(), shape, "it is in a macro the rule cannot read".into(), false);
+                        self.record_open(
+                            pos(id.span()),
+                            &id.to_string(),
+                            shape,
+                            "it is in a macro the rule cannot read".into(),
+                            false,
+                        );
                     }
                     self.tokens(&g.stream());
                 }
@@ -1161,23 +1497,50 @@ impl<'a> Walk<'_, 'a> {
 
     /// A settled call: a finding when one of `fns` has a `requires`.
     fn record(&mut self, at: (u32, u32), fns: &[usize], open: Option<String>, value: bool) {
-        let fns: Vec<usize> = fns.iter().copied().filter(|&f| self.needs.of(self.names, f).is_some()).collect();
+        let fns: Vec<usize> = fns
+            .iter()
+            .copied()
+            .filter(|&f| self.needs.of(self.names, f).is_some())
+            .collect();
         if !fns.is_empty() {
-            self.out.push(Place { at, fns, open, value, caller: self.caller.clone() });
+            self.out.push(Place {
+                at,
+                fns,
+                open,
+                value,
+                caller: self.caller.clone(),
+            });
         }
     }
 
     /// A call that is not settled: a finding when a function with a `requires` that this code can name fits it.
     /// `shape`: the number of arguments, and whether it is a method call.
-    fn record_open(&mut self, at: (u32, u32), name: &str, shape: Option<(usize, bool)>, why: String, value: bool) {
+    fn record_open(
+        &mut self,
+        at: (u32, u32),
+        name: &str,
+        shape: Option<(usize, bool)>,
+        why: String,
+        value: bool,
+    ) {
         let fits = |&f: &usize| {
             let item = &self.names.fns[f];
             let shape_fits = shape.is_none_or(|(n, dot)| {
-                if dot { item.method && item.arity == n + 1 } else { item.arity == n }
+                if dot {
+                    item.method && item.arity == n + 1
+                } else {
+                    item.arity == n
+                }
             });
             shape_fits && self.names.visible(f, &self.env.module)
         };
-        let fns: Vec<usize> = self.needs.named(name).iter().copied().filter(fits).collect();
+        let fns: Vec<usize> = self
+            .needs
+            .named(name)
+            .iter()
+            .copied()
+            .filter(fits)
+            .collect();
         self.record(at, &fns, Some(why), value);
     }
 }
@@ -1203,13 +1566,20 @@ fn strip_generics(path: &str) -> String {
 }
 
 fn plain_tree(name: &str) -> crate::parse::TypeTree {
-    crate::parse::TypeTree { text: name.to_string(), ident: Some(name.to_string()), bare: true, children: Vec::new() }
+    crate::parse::TypeTree {
+        text: name.to_string(),
+        ident: Some(name.to_string()),
+        bare: true,
+        children: Vec::new(),
+    }
 }
 
 fn literal(l: &verus_syn::Lit) -> Ty {
     let name = match l {
         verus_syn::Lit::Str(_) => "str",
-        verus_syn::Lit::ByteStr(_) | verus_syn::Lit::CStr(_) => return Ty::ext("[]", vec![Ty::ext("u8", Vec::new())]),
+        verus_syn::Lit::ByteStr(_) | verus_syn::Lit::CStr(_) => {
+            return Ty::ext("[]", vec![Ty::ext("u8", Vec::new())]);
+        }
         verus_syn::Lit::Byte(_) => "u8",
         verus_syn::Lit::Char(_) => "char",
         verus_syn::Lit::Bool(_) => "bool",
@@ -1225,9 +1595,21 @@ fn literal(l: &verus_syn::Lit) -> Ty {
 fn outside_call(idents: &[String], args: Option<&[Ty]>, of: Vec<Ty>) -> Ty {
     let outside = args.is_some_and(|a| a.iter().chain(&of).all(Ty::outside));
     // A path that is a trait's own (`Default::default()`), or `x.into()` by its name, gives what its place wants.
-    let wanted = ["default", "from", "into", "try_into", "from_iter", "parse", "from_str"];
+    let wanted = [
+        "default",
+        "from",
+        "into",
+        "try_into",
+        "from_iter",
+        "parse",
+        "from_str",
+    ];
     match outside_table(idents, args, of) {
-        Ty::Unknown if outside && idents.len() > 1 && !wanted.contains(&idents[idents.len() - 1].as_str()) => {
+        Ty::Unknown
+            if outside
+                && idents.len() > 1
+                && !wanted.contains(&idents[idents.len() - 1].as_str()) =>
+        {
             Ty::ext(OTHER, Vec::new())
         }
         t => t,
@@ -1237,22 +1619,34 @@ fn outside_call(idents: &[String], args: Option<&[Ty]>, of: Vec<Ty>) -> Ty {
 /// [`outside_call`], for the paths it lists.
 fn outside_table(idents: &[String], args: Option<&[Ty]>, of: Vec<Ty>) -> Ty {
     let last = idents.last().map_or("", String::as_str);
-    let owner = idents.len().checked_sub(2).map_or("", |i| idents[i].as_str());
+    let owner = idents
+        .len()
+        .checked_sub(2)
+        .map_or("", |i| idents[i].as_str());
     let first = args.and_then(|a| a.first()).cloned().unwrap_or(Ty::Unknown);
     match (owner, last) {
         (_, "Some") => return Ty::ext("Option", vec![first]),
         (_, "None") => return Ty::ext("Option", vec![Ty::Unknown]),
         (_, "Ok") => return Ty::ext("Result", vec![first, Ty::Unknown]),
         (_, "Err") => return Ty::ext("Result", vec![Ty::Unknown, first]),
-        ("mem", "take" | "replace") | ("Arc" | "Rc" | "Clone", "clone") | ("cmp", "min" | "max") => return first,
+        ("mem", "take" | "replace")
+        | ("Arc" | "Rc" | "Clone", "clone")
+        | ("cmp", "min" | "max") => return first,
         ("iter", "once" | "repeat") => return Ty::iter(first),
         ("iter", "from_fn") => return Ty::iter(first.returned().unwrapped()),
         ("array", "from_fn") => return Ty::ext("[]", vec![first.returned()]),
         ("slice", "from_ref") => return Ty::ext("[]", vec![first]),
-        ("str", "from_utf8") => return Ty::ext("Result", vec![Ty::ext("str", Vec::new()), Ty::Unknown]),
+        ("str", "from_utf8") => {
+            return Ty::ext("Result", vec![Ty::ext("str", Vec::new()), Ty::Unknown]);
+        }
         _ => {}
     }
-    if owner.is_empty() || !owner.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_lowercase() && idents.len() == 2) {
+    if owner.is_empty()
+        || !owner
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_uppercase() || c.is_ascii_lowercase() && idents.len() == 2)
+    {
         return Ty::Unknown;
     }
     let holds = SMART.contains(&owner) || ["Mutex", "RwLock", "RefCell", "Cell"].contains(&owner);
@@ -1263,7 +1657,11 @@ fn outside_table(idents: &[String], args: Option<&[Ty]>, of: Vec<Ty>) -> Ty {
                 match owner {
                     "HashMap" | "BTreeMap" => vec![Ty::Unknown, Ty::Unknown],
                     "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "OnceLock" | "OnceCell" => {
-                        vec![if last == "from" || last == "from_iter" { first.item() } else { Ty::Unknown }]
+                        vec![if last == "from" || last == "from_iter" {
+                            first.item()
+                        } else {
+                            Ty::Unknown
+                        }]
                     }
                     _ => of,
                 }
