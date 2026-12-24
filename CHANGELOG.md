@@ -4,8 +4,8 @@
 
 - `restrict_reveal`: `defined_in` and `revealed_in` (globs of files). Every opaque spec function that a `defined_in` file
   defines is opened only in those files and the `revealed_in` ones, with no list of names. Names are resolved, so a rename,
-  a glob or a re-export is the same function and another function of the same name is not. `assert(..) by (compute)` counts
-  as opening: Verus computes with the body of an opaque function. `symbols` is unchanged and may now be left out.
+  a glob or a re-export is the same function and another function of the same name is not. `symbols` is unchanged and
+  may now be left out.
 
 ## 0.8.86
 

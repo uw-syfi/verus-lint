@@ -25,16 +25,17 @@
 //!
 //! * a `reveal` or `reveal_with_fuel` of a protected function, wherever it stands: in a `by` block, a broadcast proof, the
 //!   arguments or the body of a macro;
-//! * a protected function named in `assert(..) by (compute)` or `by (compute_only)`: Verus computes with the body of an
-//!   opaque function as with any other, so this opens it without a `reveal`;
 //! * a path that nothing answers to and that ends in a protected function's name;
 //! * a `reveal` whose path holds a macro's variable (`reveal($f)`): the macro opens whatever it is given.
 //!
 //! The last two count only in crates that depend on a protected function's crate. `defined_in` files without any opaque
 //! spec function are a finding: the instance would protect nothing.
 //!
-//! **Not seen.** `by (compute)` over a function whose body names a protected one; a protected function that is not opaque
-//! (nothing needs a `reveal`); a lemma or an exported macro of a `defined_in` file that itself gives the body away.
+//! `assert(..) by (compute)` needs no check of its own: Verus keeps the body of an opaque function only in a module that
+//! reveals it.
+//!
+//! **Not seen.** An open function that is not opaque (nothing needs a `reveal`); a lemma or an exported macro of a
+//! `defined_in` file that itself gives the body away.
 
 use crate::diag::Diagnostic;
 use crate::names::{NameKind, NameParam};
@@ -126,7 +127,7 @@ fn names(path: &str, sym: &str) -> bool {
     path == sym || path.ends_with(&format!("::{sym}"))
 }
 
-/// `a::b` as `a::b`, generic arguments dropped; it ends before a `,` or a group.
+/// `a::b::<T>` as `a::b`: the names outside generic arguments.
 fn plain(toks: &[Tok]) -> String {
     let (mut segs, mut depth) = (Vec::new(), 0i32);
     for t in toks {
@@ -134,8 +135,6 @@ fn plain(toks: &[Tok]) -> String {
             depth += 1;
         } else if t.is_punct(">") {
             depth -= 1;
-        } else if depth == 0 && (t.is_punct(",") || t.kind == TokKind::Open) {
-            break;
         } else if depth == 0 && t.kind == TokKind::Ident {
             segs.push(t.text.strip_prefix("r#").unwrap_or(&t.text));
         }
@@ -176,95 +175,32 @@ fn has_variable(toks: &[Tok]) -> bool {
         .any(|w| w[0].is_punct("$") && !w[1].is_ident("crate"))
 }
 
-/// One place that opens a definition.
-struct Opening<'a> {
-    /// The path's tokens.
-    path: &'a [Tok],
-    /// `reveal`, `reveal_with_fuel`, `compute` or `compute_only`.
-    how: &'a str,
+/// `args` up to the first `,` outside generic arguments.
+fn first_argument(args: &[Tok]) -> &[Tok] {
+    let mut depth = 0i32;
+    let end = args.iter().position(|t| {
+        depth += i32::from(t.is_punct("<")) - i32::from(t.is_punct(">"));
+        depth == 0 && t.is_punct(",")
+    });
+    &args[..end.unwrap_or(args.len())]
 }
 
-impl Opening<'_> {
-    /// The place as it is written, short.
-    fn shown(&self) -> String {
-        let path: String = self
-            .path
-            .iter()
-            .take_while(|t| !t.is_punct(","))
-            .map(|t| t.text.as_str())
-            .collect();
-        if self.how.starts_with("reveal") {
-            format!("`{}({path})`", self.how)
-        } else {
-            format!("`{path}` in an `assert` by `{}`", self.how)
-        }
-    }
-}
-
-/// Every `reveal(..)` and `reveal_with_fuel(..)` of a file, macros included, and every function called inside an
-/// `assert(..) by (compute)`.
-fn openings(toks: &[Tok]) -> Vec<Opening<'_>> {
+/// The path in every `reveal(..)` and `reveal_with_fuel(..)` of a file, macros included, with the keyword.
+fn reveals(toks: &[Tok]) -> Vec<(&str, &[Tok])> {
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate() {
-        let called = toks.get(i + 1).is_some_and(|n| n.is_punct("("));
-        if t.kind != TokKind::Ident || !called {
+        if !(t.is_ident("reveal") || t.is_ident("reveal_with_fuel"))
+            || !toks.get(i + 1).is_some_and(|n| n.is_punct("("))
+            // `x.reveal(..)` and `fn reveal(..)` are somebody's own.
+            || i > 0 && (toks[i - 1].is_punct(".") || toks[i - 1].is_ident("fn"))
+        {
             continue;
         }
-        let Some(close) = match_delim(toks, i + 1) else {
-            continue;
-        };
-        let inside = &toks[i + 2..close];
-        if t.is_ident("reveal") || t.is_ident("reveal_with_fuel") {
-            // `x.reveal(..)` and `fn reveal(..)` are somebody's own.
-            let own = i > 0 && (toks[i - 1].is_punct(".") || toks[i - 1].is_ident("fn"));
-            if !own && !inside.is_empty() {
-                out.push(Opening {
-                    path: inside,
-                    how: &t.text,
-                });
-            }
-        } else if t.is_ident("assert")
-            && let [by, open, how, ..] = &toks[close + 1..]
-            && by.is_ident("by")
-            && open.is_punct("(")
-            && (how.is_ident("compute") || how.is_ident("compute_only"))
-        {
-            out.extend(calls(inside).map(|path| Opening {
-                path,
-                how: &how.text,
-            }));
+        if let Some(close) = match_delim(toks, i + 1) {
+            out.push((t.text.as_str(), first_argument(&toks[i + 2..close])));
         }
     }
     out
-}
-
-/// The path of each call `a::b::<T>(..)` in `toks`.
-fn calls(toks: &[Tok]) -> impl Iterator<Item = &[Tok]> {
-    let joins = |i: usize| toks.get(i).is_some_and(|t| t.is_punct(":"));
-    (0..toks.len()).filter_map(move |start| {
-        let begins = toks[start].kind == TokKind::Ident
-            && (start == 0 || !toks[start - 1].is_punct(".") && !joins(start - 1));
-        if !begins {
-            return None;
-        }
-        let mut end = start + 1;
-        while joins(end) && joins(end + 1) {
-            end += 2;
-            if toks.get(end).is_some_and(|t| t.is_punct("<")) {
-                let mut depth = 0i32;
-                while let Some(t) = toks.get(end) {
-                    depth += i32::from(t.is_punct("<")) - i32::from(t.is_punct(">"));
-                    end += 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            } else {
-                end += 1;
-            }
-        }
-        toks.get(end)?.is_punct("(").then(|| &toks[start..end])
-    })
 }
 
 /// The protected functions among all spec functions.
@@ -370,20 +306,21 @@ impl<'a> Protected<'a> {
     fn check(&self, ctx: &WorkspaceCtx<'_>, f: &ParsedFile) -> Vec<(u32, u32, String)> {
         let module_at = Names::module_by_line(ctx, f);
         let mut out = Vec::new();
-        for o in openings(&f.tokens) {
-            let Some(first) = o.path.first() else {
+        for (keyword, path) in reveals(&f.tokens) {
+            let Some(first) = path.first() else {
                 continue;
             };
-            let shown = o.shown();
+            let written: String = path.iter().map(|t| t.text.as_str()).collect();
+            let shown = format!("`{keyword}({written})`");
             let mut found = |message| out.push((first.line, first.col, message));
-            if has_variable(o.path) {
+            if has_variable(path) {
                 found(format!(
                     "{shown} in a macro opens whatever the macro is given"
                 ));
                 continue;
             }
             let module = module_at(first.line);
-            match self.opened(f, &module, first.line, &paths(o.path)) {
+            match self.opened(f, &module, first.line, &paths(path)) {
                 Some(Opens::Fn(k)) => found(format!("{shown} opens {}", self.at(k))),
                 Some(Opens::Perhaps(k)) => found(format!(
                     "{shown}: nothing the lint knows answers to this path, and it may be {}",
@@ -582,18 +519,10 @@ mod tests {
             "assert(state(1)) by { reveal(state); }",
             "assert forall|x: int| x > 0 implies state(x) by { if x > 1 { reveal(state); } }",
             "calc! { (==) 1; { reveal(state); } 1; }",
-            "assert(state(1)) by (compute);",
-            "assert(1 < 2 && !state(1)) by (compute_only);",
         ] {
             refused(HELD, uses, body, STATE);
         }
         refused(HELD, uses, "reveal(rows::<int>);", "opens `rows` (");
-        refused(
-            HELD,
-            uses,
-            "assert(rows::<Seq<int>>(s)) by (compute);",
-            "opens `rows` (",
-        );
         let broadcast = format!(
             "{uses}\nverus! {{ broadcast proof fn b(x: int) ensures #[trigger] state(x) {{ reveal(state); }} }}"
         );
@@ -605,7 +534,12 @@ mod tests {
     #[test]
     fn a_function_of_a_type_is_protected_too() {
         let uses = "use crate::path::groups::View;";
-        for path in ["View::whole", "<View>::whole", "<View as Shown>::whole"] {
+        for path in [
+            "View::whole",
+            "<View>::whole",
+            "<View as Shown>::whole",
+            "<View<int, int> as Shown<int, int>>::whole",
+        ] {
             refused(
                 HELD,
                 uses,
@@ -652,11 +586,6 @@ mod tests {
     fn what_is_allowed_passes() {
         let uses = "use crate::path::groups::state;";
         passes("eng/src/path/user.rs", uses, "reveal(state);");
-        passes(
-            "eng/src/path/user.rs",
-            uses,
-            "assert(state(1)) by (compute);",
-        );
         passes(
             "wit/src/lib.rs",
             "use eng::path::groups::state as s;",
