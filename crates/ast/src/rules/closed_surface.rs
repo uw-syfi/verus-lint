@@ -507,167 +507,170 @@ mod tests {
         assert_eq!(found(src), Vec::<String>::new());
     }
 
+    /// A source, and words of the one message that refuses it.
+    const SHAPES: &[(&str, &str)] = &[
+        ("pub trait T {}", "`pub trait T`"),
+        ("mod m { pub trait T {} }", "`pub trait T`"),
+        (
+            "verus! { pub trait T { spec fn s() -> bool; } }",
+            "`pub trait T`",
+        ),
+        ("pub struct S<T> { t: T }", "`S` has a generic parameter"),
+        (
+            "pub struct S<'a> { t: &'a u8 }",
+            "`S` has a generic parameter",
+        ),
+        (
+            "pub struct S<const N: usize> { t: [u8; N] }",
+            "`S` has a generic parameter",
+        ),
+        ("pub type A<T> = Vec<T>;", "`A` has a generic parameter"),
+        ("pub fn f<T>(t: T) {}", "`f` has a generic parameter"),
+        (
+            "verus! { impl S { pub fn f<T: Into<u8>>(&self, t: T) {} } }",
+            "`f` has a generic parameter",
+        ),
+        (
+            "struct S<T>(T); impl<T> S<T> { fn f() {} }",
+            "an `impl` block with a generic parameter",
+        ),
+        ("pub fn f(t: impl Fn(u8)) {}", "is written with `impl"),
+        (
+            "pub fn f() -> Option<impl Copy> { None::<u8> }",
+            "is written with `impl",
+        ),
+        (
+            "pub fn f() -> Box<dyn std::any::Any> { x() }",
+            "is written with `dyn",
+        ),
+        (
+            "pub fn f(t: &(dyn Send + 'static)) {}",
+            "is written with `dyn",
+        ),
+        ("pub type A = Box<dyn Send>;", "is written with `dyn"),
+        ("pub const F: &dyn Send = &1u8;", "is written with `dyn"),
+        ("pub struct S { pub x: u8 }", "a public field, x"),
+        ("pub struct S(pub u8);", "a public field, a positional one"),
+        (
+            "verus! { pub struct S { pub ghost x: int } }",
+            "a public field, x",
+        ),
+        ("pub struct S { pub x: Ghost<int> }", "a public field, x"),
+        ("pub enum E { A(u8) }", "`pub enum E`"),
+        // behind a private alias, by another name of the trait, and inside other types
+        (
+            "type C = Box<dyn core::fmt::Debug>; pub fn take(f: C) {}",
+            "`C` is written with `dyn",
+        ),
+        ("type C<'a> = &'a dyn Own;", "`C` is written with `dyn"),
+        (
+            "verus! { type C = Vec<(u8, Box<dyn Own>)>; }",
+            "`C` is written with `dyn",
+        ),
+        (
+            "use std::any::Any as any; pub fn f() -> Box<dyn any> { x() }",
+            "`f` is written with `dynany`",
+        ),
+        (
+            "pub fn f() -> Box<dyn r#Any> { x() }",
+            "`f` is written with `dyn",
+        ),
+        (
+            "pub fn give() -> fn(u8) { engine::needs }",
+            "`give` is written with `fn(u8)`",
+        ),
+        (
+            "verus! { pub fn take(f: fn(u8) -> u8) -> u8 { f(1) } }",
+            "`take` is written with `fn(u8)->u8`",
+        ),
+        (
+            "pub const F: fn(u8) = engine::needs;",
+            "`F` is written with `fn(u8)`",
+        ),
+        (
+            "pub static F: Option<unsafe fn(u8)> = None;",
+            "`F` is written with `unsafefn(u8)`",
+        ),
+        ("type F = fn(u8);", "`F` is written with `fn(u8)`"),
+        (
+            "pub fn f(p: *const u8) {}",
+            "`f` is written with `*constu8`",
+        ),
+        (
+            "pub fn f() -> Option<<u8 as engine::Codec>::Out> { None }",
+            "`f` is written with `<u8asengine::Codec>::Out`",
+        ),
+        // another crate's types: by path, by import, by a glob, by another name, and under a name of the list
+        (
+            "pub fn f(w: std::task::Waker) {}",
+            "`f` is written with `std::task::Waker`",
+        ),
+        (
+            "use std::task::Waker; pub fn f(w: &Waker) {}",
+            "`f` is written with `Waker`",
+        ),
+        (
+            "use engine::*; pub fn f(w: Option<Token>) {}",
+            "`f` is written with `Token`",
+        ),
+        (
+            "use engine::Token as Door; struct Door; pub fn f(w: Door) {}",
+            "`f` is written with `Door`",
+        ),
+        (
+            "use crate::m::Token; pub fn f(w: Token) {}",
+            "`f` is written with `Token`",
+        ),
+        (
+            "pub fn f(w: std::io::Result<u8>) {}",
+            "`f` is written with `std::io::Result<u8>`",
+        ),
+        (
+            "use std::io::Result; pub fn f() {}",
+            "`use std::io::Result` gives another meaning to `Result`",
+        ),
+        (
+            "use std::task::Waker as Vec; pub fn f() {}",
+            "`use .. as Vec`",
+        ),
+        ("pub async fn go() -> u8 { 1 }", "`async`"),
+        ("pub union U { a: u8 }", "`union U`"),
+        ("pub struct Checked;", "`Checked` has no private field"),
+        ("pub struct Open {}", "`Open` has no private field"),
+        ("pub struct Tup();", "`Tup` has no private field"),
+        (
+            "struct S; impl std::ops::Deref for S { type Target = u8; fn deref(&self) -> &u8 { &0 } }",
+            "`impl std::ops::Deref for S`",
+        ),
+        (
+            "#[derive(Debug, Clone)] pub struct S { x: u8 }",
+            "derives `Clone`",
+        ),
+        (
+            "#[cfg_attr(test, derive(Clone))] struct S;",
+            "derives `Clone`",
+        ),
+        ("pub use engine::Token;", "`pub use engine::Token`"),
+        ("pub use ::engine::*;", "shows another crate's item"),
+        ("pub extern crate engine;", "`pub extern`"),
+        ("#[cfg(feature = \"x\")] fn f() {}", "names `feature`"),
+        (
+            "#[cfg(any(test, debug_assertions))] fn f() {}",
+            "names `debug_assertions`",
+        ),
+        (
+            "#[cfg_attr(verus_keep_ghost, inline)] fn f() {}",
+            "`cfg_attr` applies `inline`",
+        ),
+        ("macro_rules! m { () => {} }", "`macro_rules!`"),
+        ("include!(\"x.rs\");", "`include!`"),
+        ("#[path = \"../x.rs\"] mod m;", "`#[path]`"),
+    ];
+
     #[test]
     fn each_open_shape_is_refused_once() {
         let mut wrong = Vec::new();
-        for (src, needle) in [
-            ("pub trait T {}", "`pub trait T`"),
-            ("mod m { pub trait T {} }", "`pub trait T`"),
-            (
-                "verus! { pub trait T { spec fn s() -> bool; } }",
-                "`pub trait T`",
-            ),
-            ("pub struct S<T> { t: T }", "`S` has a generic parameter"),
-            (
-                "pub struct S<'a> { t: &'a u8 }",
-                "`S` has a generic parameter",
-            ),
-            (
-                "pub struct S<const N: usize> { t: [u8; N] }",
-                "`S` has a generic parameter",
-            ),
-            ("pub type A<T> = Vec<T>;", "`A` has a generic parameter"),
-            ("pub fn f<T>(t: T) {}", "`f` has a generic parameter"),
-            (
-                "verus! { impl S { pub fn f<T: Into<u8>>(&self, t: T) {} } }",
-                "`f` has a generic parameter",
-            ),
-            (
-                "struct S<T>(T); impl<T> S<T> { fn f() {} }",
-                "an `impl` block with a generic parameter",
-            ),
-            ("pub fn f(t: impl Fn(u8)) {}", "is written with `impl"),
-            (
-                "pub fn f() -> Option<impl Copy> { None::<u8> }",
-                "is written with `impl",
-            ),
-            (
-                "pub fn f() -> Box<dyn std::any::Any> { x() }",
-                "is written with `dyn",
-            ),
-            (
-                "pub fn f(t: &(dyn Send + 'static)) {}",
-                "is written with `dyn",
-            ),
-            ("pub type A = Box<dyn Send>;", "is written with `dyn"),
-            ("pub const F: &dyn Send = &1u8;", "is written with `dyn"),
-            ("pub struct S { pub x: u8 }", "a public field, x"),
-            ("pub struct S(pub u8);", "a public field, a positional one"),
-            (
-                "verus! { pub struct S { pub ghost x: int } }",
-                "a public field, x",
-            ),
-            ("pub struct S { pub x: Ghost<int> }", "a public field, x"),
-            ("pub enum E { A(u8) }", "`pub enum E`"),
-            // behind a private alias, by another name of the trait, and inside other types
-            (
-                "type C = Box<dyn core::fmt::Debug>; pub fn take(f: C) {}",
-                "`C` is written with `dyn",
-            ),
-            ("type C<'a> = &'a dyn Own;", "`C` is written with `dyn"),
-            (
-                "verus! { type C = Vec<(u8, Box<dyn Own>)>; }",
-                "`C` is written with `dyn",
-            ),
-            (
-                "use std::any::Any as any; pub fn f() -> Box<dyn any> { x() }",
-                "`f` is written with `dynany`",
-            ),
-            (
-                "pub fn f() -> Box<dyn r#Any> { x() }",
-                "`f` is written with `dyn",
-            ),
-            (
-                "pub fn give() -> fn(u8) { engine::needs }",
-                "`give` is written with `fn(u8)`",
-            ),
-            (
-                "verus! { pub fn take(f: fn(u8) -> u8) -> u8 { f(1) } }",
-                "`take` is written with `fn(u8)->u8`",
-            ),
-            (
-                "pub const F: fn(u8) = engine::needs;",
-                "`F` is written with `fn(u8)`",
-            ),
-            (
-                "pub static F: Option<unsafe fn(u8)> = None;",
-                "`F` is written with `unsafefn(u8)`",
-            ),
-            ("type F = fn(u8);", "`F` is written with `fn(u8)`"),
-            (
-                "pub fn f(p: *const u8) {}",
-                "`f` is written with `*constu8`",
-            ),
-            (
-                "pub fn f() -> Option<<u8 as engine::Codec>::Out> { None }",
-                "`f` is written with `<u8asengine::Codec>::Out`",
-            ),
-            // another crate's types: by path, by import, by a glob, by another name, and under a name of the list
-            (
-                "pub fn f(w: std::task::Waker) {}",
-                "`f` is written with `std::task::Waker`",
-            ),
-            (
-                "use std::task::Waker; pub fn f(w: &Waker) {}",
-                "`f` is written with `Waker`",
-            ),
-            (
-                "use engine::*; pub fn f(w: Option<Token>) {}",
-                "`f` is written with `Token`",
-            ),
-            (
-                "use engine::Token as Door; struct Door; pub fn f(w: Door) {}",
-                "`f` is written with `Door`",
-            ),
-            (
-                "use crate::m::Token; pub fn f(w: Token) {}",
-                "`f` is written with `Token`",
-            ),
-            (
-                "pub fn f(w: std::io::Result<u8>) {}",
-                "`f` is written with `std::io::Result<u8>`",
-            ),
-            (
-                "use std::io::Result; pub fn f() {}",
-                "`use std::io::Result` gives another meaning to `Result`",
-            ),
-            (
-                "use std::task::Waker as Vec; pub fn f() {}",
-                "`use .. as Vec`",
-            ),
-            ("pub async fn go() -> u8 { 1 }", "`async`"),
-            ("pub union U { a: u8 }", "`union U`"),
-            ("pub struct Checked;", "`Checked` has no private field"),
-            ("pub struct Open {}", "`Open` has no private field"),
-            ("pub struct Tup();", "`Tup` has no private field"),
-            (
-                "struct S; impl std::ops::Deref for S { type Target = u8; fn deref(&self) -> &u8 { &0 } }",
-                "`impl std::ops::Deref for S`",
-            ),
-            (
-                "#[derive(Debug, Clone)] pub struct S { x: u8 }",
-                "derives `Clone`",
-            ),
-            (
-                "#[cfg_attr(test, derive(Clone))] struct S;",
-                "derives `Clone`",
-            ),
-            ("pub use engine::Token;", "`pub use engine::Token`"),
-            ("pub use ::engine::*;", "shows another crate's item"),
-            ("pub extern crate engine;", "`pub extern`"),
-            ("#[cfg(feature = \"x\")] fn f() {}", "names `feature`"),
-            (
-                "#[cfg(any(test, debug_assertions))] fn f() {}",
-                "names `debug_assertions`",
-            ),
-            (
-                "#[cfg_attr(verus_keep_ghost, inline)] fn f() {}",
-                "`cfg_attr` applies `inline`",
-            ),
-            ("macro_rules! m { () => {} }", "`macro_rules!`"),
-            ("include!(\"x.rs\");", "`include!`"),
-            ("#[path = \"../x.rs\"] mod m;", "`#[path]`"),
-        ] {
+        for (src, needle) in SHAPES {
             let got = found(src);
             if got.iter().filter(|m| m.contains(needle)).count() != 1 {
                 wrong.push(format!("{src}: {got:#?}"));
