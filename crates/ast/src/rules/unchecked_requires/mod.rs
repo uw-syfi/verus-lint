@@ -367,7 +367,11 @@ impl Rule {
             format!("{}:{}{trusted}", g.file.path, g.info.line)
         };
         let at = p.fns.iter().map(at).collect::<Vec<_>>().join(", ");
-        let (does, may) = if p.value { ("names", "name") } else { ("calls", "call") };
+        let (does, may) = if p.value {
+            ("names", "name")
+        } else {
+            ("calls", "call")
+        };
         let head = format!("{}::{}", f.path, p.caller);
         let message = p.open.as_ref().map_or_else(
             || {

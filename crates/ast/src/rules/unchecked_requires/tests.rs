@@ -409,9 +409,9 @@ fn an_import_the_rule_cannot_follow_is_reported() {
         ("p/src/main.rs", src),
     ]);
     assert!(
-        found
-            .iter()
-            .any(|m| m.starts_with("p/src/main.rs:3: ") && m.contains("not settled") && m.contains("`need`")),
+        found.iter().any(|m| m.starts_with("p/src/main.rs:3: ")
+            && m.contains("not settled")
+            && m.contains("`need`")),
         "{found:?}"
     );
     assert_eq!(found.len(), 2, "{found:?}");
@@ -438,6 +438,16 @@ fn only_the_function_that_holds_the_use_is_judged_and_nested_ones_are_found() {
 fn the_message_starts_with_what_a_gate_compares() {
     let found = plain("lib_a::need(3); let t = unseen!(); t.row(1);");
     let head = "p/src/main.rs:2: p/src/main.rs::f";
-    assert!(found.iter().any(|m| m.starts_with(&format!("{head} calls `need`: "))), "{found:?}");
-    assert!(found.iter().any(|m| m.starts_with(&format!("{head} may call `Table::row`: "))), "{found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|m| m.starts_with(&format!("{head} calls `need`: "))),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|m| m.starts_with(&format!("{head} may call `Table::row`: "))),
+        "{found:?}"
+    );
 }
