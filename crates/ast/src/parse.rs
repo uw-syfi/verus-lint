@@ -769,6 +769,10 @@ pub struct TypeAlias {
 
 /// `mod name;` or `mod name { .. }`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one declaration"
+)]
 pub struct ModDecl {
     /// The module name.
     pub name: String,
