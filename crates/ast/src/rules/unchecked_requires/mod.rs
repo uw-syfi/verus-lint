@@ -398,7 +398,7 @@ impl Rule {
 }
 
 /// Can `f` hold code inside `verus!` that Verus does not check? Its crate is not compiled by Verus, or an attribute says
-/// `external..` or reads a `cfg` that Verus sets.
+/// `external..` or keeps code for builds without Verus (`not(verus_keep_ghost)`).
 fn takes_code_from_verus(f: &ParsedFile, verified: bool) -> bool {
     !verified
         || f.attrs.iter().any(|a| {
@@ -408,7 +408,7 @@ fn takes_code_from_verus(f: &ParsedFile, verified: bool) -> bool {
                         || n.arg_idents.iter().any(|i| i.contains("external"))
                 })
             };
-            a.path.starts_with("cfg") && (a.args.contains("verus_") || nested())
+            a.path.starts_with("cfg") && (a.args.contains("not(verus_") || nested())
                 || a.path.starts_with("verifier")
                     && (a.path.contains("external") || a.args.contains("external"))
         })
@@ -418,21 +418,21 @@ fn takes_code_from_verus(f: &ParsedFile, verified: bool) -> bool {
 /// before the file is parsed again: a use of a name outside `verus!` (anywhere, in a file with an attribute that may
 /// take code from Verus, or in a crate it does not compile) that means such a function, or that nothing in reach explains.
 fn may_name(
-    f: &ParsedFile,
+    file: &ParsedFile,
     names: &Names<'_>,
     needs: &Needs<'_>,
     module: &ModId,
     verified: bool,
 ) -> bool {
-    let toks = &f.tokens;
-    let c = module.0;
-    let checked = if takes_code_from_verus(f, verified) {
+    let toks = &file.tokens;
+    let krate = module.0;
+    let checked = if takes_code_from_verus(file, verified) {
         Vec::new()
     } else {
         verus_bodies(toks)
     };
     let mut modules = vec![module.clone()];
-    modules.extend(names.inline_of(f, module));
+    modules.extend(names.inline_of(file, module));
     let mut settled: HashMap<String, bool> = HashMap::new();
     let mut spans = checked.iter().peekable();
     let mut i = 0;
@@ -444,46 +444,46 @@ fn may_name(
             i = close.max(i) + 1;
             continue;
         }
-        let t = &toks[i];
-        // An import names, it does not use.
-        if t.is_ident("use") {
+        let tok = &toks[i];
+        // An import names, it does not use. (`impl Tr + use<'a>` is no import.)
+        if tok.is_ident("use") && !toks.get(i + 1).is_some_and(|n| n.is_punct("<")) {
             i = (i..toks.len())
                 .find(|&j| toks[j].is_punct(";"))
                 .unwrap_or(toks.len());
-        } else if t.kind == TokKind::Ident
-            && needs.spoken[c].contains(t.text.as_str())
-            && !f.is_test_line(t.line)
+        } else if tok.kind == TokKind::Ident
+            && needs.spoken[krate].contains(tok.text.as_str())
+            && !file.is_test_line(tok.line)
         {
             let called = toks.get(i + 1).is_some_and(|n| n.is_punct("("));
             let used = match i.checked_sub(1).map(|j| &toks[j]) {
-                Some(p) if p.is_ident("fn") => false,
-                Some(p) if p.is_punct(".") => {
+                Some(prev) if prev.is_ident("fn") => false,
+                Some(prev) if prev.is_punct(".") => {
                     let turbofish = toks.get(i + 1).is_some_and(|n| n.is_punct(":"));
                     let bare = called && toks.get(i + 2).is_some_and(|n| n.is_punct(")"));
                     turbofish
                         || called
-                            && needs.named(&t.text).iter().any(|&k| {
+                            && needs.named(&tok.text).iter().any(|&k| {
                                 let g = &names.fns[k];
-                                g.method && (g.arity == 1) == bare && names.visible_in(k, c)
+                                g.method && (g.arity == 1) == bare && names.visible_in(k, krate)
                             })
                 }
-                Some(p) if p.is_punct(":") && i >= 2 && toks[i - 2].is_punct(":") => {
+                Some(prev) if prev.is_punct(":") && i >= 2 && toks[i - 2].is_punct(":") => {
                     let path = path_to(toks, i);
-                    path.is_none_or(|p| {
+                    path.is_none_or(|q| {
                         *settled
-                            .entry(p)
-                            .or_insert_with_key(|p| means_one(names, needs, &modules, p, true))
+                            .entry(q)
+                            .or_insert_with_key(|q| means_one(names, needs, &modules, q, true))
                     })
                 }
                 _ => {
                     let key = if called {
-                        format!("{}()", t.text)
+                        format!("{}()", tok.text)
                     } else {
-                        t.text.clone()
+                        tok.text.clone()
                     };
                     *settled
                         .entry(key)
-                        .or_insert_with(|| means_one(names, needs, &modules, &t.text, called))
+                        .or_insert_with(|| means_one(names, needs, &modules, &tok.text, called))
                 }
             };
             if used {

@@ -92,8 +92,7 @@ fn skipped(attrs: &[verus_syn::Attribute], body: bool) -> bool {
         t.contains("verifier::external_body") && body
             || t.ends_with("verifier::external")
             || t.contains("verifier::external)")
-            || t == "cfg(not(verus_keep_ghost))"
-            || t == "cfg(not(verus_only))"
+            || t.starts_with("cfg(") && t.contains("not(verus_")
     })
 }
 
