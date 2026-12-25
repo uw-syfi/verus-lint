@@ -34,7 +34,7 @@ pub struct Site {
 impl Site {
     /// The item's form in words, for a finding.
     #[must_use]
-    pub fn shown(&self) -> &'static str {
+    pub const fn shown(&self) -> &'static str {
         match (self.form, self.is_const) {
             (Form::Uninterp, false) => "`uninterp spec fn`",
             (Form::Uninterp, true) => "`uninterp spec const`",

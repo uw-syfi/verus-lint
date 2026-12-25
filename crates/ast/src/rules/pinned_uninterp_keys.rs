@@ -443,7 +443,8 @@ mod tests {
             "{d:#?}"
         );
         let note = "Key `sent(comm, step)`: comm minted by `open_comm`; step index.";
-        assert!(run(&format!("{ROW}\n{note}\n")).is_empty());
+        let noted = run(&format!("{ROW}\n{note}\n"));
+        assert_eq!(noted.len(), 0, "{noted:#?}");
     }
 
     #[test]

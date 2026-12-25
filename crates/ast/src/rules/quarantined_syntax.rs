@@ -189,6 +189,36 @@ struct VariantSite {
     spelling: String,
 }
 
+impl Rule {
+    /// The findings of `spec_signature_types`.
+    fn check_signatures(
+        &self,
+        f: &ParsedFile,
+        reason: &str,
+        help: &str,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        for func in f.fns.iter().filter(|x| x.mode == FnMode::Spec) {
+            for (ty, shown) in self.types.iter().zip(&self.p.spec_signature_types) {
+                if contains_type(&func.signature, ty) {
+                    out.push(
+                        Diagnostic::at(
+                            &f.path,
+                            func.line,
+                            func.col,
+                            format!(
+                                "`{shown}` in the signature of `spec fn {}` {reason}",
+                                func.name
+                            ),
+                        )
+                        .help(help),
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl AstRule for Rule {
     fn id(&self) -> &'static str {
         ID
@@ -289,24 +319,7 @@ impl AstRule for Rule {
                 .help("remove the entry: the item has no quarantined construct left (or is gone)"),
             );
         }
-        for func in f.fns.iter().filter(|x| x.mode == FnMode::Spec) {
-            for (ty, shown) in self.types.iter().zip(&self.p.spec_signature_types) {
-                if contains_type(&func.signature, ty) {
-                    out.push(
-                        Diagnostic::at(
-                            &f.path,
-                            func.line,
-                            func.col,
-                            format!(
-                                "`{shown}` in the signature of `spec fn {}` {reason}",
-                                func.name
-                            ),
-                        )
-                        .help(help),
-                    );
-                }
-            }
-        }
+        self.check_signatures(f, reason, help, out);
     }
 }
 
