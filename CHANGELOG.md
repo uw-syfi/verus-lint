@@ -1,12 +1,25 @@
 # Changelog
 
-## 0.8.101
+## 0.8.103
 
 - `crate_classes`: an entry of `tiers.exceptions` for an `external_body` function says `lines = N`, the code lines that are trusted there: the
   function, and each function of its crate outside `verus!` that it reaches through such functions, comments and tests left out. More is a
   finding, and so is fewer, until the number is lowered, or no number. The finding names each function with its lines. An entry of another
   kind with `lines` is a config error. The walk is `planted_controls_reached`'s: a method is found by its name, and a constant, a macro's body
   and code that runs unnamed are not counted.
+
+## 0.8.102
+
+- A specification that is only a name is seen in two more spellings, by the same three rules: `external_body` as an inner attribute at the start of
+  the body, `{ #![verifier::external_body] .. }`, and the mode as an attribute, `#[verifier::spec] #[verifier::external_body] fn`, which stands
+  outside `verus!` too.
+
+## 0.8.101
+
+- A `spec fn` with `external_body` is only a name, as an `uninterp` one is, and three rules saw the word alone. `named_items` and
+  `pinned_uninterp_keys` ask for both forms now, and `quarantined_syntax` has `unseen_spec_items = true` for both, where the pattern
+  `uninterp spec fn` saw one. The attribute counts in each spelling, among others, in a `cfg_attr`, in an `impl`, a trait or a macro's body, and on a
+  `spec const` too. An exec or proof function with `external_body` is not meant.
 
 ## 0.8.100
 
