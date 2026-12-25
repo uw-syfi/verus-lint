@@ -29,7 +29,9 @@
 //!   that is checked is the build that ships. `cfg_attr` may apply lint levels alone;
 //! * a macro call whose name is not in `macros`, and every `macro_rules!`: an item a macro writes is
 //!   not seen here;
-//! * a `mod x;` whose file counts as test code, which this rule does not judge; `#[path = ..]`. That the lint read the file of
+//! * a `mod x;` whose file counts as test code, which this rule does not judge; a `#[path = ..]`, but to a file
+//!   that this instance judges, in another crate too, and that has no `mod x;` of its own: that is a module of the crate as well. Its
+//!   interfaces are judged once more with this crate's names, since `super::T` is another type here. That the lint read the file of
 //!   every `mod` is rule `unread_mod`'s to say: enable it beside this one;
 //! * an attribute that is not one of Rust's or Verus's own: a macro can write items.
 //!
@@ -48,7 +50,9 @@
 
 use crate::diag::Diagnostic;
 use crate::modules::Place;
-use crate::parse::{FnMode, ItemKind, ParsedFile, SiteKind, Tok, TokKind, TypeKind};
+use crate::parse::{
+    AttrInfo, FnMode, ItemKind, ModDecl, ParsedFile, SiteKind, Tok, TokKind, TypeKind,
+};
 use crate::registry::{AstRule, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::Result;
@@ -160,6 +164,22 @@ fn path_segments(node: &str) -> Option<Vec<&str>> {
     (named && !keyword).then_some(segs)
 }
 
+/// The files that `mod`s of `f` name by `#[path]` and that this instance judges, where they stand: each is a module of
+/// this crate as well. Not one that a `cfg` picks, that is test code, or that declares module files of its own.
+fn shared<'a>(f: &'a ParsedFile, ctx: &WorkspaceCtx<'a>) -> Vec<(&'a ModDecl, &'a ParsedFile)> {
+    let named = f.mods.iter().filter(|m| {
+        m.external && m.path_attr.is_some() && m.cfg_paths.is_empty() && !m.in_macro && !m.cfg_test
+    });
+    named
+        .filter_map(|m| {
+            let at = Place::by_name(&f.path).candidates(m)?.pop()?;
+            let g = ctx.ws.file_opened(&at.opened, &at.path)?;
+            let whole = g.parse_error.is_none() && !g.mods.iter().any(|x| x.external);
+            (whole && !g.is_test_file && ctx.in_scope(g)).then_some((m, g))
+        })
+        .collect()
+}
+
 /// What one file may name in an interface, and what its imports make of a name.
 struct Names<'a> {
     own: BTreeSet<&'a str>,
@@ -167,7 +187,27 @@ struct Names<'a> {
     imports: BTreeMap<&'a str, &'a str>,
 }
 
-impl Names<'_> {
+impl<'a> Names<'a> {
+    /// The names in `f`, a file of the crate of `files`.
+    fn of(f: &'a ParsedFile, files: &[&'a ParsedFile]) -> Self {
+        let types = files.iter().flat_map(|x| x.types.iter());
+        let mods = files.iter().flat_map(|x| x.mods.iter());
+        let mut imports = BTreeMap::new();
+        for u in &f.use_paths {
+            imports.insert(u.path.rsplit("::").next().unwrap_or(""), u.path.as_str());
+        }
+        // A renamed type of this crate is written by its own name; one of a `reexport` crate may have any.
+        for u in &f.use_renames {
+            let from = u.path.first().map_or(u.name.as_str(), String::as_str);
+            imports.insert(&u.rename, from);
+        }
+        Names {
+            own: types.map(|t| t.name.as_str()).collect(),
+            mods: mods.map(|m| m.name.as_str()).collect(),
+            imports,
+        }
+    }
+
     /// A path that starts with `head` stays in this crate.
     fn is_ours(&self, head: &str) -> bool {
         ["crate", "self", "super"].contains(&head) || self.mods.contains(head)
@@ -447,9 +487,18 @@ impl Rule {
         }
     }
 
-    fn builds(&self, f: &ParsedFile, say: &mut dyn FnMut(u32, u32, String)) {
+    fn builds(
+        &self,
+        f: &ParsedFile,
+        judged: &[(&ModDecl, &ParsedFile)],
+        say: &mut dyn FnMut(u32, u32, String),
+    ) {
+        let on = |m: &ModDecl, a: &AttrInfo| m.attr_lines.contains(&a.line);
         for a in &f.attrs {
             match a.path.as_str() {
+                "path"
+                    if judged.iter().any(|(m, _)| on(m, a))
+                        && f.mods.iter().filter(|m| on(m, a)).count() == 1 => {}
                 "path" => say(
                     a.line,
                     a.col,
@@ -518,28 +567,20 @@ impl AstRule for Rule {
         let files: Vec<&ParsedFile> = ctx
             .crate_of(f)
             .map_or_else(Vec::new, |c| ctx.crate_files(c).collect());
-        let mut names = Names {
-            own: files
-                .iter()
-                .flat_map(|x| x.types.iter().map(|t| t.name.as_str()))
-                .collect(),
-            mods: files
-                .iter()
-                .flat_map(|x| x.mods.iter().map(|m| m.name.as_str()))
-                .collect(),
-            imports: BTreeMap::new(),
-        };
-        for u in &f.use_paths {
-            names
-                .imports
-                .insert(u.path.rsplit("::").next().unwrap_or(""), &u.path);
-        }
-        // A renamed type of this crate is written by its own name; one of a `reexport` crate may have any.
-        for u in &f.use_renames {
-            names.imports.insert(
-                &u.rename,
-                u.path.first().map_or(u.name.as_str(), String::as_str),
-            );
+        let here = shared(f, ctx);
+        // A file that several crates compile is a module of each, whichever file of the crate names it.
+        let of_others = files.iter().flat_map(|x| shared(x, ctx)).map(|(_, g)| g);
+        let files: Vec<&ParsedFile> = files.iter().copied().chain(of_others).collect();
+        let names = Names::of(f, &files);
+        // It is judged where it stands, but for its names: `super::T` is another type in this crate.
+        for (m, g) in here.iter().filter(|(_, g)| g.crate_index != f.crate_index) {
+            self.interfaces(g, &Names::of(g, &files), &mut |_, _, what| {
+                say(
+                    m.line,
+                    m.col,
+                    format!("`mod {}`, as this crate compiles it: {what}", m.name),
+                );
+            });
         }
         self.types(f, &mut say);
         self.interfaces(f, &names, &mut say);
@@ -548,7 +589,7 @@ impl AstRule for Rule {
             .map_or_else(Vec::new, |c| ctx.crate_files_all(c).collect());
         Self::files(f, &all, &mut say);
         Self::functions(f, &mut say);
-        self.builds(f, &mut say);
+        self.builds(f, &here, &mut say);
         for u in f.surface.iter().filter(|u| u.public && u.keyword == "use") {
             let head = u
                 .name
@@ -810,6 +851,65 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What crate `t` is told, whose `lib.rs` is `lib`, beside crate `s` with `s/src/shared.rs`.
+    fn beside(lib: &str, shared: &str) -> Vec<String> {
+        let files = [
+            ("s/Cargo.toml", "[package]\nname = \"s\""),
+            ("s/src/lib.rs", "mod shared;\nstruct Own { x: u8 }"),
+            ("s/src/shared.rs", shared),
+            ("s/src/test.rs", ""),
+            ("t/Cargo.toml", "[package]\nname = \"t\""),
+            ("t/src/lib.rs", lib),
+        ];
+        let got = check_snippet("closed_surface", PARAMS, &files).unwrap();
+        got.into_iter()
+            .map(|d| format!("{}: {}", d.file.unwrap_or_default(), d.message))
+            .collect()
+    }
+
+    const SHARED: &str = "use super::Own;\npub struct Door { x: u8 }\nimpl Door { pub fn own(&self) -> Own { x() } }";
+    const NAMED: &str = "#[path = \"../../s/src/shared.rs\"]\nmod shared;\n";
+
+    #[test]
+    fn a_judged_file_named_by_path_is_a_module_of_the_crate() {
+        let own = "struct Own { x: u8 }\npub use shared::Door;\npub fn open() -> Door { x() }";
+        assert_eq!(
+            beside(&format!("{NAMED}{own}"), SHARED),
+            Vec::<String>::new()
+        );
+        // It is judged where it stands, once.
+        let open = format!("{SHARED}\npub trait T {{}}");
+        let got = beside(&format!("{NAMED}{own}"), &open);
+        assert!(
+            got.len() == 1 && got[0].contains("s/src/shared.rs: `pub trait T`"),
+            "{got:#?}"
+        );
+    }
+
+    #[test]
+    fn a_shared_file_is_judged_with_each_crates_names() {
+        let got = beside(&format!("{NAMED}use engine::Token as Own;"), SHARED);
+        assert!(
+            got.len() == 1 && got[0].contains("t/src/lib.rs: `mod shared`, as this crate compiles it: `own` is written with `Own`"),
+            "{got:#?}"
+        );
+    }
+
+    #[test]
+    fn any_other_path_stays_refused() {
+        let own = "struct Own { x: u8 }";
+        for (lib, shared) in [
+            (NAMED.replace("shared.rs", "none.rs"), SHARED),
+            (NAMED.replace("shared.rs", "test.rs"), SHARED),
+            (NAMED.to_string(), "mod deep;"),
+            (format!("#[cfg(test)]\n{NAMED}"), SHARED),
+        ] {
+            let got = beside(&format!("{lib}{own}"), shared);
+            let hits = got.iter().filter(|m| m.contains("t/src/lib.rs: `#[path]`"));
+            assert_eq!(hits.count(), 1, "{lib}: {got:#?}");
+        }
     }
 
     #[test]
