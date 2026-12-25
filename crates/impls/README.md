@@ -24,10 +24,21 @@ Nothing is built or proved again.
 |---|---|
 | `refused: ..` | an impl whose contract is believed and not proved. Exit 1 |
 | `external_body: ..` | a method of a checked impl whose body Verus does not read; its contract is trusted. Not refused here |
-| `not judged, of traits specified from outside` | impls of traits such as `PartialEq`, whose specification is itself trusted (`external_trait_specification`) and promises nothing for this type. One that it promises something for is refused: the specification has an `ensures`, and its switch (vstd's `PartialEqSpecImpl` for `PartialEq`) is implemented for the type, or it has none |
+| `not judged, of traits specified from outside` | impls of traits such as `PartialEq`, whose specification is itself trusted (`external_trait_specification`) and promises nothing for this type. One that it promises something for is refused: its switch (vstd's `PartialEqSpecImpl` for `PartialEq`) is implemented for the type, or the specification has no switch and is not vstd's, or is vstd's and has an `ensures` or `returns` |
 | `of traits unknown to Verus` | checked code cannot name such a trait |
 
-It does not see an impl in a crate that Verus does not compile, or one that a `cfg` leaves out of the Verus build.
+"Judged" means that Verus took the impl for checking. That it passed is the exit code of the run: a crate built with `--no-verify`
+lists its impls as judged too. So name only crates that this run verified.
+
+It does not see:
+
+- an impl in a crate that Verus does not compile and no checked crate uses (`--program` names those), or in a program's own `main.rs`:
+  it reads libraries;
+- an impl that a `cfg` leaves out of the Verus build;
+- a false `PartialEq` by hand beside an `unsafe impl Structural` by hand, which makes `==` on the type a proved equality. Verus refuses
+  `#[derive(Structural)]` there; forbid `unsafe` in checked crates.
+
+It refuses an impl that Verus checks under `#[verifier::verify]` or `#[verus_verify]` and no `verus!`: write `verus!`.
 
 ## Use
 

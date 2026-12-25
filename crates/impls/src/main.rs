@@ -160,7 +160,7 @@ impl Check {
             else {
                 continue;
             };
-            judged.insert(c, verus::read(&vir)?);
+            judged.insert(c, verus::read(&vir, tcx.crate_name(c).as_str() == "vstd")?);
         }
         // A trait is checked code's when its own crate declares it to Verus.
         let mut traits: HashMap<&Name, Trait> = HashMap::new();

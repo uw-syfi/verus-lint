@@ -60,7 +60,9 @@ pub struct Trait {
     /// Checked code declares it. False: it stands in plain Rust and has its specification from outside
     /// (`external_trait_specification`), as `Clone` has.
     pub own: bool,
-    /// A method of it has an `ensures` (not counting `default_ensures`, which speaks of the default body only).
+    /// Checked code may get a fact from a method of it. In vstd's specifications: a method has an `ensures` or `returns`
+    /// (`default_ensures` speaks of the default body only). In any other crate's: always, since the file leaves out the methods of a
+    /// private specification, so that one without a promise cannot be told from one whose promise it does not show.
     pub promises: bool,
     /// The trait whose impl for a type switches the promises on (`external_trait_extension(.. via ..)`): for `PartialEq` it is vstd's
     /// `PartialEqSpecImpl`, and `eq` promises nothing for a type without an impl of it.
@@ -79,8 +81,8 @@ pub struct Judged {
 /// The file's second part, `CrateMetadata` of rust_verify: the crate's id, then each source file's hash with its name and place.
 type Metadata = (u64, HashMap<Vec<u8>, (Option<PathBuf>, u32, u32)>);
 
-/// Reads the file. Anything else than the pinned release's format is an error.
-pub fn read(file: &Path) -> Result<Judged, String> {
+/// Reads the file of a crate, which is vstd or not. Anything else than the pinned release's format is an error.
+pub fn read(file: &Path, vstd: bool) -> Result<Judged, String> {
     let open = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let (krate, (crate_id, files)): (Krate, Metadata) =
         bincode::deserialize_from(std::io::BufReader::new(open)).map_err(|e| {
@@ -110,7 +112,7 @@ pub fn read(file: &Path) -> Result<Judged, String> {
             Name::of(&t.x.name),
             Trait {
                 own: t.x.proxy.is_none(),
-                promises: false,
+                promises: !vstd,
                 switch,
             },
         );
@@ -119,7 +121,7 @@ pub fn read(file: &Path) -> Result<Judged, String> {
         if let FunctionKind::TraitMethodDecl { trait_path, .. } = &f.x.kind
             && let Some(t) = traits.get_mut(&Name::of(trait_path))
         {
-            t.promises |= !f.x.ensure.0.is_empty();
+            t.promises |= !f.x.ensure.0.is_empty() || f.x.returns.is_some();
         }
         let (FunctionKind::TraitMethodImpl { impl_path, .. }
         | FunctionKind::ForeignTraitMethodImpl { impl_path, .. }) = &f.x.kind
