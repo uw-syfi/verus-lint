@@ -30,6 +30,10 @@ Nothing is built or proved again.
 "Judged" means that Verus took the impl for checking. That it passed is the exit code of the run: a crate built with `--no-verify`
 lists its impls as judged too. So name only crates that this run verified.
 
+The two files must be of one run, and of the sources on the disk; else it is "not checked". One good pair is refused as well: when an edit changes
+nothing that rustc records, an incremental build hands out the `.rmeta` of the build before, and the new `.vir` does not match it. Build with
+`CARGO_INCREMENTAL=0`, or clean the crate first.
+
 It does not see:
 
 - an impl in a crate that Verus does not compile and no checked crate uses (`--program` names those), or in a program's own `main.rs`:

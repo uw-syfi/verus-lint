@@ -19,6 +19,7 @@ use artifacts::Built;
 use rustc_hir::definitions::DefPathData;
 use rustc_middle::ty::print::PrintTraitRefExt;
 use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_span::SourceFileHash;
 use rustc_span::def_id::{CrateNum, DefId};
 use verus::{Judged, Listed, Name, Trait};
 
@@ -409,25 +410,24 @@ fn has(tcx: TyCtxt<'_>, id: DefId, tool: &str, word: &str) -> bool {
 
 /// An error unless the crate's `.rmeta` and `.vir` file are of one run: one crate id, every source file rustc names with the hash that
 /// Verus read, and the `.vir` file not the older one. Cargo sets an `.rmeta` file's time to the start of the run that wrote it, so an older `.vir`
-/// is of an earlier run, though every source file of the crate itself is as it was (a macro of a crate below may not be).
+/// is of an earlier run, though every source file of the crate itself is as it was (a macro of a crate below may not be). And the sources
+/// stand on the disk as Verus read them.
 fn one_run(tcx: TyCtxt<'_>, c: CrateNum, rmeta: &Path, j: &Judged) -> Result<(), String> {
     if j.crate_id != tcx.stable_crate_id(c).as_u64() {
         return Err("its .vir file is of another crate".to_owned());
     }
     tcx.import_source_files(c);
-    let mut files = 0;
+    let mut kind = None;
     for f in tcx.sess.source_map().files().iter().filter(|f| f.cnum == c) {
-        files += 1;
-        if !j.sources.contains(f.src_hash.hash_bytes()) {
+        kind = Some(f.src_hash.kind);
+        if !j.sources.contains_key(f.src_hash.hash_bytes()) {
             return Err(format!(
                 "its .vir file is of another run: Verus read another {}",
                 f.name.prefer_local_unconditionally()
             ));
         }
     }
-    if files == 0 {
-        return Err("rustc names no source file of it".to_owned());
-    }
+    let kind = kind.ok_or("rustc names no source file of it")?;
     let written = |p: &Path| {
         std::fs::metadata(p)
             .and_then(|m| m.modified())
@@ -435,6 +435,18 @@ fn one_run(tcx: TyCtxt<'_>, c: CrateNum, rmeta: &Path, j: &Judged) -> Result<(),
     };
     if written(&rmeta.with_extension("vir"))? < written(rmeta)? {
         return Err("its .vir file is older than its .rmeta file: of an earlier run".to_owned());
+    }
+    // Against the disk, too: an incremental build hands out the `.rmeta` of the build before, unchanged, when an edit changes nothing in it.
+    // Then an earlier `.vir` has the hashes that rustc names, and only the sources tell that both files are old.
+    for (hash, file) in j.sources.iter().filter_map(|(h, f)| Some((h, f.as_ref()?))) {
+        let text = std::fs::read(file)
+            .map_err(|e| format!("a source that Verus read, {}: {e}", file.display()))?;
+        if SourceFileHash::new_in_memory(kind, text).hash_bytes() != hash.as_slice() {
+            return Err(format!(
+                "{} is not as Verus read it for its .vir file",
+                file.display()
+            ));
+        }
     }
     Ok(())
 }
