@@ -11,15 +11,15 @@
 //!   for an enum a variant used as a value (`T::V { .. }`, `T::V(..)`, `T::V`);
 //! * **an import of an enum's variants** (`use a::T::V`, `use a::T::*`), which would hide their constructions;
 //! * **an associated function** of a listed type, `T::default()`, `<T>::new(..)`, unless it is one of the read-only names;
-//! * **a call told to make one**: a turbofish whose type is `T` (`from_str::<T>(..)`), and `Default::default()` in a
+//! * **a call told to make one**: a turbofish whose type is `T` (`from_str::<T>(..)`, `x.parse::<T>()`), and `Default::default()` in a
 //!   function that returns `T` or as the value of a `let x: T`;
 //! * **a field write**: an assignment to a place through a field of a listed struct, a `&mut` borrow of one, or a method
 //!   call on one (`x.events.clear()`, `x.events.iter_mut()`) unless the method is read-only. The rule sees no types, so any
-//!   value's field of that name counts, but for one directly on `self` in an `impl` of another type, or on a parameter
-//!   whose written type is another. A crate that reaches no crate of the listed types through its manifest cannot hold such a
+//!   value's field of that name counts, but for one directly on `self` in an `impl` of another type, or on a parameter or
+//!   a local whose written type is another. A crate that reaches no crate of the listed types through its manifest cannot hold such a
 //!   value: its own fields of the same names are its own. `fields` names the fields to watch in place of all of them;
-//! * **a pattern that binds into one**: a struct or variant pattern naming `T` matched against a `&mut` borrow or a `&mut`
-//!   parameter, or with a `ref mut` binding;
+//! * **a pattern that binds into one**: a struct or variant pattern naming `T` matched against a `&mut` borrow, a `&mut`
+//!   parameter or a name out of one (`for e in v.iter_mut()`), or with a `ref mut` binding;
 //! * **a macro the rule cannot read** (a `macro_rules!` body, a macro with its own syntax) that names a listed type, and
 //!   a `macro_rules!` body, in any crate, that reaches a watched field, or one its caller names (`$c.$f`).
 //!
@@ -27,7 +27,9 @@
 //! compiled (a `spec` or `proof` function, a clause, a `proof { }` block), whose values no program holds.
 //!
 //! Not seen: a value made by a function of a file this instance does not judge, or by a macro defined in one when the
-//! call names only fields; a write through a generic or through a `&mut` a call returns; what an attribute macro
+//! call names only fields; one made for a type that is inferred, or taken by `mem::take` or `unwrap_or_default` (no name
+//! is written: hold that the types have no `Default` and no parse); a positional field; a write through a `&mut` that a
+//! function returned; what an attribute macro
 //! writes, which is the point where the values come from one; an alias whose type is chosen by a parameter (`type G = Id<T>`).
 //!
 //! Parameters: `types` (required), `fields`, `read_methods` (added to the built-in read-only list), `reason`, `help`, and
@@ -45,7 +47,10 @@ use crate::diag::Diagnostic;
 use crate::manifest::{Source, dependencies, read, under};
 use crate::modules::{normal, parent};
 use crate::names::{NameKind, NameParam};
-use crate::parse::{FieldUse, FnInfo, ParsedFile, PatternBindInfo, Scrutinee, TypeKind};
+use crate::parse::{
+    FieldUse, FieldUseInfo, FnInfo, LocalInfo, ParsedFile, PatternBindInfo, Scrutinee, TypeKind,
+    TypeTree,
+};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::type_invariant_construction::{builtin_read_methods, enclosing, is_mut_ref};
 use crate::workspace::{CrateInfo, WorkspaceCtx, globset};
@@ -118,6 +123,8 @@ struct Index<'a> {
     private: BTreeMap<Option<usize>, Aliases<'a>>,
     /// The fields of each listed type.
     fields: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    /// Every struct and enum of the workspace.
+    defined: BTreeSet<&'a str>,
     /// The directories of the crates that can hold a value of a listed type.
     holders: BTreeSet<&'a str>,
 }
@@ -127,12 +134,13 @@ fn capital(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_uppercase())
 }
 
-/// The last type name of a written type without references: `T` of `&mut a::T<u8>`.
-fn head(ty: &str) -> &str {
-    let ty = ty.trim_start_matches('&');
-    let ty = ty.split('<').next().unwrap_or(ty);
-    let ty = ty.rsplit("::").next().unwrap_or(ty);
-    ty.strip_prefix("mut").filter(|t| capital(t)).unwrap_or(ty)
+/// The type a written type names, through references: `T` of `&mut a::T`.
+fn base_name(t: &TypeTree) -> Option<&str> {
+    match t.ident.as_deref() {
+        Some(i) => Some(i),
+        None if t.children.len() == 1 => base_name(&t.children[0]),
+        None => None,
+    }
 }
 
 /// One finding: where, which type, and what is done to it.
@@ -209,8 +217,9 @@ impl<'a> FileCtx<'a, '_> {
 
     /// Calls told by a written type to make a value of a listed one.
     fn told(&self, out: &mut Vec<Site<'a>>) {
-        for p in (self.f.expr_paths.iter()).filter(|p| !p.in_pattern && !p.ghost) {
-            let named = |t: &crate::parse::TypeTree| self.listed(t.ident.as_deref()?);
+        let calls = (self.f.expr_paths.iter()).chain(&self.f.turbofish_methods);
+        for p in calls.filter(|p| !p.in_pattern && !p.ghost) {
+            let named = |t: &TypeTree| self.listed(t.ident.as_deref()?);
             // The type before `::` stands among the written types too, `<T>::clone`: `made` judges that one.
             let owner = p.path.rsplit("::").nth(1).and_then(|s| self.listed(s));
             if let Some(t) = p
@@ -249,23 +258,45 @@ impl<'a> FileCtx<'a, '_> {
         }
     }
 
-    /// Whether a place of one field, on `self` or on `base`, is of a type that is written here and not listed.
-    fn elsewhere(&self, fields: &[String], base: Option<&str>, func: Option<&FnInfo>) -> bool {
-        let (1, Some(g), Some(base)) = (fields.len(), func, base) else {
+    /// Whether a place of one field, on `self` or on `base`, is of a type that is written here and not listed: by the
+    /// parameter `base` and by each name of a body that hides it.
+    fn elsewhere(&self, u: &FieldUseInfo, func: Option<&FnInfo>) -> bool {
+        let other = |t: &str| self.listed(t).is_none();
+        let (1, Some(g)) = (u.fields.len(), func) else {
             return false;
         };
-        if base == "self" {
-            return g
-                .impl_self
-                .as_deref()
-                .is_some_and(|s| self.listed(s).is_none());
+        if u.on_self {
+            return g.impl_self.as_deref().is_some_and(other);
         }
-        let ty = (g.params.iter())
+        let Some(base) = u.base.as_deref() else {
+            return false;
+        };
+        // A struct or enum of the workspace: what a wrapper or an alias of a listed type leads to is not known.
+        let known = |t: &TypeTree| {
+            let named = |t: &TypeTree| t.ident.as_deref().is_some_and(|i| !other(i));
+            base_name(t).is_some_and(|b| {
+                self.idx.defined.contains(b) && !g.type_params.iter().any(|p| p == b) && other(b)
+            }) && !t.any_below(&named)
+        };
+        let param = (g.params.iter())
             .find(|p| p.name.as_deref() == Some(base))
-            .map(|p| head(&p.ty));
-        ty.is_some_and(|t| {
-            capital(t) && !g.type_params.iter().any(|g| g == t) && self.listed(t).is_none()
-        })
+            .map(|p| known(&p.tree));
+        let locals =
+            (self.locals(g, base, (u.line, u.col))).map(|l| l.ty.as_ref().is_some_and(known));
+        let mut all = param.into_iter().chain(locals).peekable();
+        all.peek().is_some() && all.all(|other| other)
+    }
+
+    /// The bindings of `name` in the body of `g` before `at`.
+    fn locals<'s>(
+        &'s self,
+        g: &'s FnInfo,
+        name: &'s str,
+        at: (u32, u32),
+    ) -> impl Iterator<Item = &'a LocalInfo> + 's {
+        let from = g.body_span.map_or((u32::MAX, 0), |(from, _)| from);
+        (self.f.locals.iter())
+            .filter(move |l| l.name == name && from < (l.line, l.col) && (l.line, l.col) < at)
     }
 
     /// Writes into a watched field.
@@ -277,12 +308,7 @@ impl<'a> FileCtx<'a, '_> {
                 FieldUse::Assign => "is changed: an assignment to".into(),
                 FieldUse::MutRef => "is changed: a `&mut` borrow of".into(),
             };
-            let base = if u.on_self {
-                Some("self")
-            } else {
-                u.base.as_deref()
-            };
-            if self.elsewhere(&u.fields, base, self.func((u.line, u.col))) {
+            if self.elsewhere(u, self.func((u.line, u.col))) {
                 continue;
             }
             if let Some(field) = u.fields.iter().find_map(|x| self.fields.get(x.as_str())) {
@@ -295,7 +321,7 @@ impl<'a> FileCtx<'a, '_> {
     fn bound(&self, out: &mut Vec<Site<'a>>) {
         for b in &self.f.pattern_binds {
             let func = self.func((b.line, b.col));
-            if !(b.ref_mut || writable(b, func)) {
+            if !(b.ref_mut || self.writable(b, func)) {
                 continue;
             }
             let of = |p: &String| p.rsplit("::").take(2).find_map(|s| self.of(s, func));
@@ -307,6 +333,18 @@ impl<'a> FileCtx<'a, '_> {
                     "is taken apart from a place that can change".into(),
                 ));
             }
+        }
+    }
+
+    /// Can the pattern bind into a live value: a `&mut` borrow, a `&mut` parameter, or a name out of one?
+    fn writable(&self, b: &PatternBindInfo, func: Option<&FnInfo>) -> bool {
+        match &b.scrutinee {
+            Scrutinee::MutRef => true,
+            Scrutinee::Deref(x) | Scrutinee::Path(x) => func.is_some_and(|g| {
+                (g.params.iter()).any(|p| p.name.as_deref() == Some(x) && is_mut_ref(&p.ty))
+                    || self.locals(g, x, (b.line, b.col)).any(|l| l.by_mut)
+            }),
+            Scrutinee::SelfValue | Scrutinee::Field { .. } | Scrutinee::Other => false,
         }
     }
 
@@ -356,17 +394,6 @@ impl<'a> FileCtx<'a, '_> {
                 ));
             }
         }
-    }
-}
-
-/// Can the pattern bind into a live value: a `&mut` borrow, or a `&mut` parameter?
-fn writable(b: &PatternBindInfo, func: Option<&FnInfo>) -> bool {
-    match &b.scrutinee {
-        Scrutinee::MutRef => true,
-        Scrutinee::Deref(x) | Scrutinee::Path(x) => func.is_some_and(|g| {
-            (g.params.iter()).any(|p| p.name.as_deref() == Some(x) && is_mut_ref(&p.ty))
-        }),
-        Scrutinee::SelfValue | Scrutinee::Field { .. } | Scrutinee::Other => false,
     }
 }
 
@@ -435,6 +462,7 @@ impl Rule {
         let mut exported = Aliases::new();
         let mut private: BTreeMap<Option<usize>, Aliases<'a>> = BTreeMap::new();
         let mut fields: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut defined: BTreeSet<&str> = BTreeSet::new();
         let mut homes: BTreeSet<&str> = BTreeSet::new();
         for f in &ctx.ws.files {
             let renames = (f.use_renames.iter())
@@ -454,6 +482,8 @@ impl Rule {
                 };
                 seen.entry(name).or_default().extend(target);
             }
+            let own = f.types.iter().filter(|t| t.kind != TypeKind::Alias);
+            defined.extend(own.map(|t| t.name.as_str()));
             for t in (f.types.iter()).filter(|t| types.contains(t.name.as_str())) {
                 homes.extend(ctx.crate_of(f).map(|c| c.dir.as_str()));
                 if t.kind == TypeKind::Struct {
@@ -466,6 +496,7 @@ impl Rule {
             exported,
             private,
             fields,
+            defined,
             holders: holders(ctx, &homes),
         }
     }
@@ -674,6 +705,10 @@ mod tests {
                 "fn f(s: &str) { let c = json::from_str::<wire::Plan>(s); }",
                 "made by `from_str`",
             ),
+            (
+                "fn f(s: &str) { let c = s.parse::<wire::Plan>(); }",
+                "made by `parse`",
+            ),
         ] {
             refused(src, words);
         }
@@ -728,6 +763,26 @@ mod tests {
                 "fn f(mut a: Arg) { if let Arg::Word(ref mut n) = a { *n = 1 } }",
                 "is taken apart",
             ),
+            (
+                "fn f(mut q: Plan) { let p = &mut q; let Plan { items, .. } = p; *items = 1; }",
+                "is taken apart",
+            ),
+            (
+                "fn f(v: &mut Vec<Arg>) { for a in v.iter_mut() { if let Arg::Word(n) = a { *n = 1 } } }",
+                "is taken apart",
+            ),
+            (
+                "fn f(v: &mut Vec<Arg>) { if let Some(Arg::Word(n)) = v.first_mut() { *n = 1 } }",
+                "is taken apart",
+            ),
+            (
+                "fn f(v: &mut Vec<Arg>) { v.iter_mut().for_each(|a| if let Arg::Word(n) = a { *n = 1 }) }",
+                "is taken apart",
+            ),
+            (
+                "fn f(n: &mut Need, q: &mut Step) { let n = q; n.rank = 1; }",
+                "an assignment to its field `rank`",
+            ),
         ] {
             refused(src, words);
         }
@@ -738,7 +793,8 @@ mod tests {
         let src = "struct Mine { rank: u64 }\n\
                    impl Mine { fn f(&mut self) { self.rank = 1; } }\n\
                    fn g(n: &mut Need) { n.rank = 1; }\n\
-                   fn h(n: &mut wire::Need) { n.rank += 1; }\n";
+                   fn h(n: &mut wire::Need) { n.rank += 1; }\n\
+                   fn i() { let mut n = Need { rank: 1 }; n.rank = 2; let m: &mut Need = &mut n; m.rank = 3; }\n";
         assert_eq!(found(CFG, src), []);
         // A type parameter may be a listed type, and a local's type is not written.
         assert_eq!(
@@ -749,6 +805,12 @@ mod tests {
             found(CFG, "fn f() { let mut n = get(); n.rank = 1; }").len(),
             1
         );
+        // A list, a box or an alias leads to what it holds.
+        for ty in ["Vec<Step>", "Box<wire::Step>", "[Step]", "Rows"] {
+            let src =
+                format!("pub type Rows = Vec<Step>;\nfn f(n: &mut {ty}) {{ n[0].rank = 1; }}");
+            assert_eq!(found(CFG, &src).len(), 1, "{ty}");
+        }
         // `fields` watches the named ones alone.
         let one = format!("{CFG}\nfields = [\"steps\"]");
         assert_eq!(found(&one, "fn f() { let mut n = get(); n.rank = 1; }"), []);
@@ -946,6 +1008,7 @@ mod tests {
                    fn g(c: &Plan) -> bool { c.steps.iter().flat_map(|s| &s.args).any(|a| matches!(a, Arg::Word(_))) }\n\
                    fn h(a: &Arg) -> u64 { match a { Arg::Null => 0, Arg::Word(n) => *n, Arg::At { byte } => *byte } }\n\
                    fn i(c: Plan) -> u64 { let Plan { steps, items } = c; items }\n\
+                   fn k(v: &[Arg]) -> u64 { for a in v { if let Arg::Word(n) = a { return *n } } 0 }\n\
                    fn j() -> P { let c: Plan = wire::made(); let d = c.clone(); d }\n";
         assert_eq!(found(CFG, src), []);
     }

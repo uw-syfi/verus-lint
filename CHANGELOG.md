@@ -1,16 +1,26 @@
 # Changelog
 
-## 0.8.93
+## 0.8.94
 
 - New rule `closed_construction` (workspace): a value of a listed type is built and changed only outside the files the instance judges. For
   plain data with `pub` fields that a generator writes: a file may name such a type, take a value, return it and read it, but a literal, a
   variant, `T::default()`, `from_str::<T>`, a write into one of its fields, a pattern that binds into it, or a macro the rule cannot read
   that names it is a finding. Renames and aliases are followed through the whole workspace.
   A field counts by its name alone, but not in code that is not compiled (`spec`, `proof`, clauses), and not in a crate that reaches no
-  crate of the listed types through its manifest. The parser records both: `ghost` of field uses, constructions and paths, `UnparsedMacroInfo::fields`.
+  crate of the listed types through its manifest. The parser records both: `ghost` of field uses, constructions and paths, `UnparsedMacroInfo::fields`; and `locals`, `turbofish_methods`.
   `also` lists more types for some of the judged files.
 - A destructuring assignment, `(x.a, y.b) = ..`, assigns to each of its fields (`FieldUse::Assign`; `type_invariant_construction` reads it too).
 - Every instance: `counts` holds a file at exactly so many findings. More are reported, and fewer too until the number is lowered.
+
+## 0.8.93
+
+- `ghost_trait_impl` judges an impl that a macro writes by the text Verus sees, not by the place of the call. `verus!` hands a macro call
+  inside it on unexpanded, so Verus skips an impl whose innermost macro is not `verus!`: one that breaks its trait's `ensures` verified with 0
+  errors, and so did checked code that relied on it through a type parameter. Before, a call inside `verus!` was enough. Refused now: such an
+  impl in a `macro_rules!` body whose name is mentioned anywhere outside test code (a call, a name handed on, an import under another name), and
+  such an impl in the argument of a macro call.
+- A macro that writes its impls directly inside a `verus!` of its own may be called anywhere in a verified crate; Verus checks them. A call in a
+  crate that is not verified, also through another macro, stays refused. A call in test code does not count, as an impl by hand there does not.
 
 ## 0.8.92
 

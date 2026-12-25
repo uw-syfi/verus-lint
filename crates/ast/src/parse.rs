@@ -194,6 +194,21 @@ pub struct ExprPathInfo {
     pub col: u32,
 }
 
+/// A name that a `let`, an `if let`, a `for`, a `match` arm or a closure binds in a body.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalInfo {
+    /// The name.
+    pub name: String,
+    /// Its type when that is written: by an annotation, or by a struct literal it is set to (`let x = a::T { .. }`).
+    pub ty: Option<TypeTree>,
+    /// It comes out of a value that holds a `&mut` borrow or a call of `iter_mut` or another `.._mut` method.
+    pub by_mut: bool,
+    /// Line of the name.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
 /// The type annotation of a `let` (`let x: T = ..`, `let tracked x: T = ..`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LetTypeInfo {
@@ -230,6 +245,8 @@ pub struct Param {
     pub name: Option<String>,
     /// The type, tokens joined without spaces.
     pub ty: String,
+    /// The type as a tree.
+    pub tree: TypeTree,
     /// Line.
     pub line: u32,
     /// Column.
@@ -1154,6 +1171,10 @@ pub struct ParsedFile {
     pub quantifiers: Vec<QuantInfo>,
     /// Paths used as expressions, in source order.
     pub expr_paths: Vec<ExprPathInfo>,
+    /// Method calls with a turbofish (`x.parse::<T>()`): `path` is the method's name.
+    pub turbofish_methods: Vec<ExprPathInfo>,
+    /// The names bound in bodies, parameters aside.
+    pub locals: Vec<LocalInfo>,
     /// Struct, tuple-struct, unit-struct and enum-variant constructions ([`ConstructionInfo`]).
     pub constructions: Vec<ConstructionInfo>,
     /// Field places an expression may change ([`FieldUseInfo`]).
@@ -1715,6 +1736,7 @@ fn scrutinee(e: &verus_syn::Expr) -> Scrutinee {
         verus_syn::Expr::Unary(u) if matches!(u.op, verus_syn::UnOp::Deref(_)) => {
             one(&u.expr).map_or(Scrutinee::Other, Scrutinee::Deref)
         }
+        x if gives_mut(x) => Scrutinee::MutRef,
         x => match one(x) {
             Some(s) if s == "self" => Scrutinee::SelfValue,
             Some(s) => Scrutinee::Path(s),
@@ -1728,6 +1750,67 @@ fn scrutinee(e: &verus_syn::Expr) -> Scrutinee {
             }
         },
     }
+}
+
+/// Does `e` hold a `&mut` borrow, or a call of a method named `.._mut`, whose results may be written through?
+fn gives_mut(e: &verus_syn::Expr) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_expr_reference(&mut self, e: &'ast verus_syn::ExprReference) {
+            self.0 |= e.mutability.is_some();
+            visit::visit_expr_reference(self, e);
+        }
+        fn visit_expr_method_call(&mut self, e: &'ast verus_syn::ExprMethodCall) {
+            self.0 |= e.method.to_string().ends_with("_mut");
+            visit::visit_expr_method_call(self, e);
+        }
+        // A block and a closure have places of their own; what they give is not followed.
+        fn visit_expr_block(&mut self, _: &'ast verus_syn::ExprBlock) {}
+        fn visit_expr_closure(&mut self, _: &'ast verus_syn::ExprClosure) {}
+    }
+    let mut f = Finder(false);
+    f.visit_expr(e);
+    f.0
+}
+
+/// The names `pat` binds ([`LocalInfo`]), matched against `value` if that is known.
+fn locals(pat: &verus_syn::Pat, value: Option<&verus_syn::Expr>, out: &mut Vec<LocalInfo>) {
+    struct Names(Vec<proc_macro2::Ident>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, i: &'ast verus_syn::PatIdent) {
+            self.0.push(i.ident.clone());
+            visit::visit_pat_ident(self, i);
+        }
+    }
+    let (whole, written) = match pat {
+        verus_syn::Pat::Type(t) => (&*t.pat, Some(&*t.ty)),
+        p => (p, None),
+    };
+    let by_mut = value.is_some_and(gives_mut)
+        || matches!(written, Some(verus_syn::Type::Reference(r)) if r.mutability.is_some());
+    let ty = match (whole, written, value.map(strip_parens)) {
+        (verus_syn::Pat::Ident(_), Some(t), _) => Some(type_tree(t)),
+        (verus_syn::Pat::Ident(_), None, Some(verus_syn::Expr::Struct(s))) => {
+            let path = verus_syn::TypePath {
+                qself: None,
+                path: s.path.clone(),
+            };
+            Some(type_tree(&verus_syn::Type::Path(path)))
+        }
+        _ => None,
+    };
+    let mut names = Names(Vec::new());
+    names.visit_pat(whole);
+    out.extend(names.0.into_iter().map(|i| {
+        let (line, col) = pos(i.span());
+        LocalInfo {
+            name: i.to_string(),
+            ty: ty.clone(),
+            by_mut,
+            line,
+            col,
+        }
+    }));
 }
 
 /// The struct paths a pattern destructures by name with a binding, and whether it binds by `ref mut`.
@@ -2660,6 +2743,7 @@ impl Collector {
                             }
                             _ => None,
                         },
+                        tree: type_tree(&t.ty),
                         ty: compact(quote_tokens(&*t.ty)),
                         line,
                         col,
@@ -3591,6 +3675,8 @@ impl<'ast> Visit<'ast> for Collector {
                 .pattern_binds
                 .extend(pattern_bind(&l.pat, &init.expr, self.in_verus));
         }
+        let init = l.init.as_ref().map(|i| &*i.expr);
+        locals(&l.pat, init, &mut self.out.locals);
         if l.ghost.is_some() || l.tracked.is_some() {
             self.as_ghost(|v| visit::visit_local(v, l));
         } else {
@@ -3609,6 +3695,7 @@ impl<'ast> Visit<'ast> for Collector {
             self.out
                 .pattern_binds
                 .extend(pattern_bind(&a.pat, &e.expr, self.in_verus));
+            locals(&a.pat, Some(&e.expr), &mut self.out.locals);
         }
         visit::visit_expr_match(self, e);
     }
@@ -3617,7 +3704,16 @@ impl<'ast> Visit<'ast> for Collector {
         self.out
             .pattern_binds
             .extend(pattern_bind(&e.pat, &e.expr, self.in_verus));
+        locals(&e.pat, Some(&e.expr), &mut self.out.locals);
         visit::visit_expr_let(self, e);
+    }
+
+    fn visit_expr_for_loop(&mut self, e: &'ast verus_syn::ExprForLoop) {
+        self.out
+            .pattern_binds
+            .extend(pattern_bind(&e.pat, &e.expr, self.in_verus));
+        locals(&e.pat, Some(&e.expr), &mut self.out.locals);
+        visit::visit_expr_for_loop(self, e);
     }
 
     fn visit_expr_call(&mut self, e: &'ast verus_syn::ExprCall) {
@@ -3635,6 +3731,33 @@ impl<'ast> Visit<'ast> for Collector {
             .field_uses
             .extend(field_use(&e.receiver, how, self.in_verus, self.is_ghost()));
         self.closure_args(&e.method.to_string(), e.args.iter());
+        for a in &e.args {
+            if let verus_syn::Expr::Closure(c) = strip_parens(a) {
+                for i in &c.inputs {
+                    self.out
+                        .pattern_binds
+                        .extend(pattern_bind(&i.pat, &e.receiver, self.in_verus));
+                    locals(&i.pat, Some(&e.receiver), &mut self.out.locals);
+                }
+            }
+        }
+        if let Some(t) = &e.turbofish {
+            let types = t.args.iter().filter_map(|g| match g {
+                verus_syn::GenericArgument::Type(t) => Some(type_tree(t)),
+                _ => None,
+            });
+            let (line, col) = pos(e.method.span());
+            let call = ExprPathInfo {
+                path: e.method.to_string(),
+                generic_args: types.collect(),
+                in_verus: self.in_verus,
+                ghost: self.is_ghost(),
+                in_pattern: false,
+                line,
+                col,
+            };
+            self.out.turbofish_methods.push(call);
+        }
         self.out.literal_exempt.push(LiteralExempt {
             from: pos(e.paren_token.span.open()),
             to: last_pos(e.paren_token.span.close()),
