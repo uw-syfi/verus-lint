@@ -2,12 +2,13 @@
 
 ## 0.8.93
 
-- `ghost_trait_impl` judges an impl that a `macro_rules!` body writes by the text Verus sees, not by the place of the call. The impl must stand
-  inside a `verus!` of the macro's own body, and every call, also through another macro, must be in a verified crate. Before, a call inside
-  `verus!` was enough. `verus!` hands such a call on unexpanded, so Verus skipped the impl: one that breaks its trait's `ensures` verified with
-  0 errors. And a macro with its own `verus!` was refused when the call stood outside one, though Verus checks its impl there. A call in test code
-  does not count, as an impl by hand there does not.
-- `ghost_trait_impl` refuses an impl of a judged trait in the argument of a macro call: Verus skips that one too.
+- `ghost_trait_impl` judges an impl that a macro writes by the text Verus sees, not by the place of the call. `verus!` hands a macro call
+  inside it on unexpanded, so Verus skips an impl whose innermost macro is not `verus!`: one that breaks its trait's `ensures` verified with 0
+  errors, and so did checked code that relied on it through a type parameter. Before, a call inside `verus!` was enough. Refused now: such an
+  impl in a `macro_rules!` body whose name is mentioned anywhere outside test code (a call, a name handed on, an import under another name), and
+  such an impl in the argument of a macro call.
+- A macro that writes its impls directly inside a `verus!` of its own may be called anywhere in a verified crate; Verus checks them. A call in a
+  crate that is not verified, also through another macro, stays refused. A call in test code does not count, as an impl by hand there does not.
 
 ## 0.8.92
 
