@@ -498,7 +498,7 @@ impl<'a> Run<'a> {
         }
         let said = e
             .lines
-            .map_or("no `lines`".into(), |l| format!("`lines = {l}`"));
+            .map_or_else(|| "no `lines`".into(), |l| format!("`lines = {l}`"));
         let each: Vec<String> = code.iter().map(|(f, n)| format!("{f} {n}")).collect();
         let more = e.lines.is_some_and(|l| l < n);
         self.other.push((
