@@ -347,10 +347,10 @@ impl<'a> Run<'a> {
     /// The crates whose files `c` compiles as its own, outside test code, each with the place that says so: the `path` of a
     /// library or a program in its manifest `doc`, its build script, or a `#[path]`. No dependency line names them.
     fn mounted(&self, c: &CrateInfo, doc: &Table) -> Vec<(String, String)> {
-        let mut places: Vec<(String, String)> = targets(doc)
+        let named = targets(doc)
             .into_iter()
-            .filter_map(|(key, path)| Some((resolve(&c.dir, path)?, format!("`{key}`"))))
-            .collect();
+            .filter_map(|(key, path)| Some((resolve(&c.dir, path)?, format!("`{key}`"))));
+        let mut places = Vec::new();
         let files = self.ctx.crate_files_all(c);
         for f in files.filter(|f| !f.is_test_file && !self.tests.contains(f.path.as_str())) {
             for m in f.mods.iter().filter(|m| m.external && !m.cfg_test) {
@@ -370,8 +370,8 @@ impl<'a> Run<'a> {
             let crates = self.ctx.crates().iter().filter(holds);
             crates.max_by_key(|c| c.dir.len()).map(|c| c.dir.clone())
         };
-        places
-            .into_iter()
+        named
+            .chain(places)
             .filter_map(|(path, at)| Some((home(&path)?, at)))
             .filter(|(dir, _)| *dir != c.dir)
             .collect()
