@@ -120,11 +120,15 @@ mod tests {
             [Built::CheckedPrograms, library.clone()],
         ] {
             let mut found = HashMap::new();
-            order.map(|b| add(&mut found, "a-b".to_owned(), b));
+            for b in order {
+                add(&mut found, "a-b".to_owned(), b);
+            }
             assert_eq!(found["a-b"], library);
         }
         let mut found = HashMap::new();
-        [Built::CheckedPrograms, Built::Programs].map(|b| add(&mut found, "a-b".to_owned(), b));
+        for b in [Built::CheckedPrograms, Built::Programs] {
+            add(&mut found, "a-b".to_owned(), b);
+        }
         assert_eq!(found["a-b"], Built::CheckedPrograms);
     }
 }
