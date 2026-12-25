@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.98
+
+- `closed_surface`: a text that several facade crates compile by `#[path]` may stand once. A `#[path]` to a file that the same instance judges, in
+  another crate too, makes it a module of the crate that names it: its types are the crate's own there, and its interfaces are judged once more with
+  that crate's names, a finding standing at the `mod`. Refused as before: a file the instance does not judge, test code, a `mod` under
+  `cfg(test)` or a `cfg_attr` path, and a file with a `mod x;` of its own.
+
 ## 0.8.97
 
 - A token's text is kept inline (`compact_str`) and not on the heap, a string for each token: over a workspace of 2,660 files, reading the parsed
