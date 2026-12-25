@@ -10,7 +10,7 @@ repository = "https://github.com/uw-syfi/verus-lint"
 readme = "README.md"
 rust-version = "1.88"
 # Design notes and the fixture's Verus source crate (rebuilt with Docker) stay out of the package.
-exclude = ["DESIGN.md", "tests/fixtures/crate/", "tests/fixtures/report/crate/", "tests/fixtures/regen.sh", "target/", ".agents/", ".claude/"]
+exclude = ["DESIGN.md", "crates/impls/", "tests/fixtures/crate/", "tests/fixtures/report/crate/", "tests/fixtures/regen.sh", "target/", ".agents/", ".claude/"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -26,7 +26,8 @@ workspace = true
 
 [workspace]
 members = [".", "crates/ast", "examples/rust-rules"]
-exclude = ["tests/fixtures/crate", "tests/fixtures/report/crate"]
+# crates/impls links rustc's libraries and reads one Verus release's files: a workspace of its own, so nothing else needs either.
+exclude = ["crates/impls", "tests/fixtures/crate", "tests/fixtures/report/crate"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
