@@ -881,6 +881,13 @@ fn argument_impls(
         if verified && around.last() == Some(&"verus") {
             continue;
         }
+        // The file's other impls came first: one finding an impl.
+        let told = |d: &Diagnostic| {
+            d.file.as_deref() == Some(f.path.as_str()) && (d.line, d.col) == (t.line, t.col)
+        };
+        if out.iter().any(told) {
+            continue;
+        }
         out.push(
             Diagnostic::at(
                 &f.path,
