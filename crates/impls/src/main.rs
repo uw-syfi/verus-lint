@@ -15,10 +15,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use artifacts::Built;
+use artifacts::{Built, Library};
 use rustc_hir::definitions::DefPathData;
 use rustc_middle::ty::print::PrintTraitRefExt;
 use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_span::SourceFileHash;
 use rustc_span::def_id::{CrateNum, DefId};
 use verus::{Judged, Listed, Name, Trait};
 
@@ -40,8 +41,7 @@ struct Args {
     list: bool,
     /// The program's crates that Verus does not compile, by rustc's names, and the program's name.
     program: Option<(String, BTreeSet<String>)>,
-    /// Library name and `.rmeta` file of each crate to check.
-    crates: Vec<(String, PathBuf)>,
+    crates: Vec<Library>,
 }
 
 fn args() -> Result<Args, String> {
@@ -72,7 +72,7 @@ fn args() -> Result<Args, String> {
     let mut crates = vec![];
     for p in packages {
         match built.get(&p) {
-            Some(Built::Library(name, file)) => crates.push((name.clone(), file.clone())),
+            Some(Built::Library(library)) => crates.push(library.clone()),
             Some(Built::Programs) => println!(
                 "impls of {p}: not looked at: it has programs and no library, and Verus compiled none of them"
             ),
@@ -190,7 +190,8 @@ impl Check {
         }
         let mut refused = 0;
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        for (n, file) in &self.args.crates {
+        for library in &self.args.crates {
+            let (n, file) = (&library.name, &library.rmeta);
             let c = *tcx
                 .crates(())
                 .iter()
@@ -198,7 +199,7 @@ impl Check {
                 .ok_or_else(|| format!("{n}: rustc did not load {}", file.display()))?;
             let j = judged.get(&c);
             if let Some(j) = j {
-                one_run(tcx, c, file, j).map_err(|e| format!("{n}: {e}"))?;
+                one_run(tcx, c, library, j).map_err(|e| format!("{n}: {e}"))?;
             }
             refused += self.one(tcx, n, c, j, &traits, &ids)?;
             seen.insert(tcx.crate_name(c).to_string());
@@ -407,34 +408,75 @@ fn has(tcx: TyCtxt<'_>, id: DefId, tool: &str, word: &str) -> bool {
     })
 }
 
+/// Where the checkout stood that Verus built the crate in, and where it stands now, whose root file is `root`. A build may come from another
+/// checkout, by a copy of the target directory: cargo takes its crates as fresh, and `.vir` names the sources where they were. The longest
+/// ending that `root` shares with one of `sources` is the same file in both.
+fn moved<'a>(sources: impl Iterator<Item = &'a Path>, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let shared = |p: &Path| {
+        let words = p.components().rev().zip(root.components().rev());
+        words.take_while(|(a, b)| a == b).count()
+    };
+    let (n, there) = sources.map(|p| (shared(p), p)).max_by_key(|(n, _)| *n)?;
+    let before = |p: &Path| p.ancestors().nth(n).unwrap_or(Path::new("")).to_owned();
+    (n > 0).then(|| (before(there), before(root)))
+}
+
 /// An error unless the crate's `.rmeta` and `.vir` file are of one run: one crate id, every source file rustc names with the hash that
 /// Verus read, and the `.vir` file not the older one. Cargo sets an `.rmeta` file's time to the start of the run that wrote it, so an older `.vir`
-/// is of an earlier run, though every source file of the crate itself is as it was (a macro of a crate below may not be).
-fn one_run(tcx: TyCtxt<'_>, c: CrateNum, rmeta: &Path, j: &Judged) -> Result<(), String> {
+/// is of an earlier run, though every source file of the crate itself is as it was (a macro of a crate below may not be). And the sources
+/// stand in this checkout as Verus read them.
+fn one_run(tcx: TyCtxt<'_>, c: CrateNum, library: &Library, j: &Judged) -> Result<(), String> {
     if j.crate_id != tcx.stable_crate_id(c).as_u64() {
         return Err("its .vir file is of another crate".to_owned());
     }
     tcx.import_source_files(c);
-    let mut files = 0;
+    let mut kind = None;
     for f in tcx.sess.source_map().files().iter().filter(|f| f.cnum == c) {
-        files += 1;
-        if !j.sources.contains(f.src_hash.hash_bytes()) {
-            return Err(format!(
-                "its .vir file is of another run: Verus read another {}",
-                f.name.prefer_local_unconditionally()
-            ));
+        kind = Some(f.src_hash.kind);
+        let file = f.name.prefer_local_unconditionally();
+        match j.sources.get(f.src_hash.hash_bytes()) {
+            None => {
+                return Err(format!(
+                    "its .vir file is of another run: Verus read another {file}"
+                ));
+            }
+            // Text that a macro made is no file.
+            Some(None) if f.name.is_real() => {
+                return Err(format!("its .vir file does not say where {file} is"));
+            }
+            Some(_) => {}
         }
     }
-    if files == 0 {
-        return Err("rustc names no source file of it".to_owned());
-    }
+    let kind = kind.ok_or("rustc names no source file of it")?;
     let written = |p: &Path| {
         std::fs::metadata(p)
             .and_then(|m| m.modified())
             .map_err(|e| format!("{}: {e}", p.display()))
     };
-    if written(&rmeta.with_extension("vir"))? < written(rmeta)? {
+    let vir = library.rmeta.with_extension("vir");
+    if written(&vir)? < written(&library.rmeta)? {
         return Err("its .vir file is older than its .rmeta file: of an earlier run".to_owned());
+    }
+    // Against the disk, too: an incremental build hands out the `.rmeta` of the build before, unchanged, when an edit changes nothing in it.
+    // Then an earlier `.vir` has the hashes that rustc names, and only the sources tell that both files are old.
+    let (there, here) = moved(
+        j.sources.values().flatten().map(PathBuf::as_path),
+        &library.root,
+    )
+    .ok_or_else(|| format!("its .vir file does not name {}", library.root.display()))?;
+    // The sources without a file are not the crate's own: those were asked for above.
+    for (hash, file) in j.sources.iter().filter_map(|(h, f)| Some((h, f.as_ref()?))) {
+        let file = file
+            .strip_prefix(&there)
+            .map_or(file.clone(), |f| here.join(f));
+        let text = std::fs::read(&file)
+            .map_err(|e| format!("a source that Verus read, {}: {e}", file.display()))?;
+        if SourceFileHash::new_in_memory(kind, text).hash_bytes() != hash.as_slice() {
+            return Err(format!(
+                "{} is not as Verus read it for its .vir file",
+                file.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -494,7 +536,7 @@ fn main() -> ExitCode {
     let text: String = args
         .crates
         .iter()
-        .map(|(n, _)| format!("extern crate {n};\n"))
+        .map(|l| format!("extern crate {};\n", l.name))
         .collect();
     if let Err(e) = std::fs::write(&stub, text) {
         eprintln!("verus-lint-impls: {}: {e}", stub.display());
@@ -511,10 +553,10 @@ fn main() -> ExitCode {
         .map(str::to_owned),
     );
     rustc.push(format!("--out-dir={}", args.out.display()));
-    for (n, f) in &args.crates {
-        rustc.push(format!("--extern={n}={}", f.display()));
+    for l in &args.crates {
+        rustc.push(format!("--extern={}={}", l.name, l.rmeta.display()));
         // Cargo writes a crate and all it depends on into one directory.
-        if let Some(d) = f.parent() {
+        if let Some(d) = l.rmeta.parent() {
             rustc.push(format!("-Ldependency={}", d.display()));
         }
     }
@@ -536,5 +578,26 @@ fn main() -> ExitCode {
             );
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moved;
+    use std::path::Path;
+
+    #[test]
+    fn a_checkout_is_found_by_the_root_file() {
+        let pair = |a: &str, b: &str| Some((a.into(), b.into()));
+        let of = |files: &[&str], root: &str| moved(files.iter().map(Path::new), Path::new(root));
+        let files = [
+            "/old/ws/x/src/deep/lib.rs",
+            "/old/ws/x/src/lib.rs",
+            "/old/ws/shared.rs",
+        ];
+        assert_eq!(of(&files, "/new/x/src/lib.rs"), pair("/old/ws", "/new"));
+        assert_eq!(of(&files, "/old/ws/x/src/lib.rs"), pair("", ""));
+        assert_eq!(of(&files, "/new/x/src/other.rs"), None);
+        assert_eq!(of(&[], "/new/x/src/lib.rs"), None);
     }
 }

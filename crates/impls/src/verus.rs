@@ -72,8 +72,8 @@ pub struct Trait {
 /// One crate's `.vir` file.
 pub struct Judged {
     pub crate_id: u64,
-    /// The hash of every source file this run of Verus read for the crate.
-    pub sources: HashSet<Vec<u8>>,
+    /// The hash of every source file this run of Verus read for the crate, and where the file stood.
+    pub sources: HashMap<Vec<u8>, Option<PathBuf>>,
     pub impls: HashMap<Name, Listed>,
     pub traits: HashMap<Name, Trait>,
 }
@@ -135,7 +135,10 @@ pub fn read(file: &Path, vstd: bool) -> Result<Judged, String> {
     }
     Ok(Judged {
         crate_id,
-        sources: files.into_keys().collect(),
+        sources: files
+            .into_iter()
+            .map(|(hash, (file, _, _))| (hash, file))
+            .collect(),
         impls,
         traits,
     })

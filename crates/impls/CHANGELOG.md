@@ -1,5 +1,11 @@
 # Changelog of verus-lint-impls
 
+## 0.1.2
+
+- Each source that the `.vir` file names is held against the file on disk. An incremental build hands out the `.rmeta` of the build before when an edit
+  changes nothing in it, such as a comment at the end of a file; an old `.vir` beside it passed as of one run. For a build that was copied from
+  another checkout, the files of this one count. A source of the crate that Verus names no file for is "not checked" too.
+
 ## 0.1.1
 
 - A package with programs and no library, none of them compiled by Verus, is named as not looked at and is no error. A sweep that builds plain
