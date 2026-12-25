@@ -16,11 +16,13 @@
 //! * **a field write**: an assignment to a place through a field of a listed struct, a `&mut` borrow of one, or a method
 //!   call on one (`x.events.clear()`, `x.events.iter_mut()`) unless the method is read-only. The rule sees no types, so any
 //!   value's field of that name counts, but for one directly on `self` in an `impl` of another type, or on a parameter
-//!   whose written type is another. `fields` names the fields to watch in place of all of them;
+//!   whose written type is another, and but for code that is not compiled (a `spec` or `proof` function, a clause, a
+//!   `proof { }` block). A crate that reaches no crate of the listed types through its manifest cannot hold such a
+//!   value: its own fields of the same names are its own. `fields` names the fields to watch in place of all of them;
 //! * **a pattern that binds into one**: a struct or variant pattern naming `T` matched against a `&mut` borrow or a `&mut`
 //!   parameter, or with a `ref mut` binding;
 //! * **a macro the rule cannot read** (a `macro_rules!` body, a macro with its own syntax) that names a listed type, and
-//!   a `macro_rules!` body that reaches a watched field after a `.`.
+//!   a `macro_rules!` body, in any crate, that reaches a watched field, or one its caller names (`$c.$f`).
 //!
 //! Not a finding: the type's name in a `use`, a signature, a field, an alias, or a pattern that only reads.
 //!
@@ -39,11 +41,13 @@
 //! ```
 
 use crate::diag::Diagnostic;
+use crate::manifest::{Source, dependencies, read, under};
+use crate::modules::{normal, parent};
 use crate::names::{NameKind, NameParam};
 use crate::parse::{FieldUse, FnInfo, ParsedFile, PatternBindInfo, Scrutinee, TypeKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::type_invariant_construction::{builtin_read_methods, enclosing, is_mut_ref};
-use crate::workspace::WorkspaceCtx;
+use crate::workspace::{CrateInfo, WorkspaceCtx};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,6 +97,8 @@ struct Index<'a> {
     aliases: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// The fields whose writes count.
     fields: BTreeSet<&'a str>,
+    /// The directories of the crates that can hold a value of a listed type.
+    holders: BTreeSet<&'a str>,
 }
 
 impl<'a> Index<'a> {
@@ -238,7 +244,7 @@ impl<'a> FileCtx<'a, '_> {
 
     /// Writes into a watched field.
     fn changed(&self, out: &mut Vec<Site<'a>>) {
-        for u in &self.f.field_uses {
+        for u in self.f.field_uses.iter().filter(|u| !u.ghost) {
             let how = match &u.how {
                 FieldUse::Method(m) if self.read_methods.contains(m) => continue,
                 FieldUse::Method(m) => format!("is changed: `.{m}()` on"),
@@ -302,9 +308,10 @@ impl<'a> FileCtx<'a, '_> {
             let func = self.func((m.line, m.col));
             let named = m.idents.iter().find_map(|i| self.idx.of(i, func));
             let field = || {
-                m.dotted
-                    .iter()
-                    .find_map(|d| self.idx.fields.get(d.as_str()))
+                m.fields.iter().find_map(|d| match d.as_str() {
+                    "$" => Some("$"),
+                    d => self.idx.fields.get(d).copied(),
+                })
             };
             if let Some(t) = named {
                 out.push((
@@ -341,12 +348,68 @@ fn writable(b: &PatternBindInfo, func: Option<&FnInfo>) -> bool {
     }
 }
 
+/// Does the crate compile text the manifest does not tell of: an `include!`, or a module outside its directory?
+fn borrows(ctx: &WorkspaceCtx<'_>, c: &CrateInfo) -> bool {
+    let own = under(&c.dir, "");
+    ctx.crate_files_all(c).any(|f| {
+        let code = |line: u32| !f.is_test_line(line);
+        let include = (f.tokens.windows(2))
+            .any(|t| t[0].is_ident("include") && t[1].is_punct("!") && code(t[0].line));
+        let away = |p: &String| !normal(&under(parent(&f.path), p)).starts_with(&own);
+        include
+            || (f.mods.iter().filter(|m| code(m.line)))
+                .any(|m| m.path_unclear || m.path_attr.iter().chain(&m.cfg_paths).any(away))
+    })
+}
+
+/// The crates that can hold a value of a type that one of `homes` declares: those, and each that reaches one through
+/// its manifest, for its tests too. A crate whose manifest does not say is one of them, and so is every crate when
+/// `homes` is empty.
+fn holders<'a>(ctx: &WorkspaceCtx<'a>, homes: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+    let root = read(ctx, "Cargo.toml");
+    let mut held: BTreeSet<&str> = BTreeSet::new();
+    let mut uses: Vec<(&str, BTreeSet<String>)> = Vec::new();
+    for c in ctx.crates() {
+        let mut known = !homes.is_empty() && !homes.contains(c.dir.as_str()) && !borrows(ctx, c);
+        let mut paths = BTreeSet::new();
+        if let (Ok(root), Ok(doc)) = (&root, read(ctx, &under(&c.dir, "Cargo.toml"))) {
+            for d in dependencies(c, &doc, root) {
+                match d.source {
+                    Source::Path(p) => _ = paths.insert(p),
+                    Source::Unknown => known = false,
+                    Source::Outside => {}
+                }
+            }
+        } else {
+            known = false;
+        }
+        if !known {
+            held.insert(&c.dir);
+        }
+        uses.push((&c.dir, paths));
+    }
+    loop {
+        let reach = |(c, paths): &&(&'a str, BTreeSet<String>)| {
+            !held.contains(c) && paths.iter().any(|p| held.contains(p.as_str()))
+        };
+        let more: Vec<&str> = uses.iter().filter(reach).map(|(c, _)| *c).collect();
+        if more.is_empty() {
+            return held;
+        }
+        held.extend(more);
+    }
+}
+
 impl Rule {
     fn index<'a>(&'a self, ctx: &WorkspaceCtx<'a>) -> Index<'a> {
         let types: BTreeSet<&str> = self.0.types.iter().map(String::as_str).collect();
         let mut aliases: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut fields: BTreeSet<&str> = self.0.fields.iter().map(String::as_str).collect();
+        let mut homes: BTreeSet<&str> = BTreeSet::new();
         for f in &ctx.ws.files {
+            if f.types.iter().any(|t| types.contains(t.name.as_str())) {
+                homes.extend(ctx.crate_of(f).map(|c| c.dir.as_str()));
+            }
             for r in &f.use_renames {
                 aliases.entry(&r.rename).or_default().insert(&r.name);
             }
@@ -369,6 +432,7 @@ impl Rule {
             types,
             aliases,
             fields,
+            holders: holders(ctx, &homes),
         }
     }
 }
@@ -403,7 +467,12 @@ impl AstRule for Rule {
             let mut sites = Vec::new();
             cx.made(&mut sites);
             cx.told(&mut sites);
-            cx.changed(&mut sites);
+            if ctx
+                .crate_of(f)
+                .is_none_or(|c| idx.holders.contains(c.dir.as_str()))
+            {
+                cx.changed(&mut sites);
+            }
             cx.bound(&mut sites);
             cx.hidden(&mut sites);
             // One finding a place: a construction stands in two of the parser's lists.
@@ -620,6 +689,82 @@ mod tests {
     }
 
     #[test]
+    fn code_that_is_not_compiled_changes_nothing() {
+        let src = "verus! {\n\
+                   spec fn a(c: Plan) -> bool { c.steps.den() == 1 }\n\
+                   proof fn b(c: Plan) requires c.steps.den() == 1, ensures c.items.den() == 1, { assert(c.steps.den() == 1); }\n\
+                   fn d(c: &Plan) requires c.steps.den() == 1, c.steps.subset_of(s), {\n\
+                   proof { lemma(c.steps.den()); }\n\
+                   let ghost g = c.steps.den();\n\
+                   assert(c.steps.den() == g);\n\
+                   while i < n invariant c.steps.den() == g, decreases c.steps.den(), { i += 1; }\n\
+                   } }\n";
+        assert_eq!(found(CFG, src), []);
+        // The compiled code beside it is judged, in `verus!` too.
+        let src = "verus! {\n\
+                   fn d(c: &mut Plan) requires c.steps.den() == 1, {\n\
+                   proof { lemma(c.steps.den()); }\n\
+                   while i < n invariant c.steps.den() == g, { c.steps.clear(); }\n\
+                   c.items = 1;\n\
+                   } }\n";
+        let lines: Vec<u32> = found(CFG, src).iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, [4, 5]);
+    }
+
+    /// The lines found in `user`, whose manifest has `deps`, beside a crate `mid` that depends on the types' crate.
+    fn lines_with(deps: &str, src: &str) -> Vec<u32> {
+        let user = format!("[package]\nname = \"user\"\n{deps}");
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n"),
+            ("wire/Cargo.toml", "[package]\nname = \"wire\"\n"),
+            ("wire/src/lib.rs", WIRE),
+            (
+                "mid/Cargo.toml",
+                "[package]\nname = \"mid\"\n[dependencies]\nwire = { path = \"../wire\" }\n",
+            ),
+            (
+                "mid/src/lib.rs",
+                "pub fn start() -> wire::Plan { wire::made() }",
+            ),
+            ("user/Cargo.toml", &user),
+            ("user/src/lib.rs", src),
+        ];
+        let d = check_snippet("closed_construction", CFG, &files).unwrap();
+        d.iter().map(|d| d.line).collect()
+    }
+
+    #[test]
+    fn a_crate_that_cannot_hold_one_has_its_own_fields() {
+        let change = "fn f() { let mut c = start(); c.steps.clear(); }";
+        assert_eq!(lines_with("", change), [0; 0]);
+        assert_eq!(
+            lines_with("[dependencies]\nserde = \"1\"\n", change),
+            [0; 0]
+        );
+        // Straight, through another crate, for its tests, or in a way the manifests do not say.
+        for deps in [
+            "[dependencies]\nwire = { path = \"../wire\" }\n",
+            "[dependencies]\nmid = { path = \"../mid\" }\n",
+            "[target.'cfg(unix)'.dependencies]\nmid = { path = \"../mid\" }\n",
+            "[dev-dependencies]\nmid = { path = \"../mid\" }\n",
+            "[dependencies]\nmid.workspace = true\n",
+        ] {
+            assert_eq!(lines_with(deps, change), [1], "{deps}");
+        }
+        for borrowed in [
+            "#[path = \"../../wire/src/lib.rs\"]\nmod wire;",
+            "include!(\"../../wire/src/lib.rs\");\n",
+        ] {
+            let src = format!("{borrowed}\n{change}");
+            assert_eq!(lines_with("", &src), [3], "{borrowed}");
+        }
+        // Only its field writes are its own: a macro of it runs in the crate that calls it.
+        let makes = "macro_rules! m { ($c:expr) => { $c.steps.clear() } }\n\
+                     fn f() { let c = Plan { steps: s, items: 1 }; }";
+        assert_eq!(lines_with("", makes), [1, 2]);
+    }
+
+    #[test]
     fn a_macro_that_names_one_is_refused() {
         refused(
             "macro_rules! m { () => { Plan { steps: vec![], items: 0 } } }",
@@ -637,10 +782,17 @@ mod tests {
             "fn f() { let c = make!(Plan { steps: vec![], items: 0 }); }",
             "`Plan` is built",
         );
-        assert_eq!(
-            found(CFG, "macro_rules! m { ($c:expr) => { $c.name.len() } }"),
-            []
+        refused(
+            "macro_rules! m { ($c:expr, $f:ident) => { $c.$f.clear() } }",
+            "field `$` reached in a `macro_rules!`",
         );
+        // A method with the name of a field is no field.
+        for free in [
+            "macro_rules! m { ($c:expr) => { $c.name.len() } }",
+            "macro_rules! m { ($c:expr) => { $c.steps(1) + $c.rank::<u8>() } }",
+        ] {
+            assert_eq!(found(CFG, free), []);
+        }
     }
 
     #[test]
