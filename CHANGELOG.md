@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.95
+
+- `report_unused_allow` reads each file once. It asked for every line by its number, and each request read the file from its start: over a
+  workspace of 2,630 files that was 6 of the 9 CPU seconds of `planted_controls_reached`. No finding changes.
+
 ## 0.8.94
 
 - New rule `closed_construction` (workspace): a value of a listed type is built and changed only outside the files the instance judges. For

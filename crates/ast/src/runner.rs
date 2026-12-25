@@ -432,8 +432,8 @@ fn unused_allows(ws: &Workspace, inst: &Instance, used: &HashSet<(usize, u32)>) 
         .enumerate()
         .filter(|(i, _)| inst.in_scope[*i])
     {
-        for line in 1..=f.lines {
-            let text = f.line_text(line);
+        // One pass over the text: `line_text` reads it from its start for each line.
+        for (line, text) in (1..=f.lines).zip(f.source.lines()) {
             let is_comment = text
                 .find("verus-lint:")
                 .is_some_and(|at| text[..at].contains("//"));
