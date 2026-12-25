@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.97
+
+- A token's text is kept inline (`compact_str`) and not on the heap, a string for each token: over a workspace of 2,660 files, reading the parsed
+  files from the cache takes 3.6 CPU seconds and not 5.0, and a run of all its rules 15.9 and not 20.0. `Tok::text` is a `CompactString` now; it
+  compares with `str` and derefs to it as before. No finding changes.
+
 ## 0.8.96
 
 - `closed_construction`: a parameter or a local of another type is free only for a field that type has itself, so a wrapper with `DerefMut`
