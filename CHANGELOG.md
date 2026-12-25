@@ -2,10 +2,12 @@
 
 ## 0.8.99
 
-- `closed_surface`: a path that starts in the crate is the crate's own only if none of its words is a name that a file of the crate imports,
-  directly or through another import, from a crate outside `reexport`. Before, `use engine as e; pub use self::e::Door;` passed, and so did
-  `super::Own` in a file where the crate has a type `Own` and imports a foreign one by that name. An own type that shares its name with such an
-  import is refused when a path names it: rename one of them.
+- `closed_surface`: a path that starts in the crate is the crate's own only if each of its words is a type, a module or an import of the crate,
+  and none is a name that a file of the crate imports, directly or through another import, from a crate outside `reexport`. So for a type that is
+  written by one word. Before, `use engine as e; pub use self::e::Door;` passed, and so did `super::Own` where the crate has a type `Own`
+  and imports a foreign one by that name. An own type or module that shares its name with such an import is refused when a path names it:
+  rename one of them. A raw name, `r#e`, is the same name as `e`.
+- `closed_surface`: a module may not have the name of a crate in the manifest's dependencies, nor `std`, `core` or `alloc`.
 - `closed_surface`: a `pub use` is judged in an inline `mod` too, and in a file that several crates compile with the names of each of them.
 - `UsePath::public`: the parser says of each imported path whether its `use` is `pub`.
 
