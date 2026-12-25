@@ -818,6 +818,14 @@ mod tests {
                 "fn f() { let mut c = wire::made(); c.r#steps.clear(); }",
                 "on its field `steps`",
             ),
+        ] {
+            refused(src, words);
+        }
+    }
+
+    #[test]
+    fn a_name_that_hides_another_types_is_judged_by_its_own() {
+        for (src, words) in [
             (
                 "fn f(x: &Step, q: &mut Step) { let mut g = |x: &mut Step| x.rank = 1; g(q); }",
                 "an assignment to its field `rank`",
