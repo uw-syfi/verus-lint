@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.100
+
+- `closed_surface`: `use std::str;` or `use core::u64;` takes nothing from the plain type of that name, `str` written alone; in a path the name is
+  the module, as before. Since 0.8.99 the import made `&str` a refusal in every interface of the crate, and before in its own file.
+
 ## 0.8.99
 
 - `closed_surface`: a path that starts in the crate is the crate's own only if each of its words is a type, a module or an import of the crate,

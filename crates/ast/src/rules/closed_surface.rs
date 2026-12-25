@@ -26,7 +26,7 @@
 //! * a `pub use`, in an inline module too, whose path does not start with a crate of `reexport`, `crate`, `self`, `super` or a
 //!   module of the crate, or goes through a name that the crate does not have or that some file of it imports from any other
 //!   crate; a `pub extern crate`. The same holds for a path in an interface. What a glob of `globs` brings is not known: a type
-//!   of it that is written by one word passes if this crate has one of that name;
+//!   of it that is written by one word, or a module of it in a path, passes if this crate has one of that name;
 //! * a module with the name of a crate that the manifest's `[dependencies]` give, or `std`, `core`, `alloc`;
 //! * a `cfg` or `cfg_attr` that names anything but `not`, `all`, `any` and the names in `cfg`: the build
 //!   that is checked is the build that ships. `cfg_attr` may apply lint levels alone;
@@ -196,7 +196,7 @@ fn words(path: &str) -> Vec<&str> {
 
 /// The names by which the code of `f`'s crate that ships can use another crate.
 fn other_crates(f: &ParsedFile, ctx: &WorkspaceCtx<'_>) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = ["std", "core", "alloc"].map(String::from).into();
+    let mut out: BTreeSet<String> = STD.map(String::from).into();
     let root = manifest::read(ctx, "Cargo.toml").unwrap_or_default();
     if let Some(c) = ctx.crate_of(f)
         && let Ok(doc) = manifest::read(ctx, &manifest::under(&c.dir, "Cargo.toml"))
@@ -216,9 +216,15 @@ struct Names<'a> {
     ways: BTreeSet<&'a str>,
     /// What a file of this crate imports from a crate that is neither this one nor in `reexport`: `super::x` may be that.
     foreign: BTreeSet<&'a str>,
+    /// The names of plain types that an import gives from elsewhere than the standard library. `use std::str;` names a module, and `str`
+    /// alone stays the type beside it.
+    replaced: BTreeSet<&'a str>,
     /// See [`other_crates`].
     crates: &'a BTreeSet<String>,
 }
+
+/// The crates that every crate can use.
+const STD: [&str; 3] = ["std", "core", "alloc"];
 
 /// What the imports of `f` name, and each one's path; what a glob names is not known.
 fn imported(f: &ParsedFile) -> impl Iterator<Item = (&str, &str)> {
@@ -253,6 +259,10 @@ impl<'a> Names<'a> {
             // A renamed type of this crate is written by its own name; one of a `reexport` crate may have any.
             imports: imported(f).collect(),
             foreign: BTreeSet::new(),
+            replaced: all()
+                .filter(|(name, path)| PLAIN.contains(name) && !STD.contains(&words(path)[0]))
+                .map(|(name, _)| name)
+                .collect(),
             crates,
         };
         // An import may go through the name that another one gives, so until nothing is added.
@@ -401,6 +411,9 @@ impl Rule {
         let (head, last) = (segs[0], segs[segs.len() - 1]);
         if segs.len() > 1 {
             return shown(head) || (names.own.contains(last) && names.stays(segs));
+        }
+        if PLAIN.contains(&last) && !names.replaced.contains(last) {
+            return true;
         }
         // Another file's import too: a glob import may bring it here.
         if names.foreign.contains(last) {
@@ -1114,6 +1127,21 @@ mod tests {
             // A module with a crate's name, at any depth: `the_engine::Door` may be either's.
             ("mod h { mod the_engine {} }", named),
             ("mod r#std {}", named),
+            ("use engine::u64; pub fn f() -> u64 { x() }", written),
+            ("pub use std::str;", shows),
+            // `str` alone is the type; in a path it is the module.
+            (
+                "use std::str; mod h { mod str {} } pub use self::str::Utf8Error;",
+                shows,
+            ),
+            (
+                "mod a { pub(crate) use std::str; } mod h { mod str {} } pub use a::str::Chars;",
+                shows,
+            ),
+            (
+                "use std::str; mod h { mod str {} struct Chars { x: u8 } } pub fn f() -> self::str::Chars { x() }",
+                written,
+            ),
         ] {
             let got = found(&format!("{door}{bad}"));
             assert!(got.len() == 1 && got[0].contains(what), "{bad}: {got:#?}");
@@ -1124,6 +1152,7 @@ mod tests {
             "use engine::Door as Held; mod m { pub use super::low::Door; }",
             "use engine::Door as Held; pub fn f() -> low::Door { x() }",
             "mod m { pub use plain::Request; pub(crate) use engine::Token; }",
+            "use std::{str, u64}; pub fn f(s: &str) -> u64 { x() } mod m { pub fn g(s: &str) {} }",
             "mod r#in { pub(crate) mod deep { pub struct Key { x: u8 } } } pub use r#in::deep::Key;",
             "use self::low as l; pub use self::l::Door; use plain::deep; pub use self::deep::Answer;",
         ] {
