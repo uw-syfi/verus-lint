@@ -184,6 +184,8 @@ pub struct ExprPathInfo {
     pub generic_args: Vec<TypeTree>,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
+    /// In code that is not compiled, as [`FieldUseInfo::ghost`] says.
+    pub ghost: bool,
     /// A path pattern (`E::V =>`, which syntax trees spell as a path expression), not an expression.
     pub in_pattern: bool,
     /// Line.
@@ -278,6 +280,8 @@ pub struct ConstructionInfo {
     pub braced: bool,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
+    /// In code that is not compiled, as [`FieldUseInfo::ghost`] says.
+    pub ghost: bool,
     /// Line of the path's first segment.
     pub line: u32,
     /// Column.
@@ -1504,6 +1508,7 @@ const PATTERN_MACROS: [&str; 3] = ["matches", "assert_matches", "debug_assert_ma
 fn path_construction(
     p: &verus_syn::Path,
     in_verus: bool,
+    ghost: bool,
     any_case: bool,
 ) -> Option<ConstructionInfo> {
     let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
@@ -1517,18 +1522,24 @@ fn path_construction(
         path: segs.join("::"),
         braced: false,
         in_verus,
+        ghost,
         line,
         col,
     })
 }
 
 /// The construction of a struct expression.
-fn struct_construction(e: &verus_syn::ExprStruct, in_verus: bool) -> Option<ConstructionInfo> {
+fn struct_construction(
+    e: &verus_syn::ExprStruct,
+    in_verus: bool,
+    ghost: bool,
+) -> Option<ConstructionInfo> {
     let (line, col) = pos(e.path.segments.first()?.ident.span());
     Some(ConstructionInfo {
         path: path_string(&e.path),
         braced: true,
         in_verus,
+        ghost,
         line,
         col,
     })
@@ -1874,7 +1885,9 @@ struct MacroArgFinder<'a> {
 
 impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
     fn visit_expr_struct(&mut self, e: &'ast verus_syn::ExprStruct) {
-        self.out.ctors.extend(struct_construction(e, self.in_verus));
+        self.out
+            .ctors
+            .extend(struct_construction(e, self.in_verus, self.ghost));
         visit::visit_expr_struct(self, e);
     }
 
@@ -1882,7 +1895,7 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
         if e.qself.is_none() && !self.in_pat {
             self.out
                 .ctors
-                .extend(path_construction(&e.path, self.in_verus, true));
+                .extend(path_construction(&e.path, self.in_verus, self.ghost, true));
         }
         visit::visit_expr_path(self, e);
     }
@@ -3519,14 +3532,18 @@ impl<'ast> Visit<'ast> for Collector {
             path: segs.join("::"),
             generic_args,
             in_verus: self.in_verus,
+            ghost: self.is_ghost(),
             in_pattern: self.in_pat,
             line,
             col,
         });
         if e.qself.is_none() && !self.in_pat {
-            self.out
-                .constructions
-                .extend(path_construction(&e.path, self.in_verus, false));
+            self.out.constructions.extend(path_construction(
+                &e.path,
+                self.in_verus,
+                self.is_ghost(),
+                false,
+            ));
         }
         visit::visit_expr_path(self, e);
     }
@@ -3534,7 +3551,7 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_expr_struct(&mut self, e: &'ast verus_syn::ExprStruct) {
         self.out
             .constructions
-            .extend(struct_construction(e, self.in_verus));
+            .extend(struct_construction(e, self.in_verus, self.is_ghost()));
         visit::visit_expr_struct(self, e);
     }
 

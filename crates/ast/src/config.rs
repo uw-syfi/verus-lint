@@ -13,6 +13,7 @@
 //! overridable = false                  # honor `// verus-lint: allow(<id>): <reason>` (default false)
 //! report_unused_exclude = false        # report each `exclude` entry that keeps out no finding (default false)
 //! report_unused_allow = false          # report each allow comment that keeps out no finding (needs overridable)
+//! counts = {}                          # files that hold exactly so many findings, kept out: a list that only shrinks
 //! absent = []                          # names it uses that no item may define (read by the rule_names rule)
 //! # any other key is the rule's own parameter
 //! ```
@@ -101,6 +102,11 @@ pub struct RuleInstanceCfg {
     /// finding it fails to keep out already names it. Skipped on `--changed` runs. Default: off.
     #[serde(default)]
     pub report_unused_allow: bool,
+    /// Files whose findings are kept out while they are exactly so many, by workspace-relative path: `{ "a/b.rs" = 4 }`. With
+    /// more, every finding of the file is reported; with fewer, the entry is, until its number is lowered (or its line deleted
+    /// at none). So the numbers say what is left of a clean-up. A `--changed` run does not report fewer. Default: none.
+    #[serde(default)]
+    pub counts: BTreeMap<String, usize>,
     /// Names the instance uses that no item of the workspace defines, on purpose: a design that must not come back, or
     /// a word of the language or a library. The `rule_names` rule refuses any other name that resolves to nothing, and
     /// refuses an entry here once something defines it. Default: none.

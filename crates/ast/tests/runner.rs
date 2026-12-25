@@ -414,3 +414,84 @@ fn a_note_instance_prints_and_never_fails() {
         r.diagnostics
     );
 }
+
+/// Runs `no-print` with `counts` over a crate whose `lib.rs` prints twice and whose `a.rs` does not.
+fn counts_run(counts: &str, changed: Option<Vec<String>>) -> Vec<String> {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "Cargo.toml", "[workspace]\nmembers = [\"lib\"]\n");
+    write(
+        r,
+        "lib/Cargo.toml",
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        r,
+        "lib/src/lib.rs",
+        "mod a;\nfn f() { println!(\"x\"); }\nfn g() { println!(\"y\"); }\n",
+    );
+    write(r, "lib/src/a.rs", "fn h() {}\n");
+    write(
+        r,
+        "verus-lint.toml",
+        &format!(
+            "[ast.rules.no-print]\nkind = \"crate_hygiene\"\nforbid_macros = [\"println\"]\n\
+             [ast.rules.no-print.counts]\n{counts}\n"
+        ),
+    );
+    let cfg = AstConfig::load(&r.join("verus-lint.toml")).unwrap();
+    let ws = Workspace::load(r, &cfg.test_files, &cfg.skip_dirs).unwrap();
+    let opts = RunOptions {
+        changed,
+        ..RunOptions::default()
+    };
+    let r = run(&ws, &cfg, &RuleRegistry::with_builtins(), &opts).unwrap();
+    r.diagnostics
+        .iter()
+        .map(|d| format!("{}: {}", d.line, d.message))
+        .collect()
+}
+
+#[test]
+fn a_counted_file_holds_exactly_its_number() {
+    assert_eq!(counts_run("\"lib/src/lib.rs\" = 2", None), [""; 0]);
+    // More than the number: each finding is back, with both numbers.
+    let more = counts_run("\"lib/src/lib.rs\" = 1", None);
+    assert_eq!(more.len(), 2, "{more:#?}");
+    assert!(
+        more.iter()
+            .all(|m| m.ends_with("(the file holds 2 findings, `counts` allows 1)")),
+        "{more:#?}"
+    );
+    // Fewer, none, no such file, and a number of 0: the entry is the finding.
+    for (counts, want) in [
+        (
+            "\"lib/src/lib.rs\" = 3",
+            "3 finding(s) of `no-print`, and it holds 2",
+        ),
+        (
+            "\"lib/src/lib.rs\" = 2\n\"lib/src/a.rs\" = 1",
+            "1 finding(s) of `no-print`, and it holds 0",
+        ),
+        (
+            "\"lib/src/lib.rs\" = 2\n\"lib/src/gone.rs\" = 1",
+            "1 finding(s) of `no-print`, and it holds 0",
+        ),
+        (
+            "\"lib/src/lib.rs\" = 2\n\"lib/src/a.rs\" = 0",
+            "0 finding(s) of `no-print`, and it holds 0",
+        ),
+    ] {
+        let got = counts_run(counts, None);
+        assert_eq!(got.len(), 1, "{counts}: {got:#?}");
+        assert!(got[0].ends_with(want), "{counts}: {got:#?}");
+        let line = 4 + counts.lines().count();
+        assert!(
+            got[0].starts_with(&format!("{line}: ")),
+            "{counts}: {got:#?}"
+        );
+    }
+    // A run over some files sees too few of them to call a number too high.
+    let some = Some(vec!["lib/src/a.rs".to_string()]);
+    assert_eq!(counts_run("\"lib/src/lib.rs\" = 3", some), [""; 0]);
+}

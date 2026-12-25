@@ -16,15 +16,15 @@
 //! * **a field write**: an assignment to a place through a field of a listed struct, a `&mut` borrow of one, or a method
 //!   call on one (`x.events.clear()`, `x.events.iter_mut()`) unless the method is read-only. The rule sees no types, so any
 //!   value's field of that name counts, but for one directly on `self` in an `impl` of another type, or on a parameter
-//!   whose written type is another, and but for code that is not compiled (a `spec` or `proof` function, a clause, a
-//!   `proof { }` block). A crate that reaches no crate of the listed types through its manifest cannot hold such a
+//!   whose written type is another. A crate that reaches no crate of the listed types through its manifest cannot hold such a
 //!   value: its own fields of the same names are its own. `fields` names the fields to watch in place of all of them;
 //! * **a pattern that binds into one**: a struct or variant pattern naming `T` matched against a `&mut` borrow or a `&mut`
 //!   parameter, or with a `ref mut` binding;
 //! * **a macro the rule cannot read** (a `macro_rules!` body, a macro with its own syntax) that names a listed type, and
 //!   a `macro_rules!` body, in any crate, that reaches a watched field, or one its caller names (`$c.$f`).
 //!
-//! Not a finding: the type's name in a `use`, a signature, a field, an alias, or a pattern that only reads.
+//! Not a finding: the type's name in a `use`, a signature, a field, an alias, or a pattern that only reads; code that is not
+//! compiled (a `spec` or `proof` function, a clause, a `proof { }` block), whose values no program holds.
 //!
 //! Not seen: a value made by a function of a file this instance does not judge, or by a macro defined in one when the
 //! call names only fields; a write through a generic or through a `&mut` a call returns; what an attribute macro
@@ -158,8 +158,8 @@ impl<'a> FileCtx<'a, '_> {
 
     /// Constructions, and associated functions of a listed type.
     fn made(&self, out: &mut Vec<Site<'a>>) {
-        let values = self.f.expr_paths.iter().filter(|p| !p.in_pattern);
-        let paths = (self.f.constructions.iter())
+        let values = (self.f.expr_paths.iter()).filter(|p| !p.in_pattern && !p.ghost);
+        let paths = (self.f.constructions.iter().filter(|c| !c.ghost))
             .map(|c| (c.path.as_str(), c.line, c.col))
             .chain(values.map(|p| (p.path.as_str(), p.line, p.col)));
         for (path, line, col) in paths {
@@ -183,7 +183,7 @@ impl<'a> FileCtx<'a, '_> {
 
     /// Calls told by a written type to make a value of a listed one.
     fn told(&self, out: &mut Vec<Site<'a>>) {
-        for p in self.f.expr_paths.iter().filter(|p| !p.in_pattern) {
+        for p in (self.f.expr_paths.iter()).filter(|p| !p.in_pattern && !p.ghost) {
             let named = |t: &crate::parse::TypeTree| self.idx.listed(t.ident.as_deref()?);
             // The type before `::` stands among the written types too, `<T>::clone`: `made` judges that one.
             let owner = p.path.rsplit("::").nth(1).and_then(|s| self.idx.listed(s));
@@ -691,10 +691,10 @@ mod tests {
     #[test]
     fn code_that_is_not_compiled_changes_nothing() {
         let src = "verus! {\n\
-                   spec fn a(c: Plan) -> bool { c.steps.den() == 1 }\n\
+                   spec fn a(c: Plan) -> bool { c.steps.den() == 1 && c.steps.map(Plan::den) == b(Plan { steps: s, items: 1 }) }\n\
                    proof fn b(c: Plan) requires c.steps.den() == 1, ensures c.items.den() == 1, { assert(c.steps.den() == 1); }\n\
                    fn d(c: &Plan) requires c.steps.den() == 1, c.steps.subset_of(s), {\n\
-                   proof { lemma(c.steps.den()); }\n\
+                   proof { lemma(c.steps.den(), Arg::Null, make::<Plan>()); }\n\
                    let ghost g = c.steps.den();\n\
                    assert(c.steps.den() == g);\n\
                    while i < n invariant c.steps.den() == g, decreases c.steps.den(), { i += 1; }\n\
@@ -706,9 +706,10 @@ mod tests {
                    proof { lemma(c.steps.den()); }\n\
                    while i < n invariant c.steps.den() == g, { c.steps.clear(); }\n\
                    c.items = 1;\n\
+                   g(Plan::den, Arg::Null);\n\
                    } }\n";
         let lines: Vec<u32> = found(CFG, src).iter().map(|(line, _)| *line).collect();
-        assert_eq!(lines, [4, 5]);
+        assert_eq!(lines, [4, 5, 6, 6]);
     }
 
     /// The lines found in `user`, whose manifest has `deps`, beside a crate `mid` that depends on the types' crate.

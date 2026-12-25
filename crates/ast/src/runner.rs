@@ -88,6 +88,10 @@ pub struct Instance {
     pub names: Vec<InstanceNames>,
     /// Set when the instance reports `exclude` entries that keep out no finding.
     pub unused_exclude: Option<UnusedExclude>,
+    /// Files that may hold exactly so many findings (`counts`).
+    pub counts: BTreeMap<String, usize>,
+    /// The config file holding the instance, when known.
+    pub file: Option<PathBuf>,
 }
 
 /// What an instance with `report_unused_exclude` needs to judge its `exclude` entries.
@@ -98,8 +102,6 @@ pub struct UnusedExclude {
     pub set: GlobSet,
     /// Per file of the workspace: in scope with `exclude` ignored.
     pub scope_without_exclude: Vec<bool>,
-    /// The config file holding the instance, when known.
-    pub file: Option<PathBuf>,
 }
 
 /// The reason of the allow comment in line `text` that names instance `id` or rule `kind`
@@ -212,7 +214,6 @@ pub fn instances(
             entries: icfg.exclude.clone(),
             set: exc.clone(),
             scope_without_exclude: ws.files.iter().map(base).collect(),
-            file: icfg.file(cfg.path.as_deref()).map(Path::to_path_buf),
         });
         out.push(Instance {
             id: id.clone(),
@@ -223,6 +224,8 @@ pub fn instances(
             overridable: icfg.overridable,
             report_unused_allow: icfg.report_unused_allow,
             unused_exclude,
+            counts: icfg.counts.clone(),
+            file: icfg.file(cfg.path.as_deref()).map(Path::to_path_buf),
             names: if kind == crate::rules::rule_names::ID {
                 enabled_names(cfg, registry)
             } else {
@@ -326,6 +329,55 @@ fn findings(
     out
 }
 
+/// Apply `counts` to the findings `out`: a file with as many as its entry says has none, one with more keeps them all, each
+/// with both numbers, and, on a `full` run, an entry whose file has fewer is a finding itself.
+fn counted(ws: &Workspace, inst: &Instance, out: &mut Vec<Diagnostic>, full: bool) {
+    let mut stale = Vec::new();
+    for (path, &most) in &inst.counts {
+        let of = |d: &Diagnostic| d.file.as_deref() == Some(path.as_str());
+        let found = out.iter().filter(|d| of(d)).count();
+        if found > most {
+            for d in out.iter_mut().filter(|d| of(d)) {
+                let _ = write!(
+                    d.message,
+                    " (the file holds {found} findings, `counts` allows {most})"
+                );
+            }
+            continue;
+        }
+        out.retain(|d| !of(d));
+        if !full || found == most && most > 0 {
+            continue;
+        }
+        let message = format!(
+            "`counts` allows `{path}` {most} finding(s) of `{}`, and it holds {found}",
+            inst.id
+        );
+        let d = config_finding(ws, inst.file.as_deref(), &inst.id, path, message);
+        stale.push(d.help(if found == 0 {
+            "delete the line: the file is clean"
+        } else {
+            "lower the number: it only falls"
+        }));
+    }
+    out.extend(stale);
+}
+
+/// A finding on `entry`, a string in the table of instance `id` in config `file`.
+fn config_finding(
+    ws: &Workspace,
+    file: Option<&Path>,
+    id: &str,
+    entry: &str,
+    message: String,
+) -> Diagnostic {
+    let Some(p) = file else {
+        return Diagnostic::workspace(message);
+    };
+    let line = std::fs::read_to_string(p).map_or(0, |t| entry_line(&t, id, entry));
+    Diagnostic::at(config_path_shown(&ws.root, p), line, 0, message)
+}
+
 /// One finding per `exclude` entry of `inst` that keeps out no finding: run the instance with
 /// `exclude` ignored and credit each entry matching the file of a finding outside the normal scope.
 fn unused_excludes(
@@ -353,11 +405,6 @@ fn unused_excludes(
             }
         }
     }
-    let text = u
-        .file
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok());
-    let shown = u.file.as_ref().map(|p| config_path_shown(&ws.root, p));
     u.entries
         .iter()
         .zip(used)
@@ -367,17 +414,8 @@ fn unused_excludes(
                 "exclude entry `{entry}` keeps out no finding of `{}`",
                 inst.id
             );
-            let d = match &shown {
-                Some(f) => Diagnostic::at(
-                    f,
-                    text.as_deref()
-                        .map_or(0, |t| entry_line(t, &inst.id, entry)),
-                    0,
-                    message,
-                ),
-                None => Diagnostic::workspace(message),
-            };
-            d.help("delete the entry: the files it names are clean (report_unused_exclude)")
+            config_finding(ws, inst.file.as_deref(), &inst.id, entry, message)
+                .help("delete the entry: the files it names are clean (report_unused_exclude)")
         })
         .collect()
 }
@@ -433,9 +471,10 @@ pub(crate) fn config_path_shown(root: &Path, p: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// The 1-based line of `"entry"` inside the `[ast.rules.<id>]` table of config `text` (0: not found).
+/// The 1-based line of `"entry"` inside the `[ast.rules.<id>]` table of config `text`, or a table below it (0: not found).
 pub(crate) fn entry_line(text: &str, id: &str, entry: &str) -> u32 {
     let header = format!("[ast.rules.{id}]");
+    let below = format!("[ast.rules.{id}.");
     let quoted = format!("\"{entry}\"");
     let mut inside = false;
     for (n, line) in text.lines().enumerate() {
@@ -445,7 +484,7 @@ pub(crate) fn entry_line(text: &str, id: &str, entry: &str) -> u32 {
             && t.trim_end().ends_with(']')
             && !t.contains('"')
         {
-            inside = t.trim_end() == header;
+            inside = t.trim_end() == header || t.starts_with(&below);
             continue;
         }
         if inside && line.contains(&quoted) {
@@ -490,6 +529,7 @@ fn instance_findings(
             }
         }
     });
+    counted(ws, inst, &mut out, changed.is_none());
     if changed.is_none()
         && let Some(u) = &inst.unused_exclude
     {

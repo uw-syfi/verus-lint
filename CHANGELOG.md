@@ -7,7 +7,8 @@
   variant, `T::default()`, `from_str::<T>`, a write into one of its fields, a pattern that binds into it, or a macro the rule cannot read
   that names it is a finding. Renames and aliases are followed through the whole workspace.
   A field counts by its name alone, but not in code that is not compiled (`spec`, `proof`, clauses), and not in a crate that reaches no
-  crate of the listed types through its manifest. The parser records both: `FieldUseInfo::ghost`, `UnparsedMacroInfo::fields`.
+  crate of the listed types through its manifest. The parser records both: `ghost` of field uses, constructions and paths, `UnparsedMacroInfo::fields`.
+- Every instance: `counts` holds a file at exactly so many findings. More are reported, and fewer too until the number is lowered.
 
 ## 0.8.92
 
