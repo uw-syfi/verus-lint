@@ -4,8 +4,8 @@
 //! it and name its type; it may not build one or change one it got. The instance's `include` says where that holds.
 //! The types are declared anywhere in the workspace, usually in another crate, with `pub` fields.
 //!
-//! Names are resolved over the whole workspace: a `use .. as` rename and a `type` alias whose target names a listed
-//! type, transitively, in any file. A finding, in an included file:
+//! Names are resolved over the whole workspace: a `use .. as` rename and a `type` alias of a listed type, transitively,
+//! a private one in its own crate and an exported one everywhere. A finding, in an included file:
 //!
 //! * **a construction** of a listed type `T`: `T { .. }`, `T(..)`, `Self { .. }` in a function of an `impl` of `T`, and
 //!   for an enum a variant used as a value (`T::V { .. }`, `T::V(..)`, `T::V`);
@@ -28,9 +28,10 @@
 //!
 //! Not seen: a value made by a function of a file this instance does not judge, or by a macro defined in one when the
 //! call names only fields; a write through a generic or through a `&mut` a call returns; what an attribute macro
-//! writes, which is the point where the values come from one.
+//! writes, which is the point where the values come from one; an alias whose type is chosen by a parameter (`type G = Id<T>`).
 //!
-//! Parameters: `types` (required), `fields`, `read_methods` (added to the built-in read-only list), `reason`, `help`.
+//! Parameters: `types` (required), `fields`, `read_methods` (added to the built-in read-only list), `reason`, `help`, and
+//! `also`: a list of places, each with its `include` globs and `types`, where these are listed too, all their fields watched.
 //!
 //! ```toml
 //! [ast.rules.plan-literal]
@@ -47,8 +48,9 @@ use crate::names::{NameKind, NameParam};
 use crate::parse::{FieldUse, FnInfo, ParsedFile, PatternBindInfo, Scrutinee, TypeKind};
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::type_invariant_construction::{builtin_read_methods, enclosing, is_mut_ref};
-use crate::workspace::{CrateInfo, WorkspaceCtx};
+use crate::workspace::{CrateInfo, WorkspaceCtx, globset};
 use anyhow::{Result, bail};
+use globset::GlobSet;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -59,6 +61,7 @@ pub const SUMMARY: &str = "a value of a listed type is built and changed only ou
 /// The parameters that hold names of the workspace.
 pub const NAMES: &[NameParam] = &[
     NameParam::new("types", NameKind::Type),
+    NameParam::new("also[].types", NameKind::Type),
     NameParam::new("fields", NameKind::Field),
 ];
 
@@ -72,9 +75,20 @@ struct Params {
     read_methods: Vec<String>,
     reason: Option<String>,
     help: Option<String>,
+    #[serde(default)]
+    also: Vec<Also>,
 }
 
-struct Rule(Params);
+/// More listed types in some of the judged files.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Also {
+    include: Vec<String>,
+    types: Vec<String>,
+}
+
+/// The parameters, and the files of each entry of `also`.
+struct Rule(Params, Vec<GlobSet>);
 
 /// Build the rule.
 ///
@@ -85,47 +99,27 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     if p.types.is_empty() {
         bail!("rule `{ID}`: `types` names no type");
     }
+    if (p.also.iter()).any(|a| a.types.is_empty() || a.include.is_empty()) {
+        bail!("rule `{ID}`: an entry of `also` names no type or no file");
+    }
     p.read_methods.extend(builtin_read_methods());
-    Ok(Box::new(Rule(p)))
+    let places = (p.also.iter().map(|a| globset(&a.include))).collect::<Result<Vec<_>>>()?;
+    Ok(Box::new(Rule(p, places)))
 }
+
+/// A name and the names it stands for: `use a::T as U`, `type U = T`.
+type Aliases<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
 
 /// What the rule knows of the workspace.
 struct Index<'a> {
-    /// The listed types.
-    types: BTreeSet<&'a str>,
-    /// A name and the names it stands for: `use a::T as U`, `type U = .. T ..`.
-    aliases: BTreeMap<&'a str, BTreeSet<&'a str>>,
-    /// The fields whose writes count.
-    fields: BTreeSet<&'a str>,
+    /// The aliases that other crates see.
+    exported: Aliases<'a>,
+    /// Per crate, the ones that only it sees.
+    private: BTreeMap<Option<usize>, Aliases<'a>>,
+    /// The fields of each listed type.
+    fields: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// The directories of the crates that can hold a value of a listed type.
     holders: BTreeSet<&'a str>,
-}
-
-impl<'a> Index<'a> {
-    /// The listed type that `name` stands for: itself, or what its aliases reach.
-    fn listed(&self, name: &str) -> Option<&'a str> {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut todo = vec![name];
-        while let Some(n) = todo.pop() {
-            if let Some(t) = self.types.get(n) {
-                return Some(t);
-            }
-            if seen.insert(n) {
-                todo.extend(self.aliases.get(n).into_iter().flatten().copied());
-            }
-        }
-        None
-    }
-
-    /// [`Self::listed`], with `Self` read as the type whose `impl` holds `func`.
-    fn of(&self, name: &str, func: Option<&FnInfo>) -> Option<&'a str> {
-        if name == "Self" {
-            func.and_then(|g| g.impl_self.as_deref())
-                .and_then(|s| self.listed(s))
-        } else {
-            self.listed(name)
-        }
-    }
 }
 
 /// Starts with an uppercase letter: how a type or a variant is spelled.
@@ -147,6 +141,10 @@ type Site<'a> = (u32, u32, &'a str, String);
 /// The file at hand.
 struct FileCtx<'a, 'i> {
     idx: &'i Index<'a>,
+    /// The types listed for this file.
+    types: BTreeSet<&'a str>,
+    /// The fields whose writes count in it.
+    fields: BTreeSet<&'a str>,
     f: &'a ParsedFile,
     read_methods: &'i [String],
 }
@@ -154,6 +152,34 @@ struct FileCtx<'a, 'i> {
 impl<'a> FileCtx<'a, '_> {
     fn func(&self, at: (u32, u32)) -> Option<&'a FnInfo> {
         enclosing(self.f, at)
+    }
+
+    /// The listed type that `name` stands for in this file: itself, or what its aliases reach.
+    fn listed(&self, name: &str) -> Option<&'a str> {
+        let own = self.idx.private.get(&self.f.crate_index);
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut todo = vec![name];
+        while let Some(n) = todo.pop() {
+            if let Some(t) = self.types.get(n) {
+                return Some(t);
+            }
+            if seen.insert(n) {
+                let names = [Some(&self.idx.exported), own];
+                let of = names.into_iter().flatten().filter_map(|a| a.get(n));
+                todo.extend(of.flatten().copied());
+            }
+        }
+        None
+    }
+
+    /// [`Self::listed`], with `Self` read as the type whose `impl` holds `func`.
+    fn of(&self, name: &str, func: Option<&FnInfo>) -> Option<&'a str> {
+        if name == "Self" {
+            func.and_then(|g| g.impl_self.as_deref())
+                .and_then(|s| self.listed(s))
+        } else {
+            self.listed(name)
+        }
     }
 
     /// Constructions, and associated functions of a listed type.
@@ -166,11 +192,11 @@ impl<'a> FileCtx<'a, '_> {
             let func = self.func((line, col));
             let mut segs = path.rsplit("::");
             let last = segs.next().unwrap_or(path);
-            if let Some(t) = self.idx.of(last, func) {
+            if let Some(t) = self.of(last, func) {
                 out.push((line, col, t, "is built".into()));
                 continue;
             }
-            let Some(t) = segs.next().and_then(|s| self.idx.of(s, func)) else {
+            let Some(t) = segs.next().and_then(|s| self.of(s, func)) else {
                 continue;
             };
             if capital(last) {
@@ -184,9 +210,9 @@ impl<'a> FileCtx<'a, '_> {
     /// Calls told by a written type to make a value of a listed one.
     fn told(&self, out: &mut Vec<Site<'a>>) {
         for p in (self.f.expr_paths.iter()).filter(|p| !p.in_pattern && !p.ghost) {
-            let named = |t: &crate::parse::TypeTree| self.idx.listed(t.ident.as_deref()?);
+            let named = |t: &crate::parse::TypeTree| self.listed(t.ident.as_deref()?);
             // The type before `::` stands among the written types too, `<T>::clone`: `made` judges that one.
-            let owner = p.path.rsplit("::").nth(1).and_then(|s| self.idx.listed(s));
+            let owner = p.path.rsplit("::").nth(1).and_then(|s| self.listed(s));
             if let Some(t) = p
                 .generic_args
                 .iter()
@@ -232,13 +258,13 @@ impl<'a> FileCtx<'a, '_> {
             return g
                 .impl_self
                 .as_deref()
-                .is_some_and(|s| self.idx.listed(s).is_none());
+                .is_some_and(|s| self.listed(s).is_none());
         }
         let ty = (g.params.iter())
             .find(|p| p.name.as_deref() == Some(base))
             .map(|p| head(&p.ty));
         ty.is_some_and(|t| {
-            capital(t) && !g.type_params.iter().any(|g| g == t) && self.idx.listed(t).is_none()
+            capital(t) && !g.type_params.iter().any(|g| g == t) && self.listed(t).is_none()
         })
     }
 
@@ -259,11 +285,7 @@ impl<'a> FileCtx<'a, '_> {
             if self.elsewhere(&u.fields, base, self.func((u.line, u.col))) {
                 continue;
             }
-            if let Some(field) = u
-                .fields
-                .iter()
-                .find_map(|x| self.idx.fields.get(x.as_str()))
-            {
+            if let Some(field) = u.fields.iter().find_map(|x| self.fields.get(x.as_str())) {
                 out.push((u.line, u.col, "", format!("{how} its field `{field}`")));
             }
         }
@@ -276,7 +298,7 @@ impl<'a> FileCtx<'a, '_> {
             if !(b.ref_mut || writable(b, func)) {
                 continue;
             }
-            let of = |p: &String| p.rsplit("::").take(2).find_map(|s| self.idx.of(s, func));
+            let of = |p: &String| p.rsplit("::").take(2).find_map(|s| self.of(s, func));
             if let Some(t) = b.paths.iter().find_map(of) {
                 out.push((
                     b.line,
@@ -294,7 +316,7 @@ impl<'a> FileCtx<'a, '_> {
             let mut segs = u.path.rsplit("::");
             let last = segs.next().unwrap_or_default();
             if (last == "*" || capital(last))
-                && let Some(t) = segs.next().and_then(|s| self.idx.listed(s))
+                && let Some(t) = segs.next().and_then(|s| self.listed(s))
             {
                 out.push((
                     u.line,
@@ -306,11 +328,11 @@ impl<'a> FileCtx<'a, '_> {
         }
         for m in &self.f.unparsed_macros {
             let func = self.func((m.line, m.col));
-            let named = m.idents.iter().find_map(|i| self.idx.of(i, func));
+            let named = m.idents.iter().find_map(|i| self.of(i, func));
             let field = || {
                 m.fields.iter().find_map(|d| match d.as_str() {
                     "$" => Some("$"),
-                    d => self.idx.fields.get(d).copied(),
+                    d => self.fields.get(d).copied(),
                 })
             };
             if let Some(t) = named {
@@ -402,38 +424,75 @@ fn holders<'a>(ctx: &WorkspaceCtx<'a>, homes: &BTreeSet<&str>) -> BTreeSet<&'a s
 
 impl Rule {
     fn index<'a>(&'a self, ctx: &WorkspaceCtx<'a>) -> Index<'a> {
-        let types: BTreeSet<&str> = self.0.types.iter().map(String::as_str).collect();
-        let mut aliases: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut fields: BTreeSet<&str> = self.0.fields.iter().map(String::as_str).collect();
+        let more = self.0.also.iter().flat_map(|a| &a.types);
+        let types: BTreeSet<&str> = self
+            .0
+            .types
+            .iter()
+            .chain(more)
+            .map(String::as_str)
+            .collect();
+        let mut exported = Aliases::new();
+        let mut private: BTreeMap<Option<usize>, Aliases<'a>> = BTreeMap::new();
+        let mut fields: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut homes: BTreeSet<&str> = BTreeSet::new();
         for f in &ctx.ws.files {
-            if f.types.iter().any(|t| types.contains(t.name.as_str())) {
-                homes.extend(ctx.crate_of(f).map(|c| c.dir.as_str()));
-            }
-            for r in &f.use_renames {
-                aliases.entry(&r.rename).or_default().insert(&r.name);
-            }
-            for a in &f.type_aliases {
-                let of = aliases.entry(&a.name).or_default();
-                of.extend(a.target_idents.iter().map(String::as_str));
-            }
-            if self.0.fields.is_empty() {
-                let listed = |t: &&crate::parse::TypeDef| {
-                    t.kind == TypeKind::Struct && types.contains(t.name.as_str())
+            let renames = (f.use_renames.iter())
+                .map(|r| (r.exported, r.rename.as_str(), Some(r.name.as_str())));
+            let aliases = (f.type_aliases.iter()).map(|a| {
+                (
+                    a.exported,
+                    a.name.as_str(),
+                    a.head.last().map(String::as_str),
+                )
+            });
+            for (out, name, target) in renames.chain(aliases) {
+                let seen = if out {
+                    &mut exported
+                } else {
+                    private.entry(f.crate_index).or_default()
                 };
-                let defs = f.types.iter().filter(listed);
-                fields.extend(
-                    defs.flat_map(|t| &t.fields)
-                        .filter_map(|x| x.name.as_deref()),
-                );
+                seen.entry(name).or_default().extend(target);
+            }
+            for t in (f.types.iter()).filter(|t| types.contains(t.name.as_str())) {
+                homes.extend(ctx.crate_of(f).map(|c| c.dir.as_str()));
+                if t.kind == TypeKind::Struct {
+                    let names = t.fields.iter().filter_map(|x| x.name.as_deref());
+                    fields.entry(&t.name).or_default().extend(names);
+                }
             }
         }
         Index {
-            types,
-            aliases,
+            exported,
+            private,
             fields,
             holders: holders(ctx, &homes),
         }
+    }
+
+    /// The types listed for the file at `path`, and the fields whose writes count in it.
+    fn listed_at<'a>(
+        &'a self,
+        idx: &Index<'a>,
+        path: &str,
+    ) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+        let here = self.0.also.iter().zip(&self.1);
+        let here = here.filter(|(_, place)| place.is_match(path));
+        let more: Vec<&str> = (here.flat_map(|(a, _)| &a.types))
+            .map(String::as_str)
+            .collect();
+        let of = |types: &[&str]| -> BTreeSet<&'a str> {
+            let known = types.iter().filter_map(|t| idx.fields.get(*t));
+            known.flatten().copied().collect()
+        };
+        let types: Vec<&str> = self.0.types.iter().map(String::as_str).collect();
+        let mut fields = if self.0.fields.is_empty() {
+            of(&types)
+        } else {
+            self.0.fields.iter().map(String::as_str).collect()
+        };
+        fields.extend(of(&more));
+        (types.into_iter().chain(more).collect(), fields)
     }
 }
 
@@ -459,8 +518,11 @@ impl AstRule for Rule {
             .as_deref()
             .unwrap_or("take the value from the code that makes it");
         for f in ctx.files() {
+            let (types, fields) = self.listed_at(&idx, &f.path);
             let cx = FileCtx {
                 idx: &idx,
+                types,
+                fields,
                 f,
                 read_methods: &self.0.read_methods,
             };
@@ -686,6 +748,76 @@ mod tests {
             found(&one, "fn f() { let mut n = get(); n.steps.push(1); }").len(),
             1
         );
+    }
+
+    #[test]
+    fn a_private_alias_is_its_crates_own_and_a_type_that_only_holds_one_is_none() {
+        let other = |alias: &str, src: &str| {
+            let alias = format!("{alias}\n");
+            let files = [
+                ("wire/src/lib.rs", WIRE),
+                ("other/src/lib.rs", alias.as_str()),
+                ("user/src/lib.rs", src),
+            ];
+            let d = check_snippet("closed_construction", CFG, &files).unwrap();
+            d.iter().map(|d| d.line).collect::<Vec<u32>>()
+        };
+        let user = "fn f() { g(Fault { x: 1 }) }";
+        assert_eq!(other("type Fault = wire::Plan;", user), [0; 0]);
+        assert_eq!(other("use wire::Plan as Fault;", user), [0; 0]);
+        assert_eq!(other("pub type Fault = wire::Plan;", user), [1]);
+        assert_eq!(other("pub(crate) use wire::Plan as Fault;", user), [1]);
+        // A pair, a function and a list that name one are other types.
+        for held in [
+            "(fn(&mut wire::Plan), u8)",
+            "fn(wire::Plan) -> u8",
+            "Vec<wire::Plan>",
+        ] {
+            assert_eq!(other(&format!("pub type Fault = {held};"), user), [0; 0]);
+        }
+        // Another file of the same crate sees a private one, through `super::*` or a path.
+        let files = [
+            ("wire/src/lib.rs", WIRE),
+            ("user/src/lib.rs", "mod low;\nuse wire::Plan as Fault;"),
+            ("user/src/low.rs", "fn f() { g(super::Fault { x: 1 }) }"),
+        ];
+        let d = check_snippet("closed_construction", CFG, &files).unwrap();
+        assert_eq!(d.len(), 1, "{d:#?}");
+    }
+
+    #[test]
+    fn a_place_may_list_more_types() {
+        let cfg = "include = [\"user/**\", \"low/**\"]\ntypes = [\"Step\"]\n\
+                   also = [{ include = [\"low/**\"], types = [\"Plan\", \"Arg\"] }]";
+        let src = "fn a() { g(Step { rank: 1, args: v }) }\n\
+                   fn b() { g(Plan { steps: s, items: 1 }) }\n\
+                   fn c() { g(Arg::Null) }\n\
+                   fn d() { let mut c = get(); c.rank = 1; }\n\
+                   fn e() { let mut c = get(); c.items = 1; }\n";
+        let files = [
+            ("wire/src/lib.rs", WIRE),
+            ("user/src/lib.rs", src),
+            ("low/src/lib.rs", src),
+        ];
+        let lines = |cfg: &str| {
+            let d = check_snippet("closed_construction", cfg, &files).unwrap();
+            let of = |file: &str| -> Vec<u32> {
+                let here = d.iter().filter(|d| d.file.as_deref() == Some(file));
+                here.map(|d| d.line).collect()
+            };
+            (of("user/src/lib.rs"), of("low/src/lib.rs"))
+        };
+        assert_eq!(lines(cfg), (vec![1, 4], vec![1, 2, 3, 4, 5]));
+        // `fields` stands for the fields of `types`; a place watches all of its own.
+        let few = format!("fields = [\"args\"]\n{cfg}");
+        assert_eq!(lines(&few), (vec![1], vec![1, 2, 3, 5]));
+        for bad in [
+            "{ include = [], types = [\"Plan\"] }",
+            "{ include = [\"low/**\"], types = [] }",
+        ] {
+            let cfg = format!("types = [\"Step\"]\nalso = [{bad}]");
+            assert!(check_snippet("closed_construction", &cfg, &files).is_err());
+        }
     }
 
     #[test]
