@@ -1,43 +1,8 @@
 //! What a data crate's manifest may say.
 
+use crate::manifest::{Source, dependencies, read, under};
 use crate::workspace::{CrateInfo, WorkspaceCtx};
-use toml::{Table, Value};
-
-/// The dependency tables of a manifest, in both spellings Cargo reads.
-const TABLES: [&str; 5] = [
-    "dependencies",
-    "dev-dependencies",
-    "dev_dependencies",
-    "build-dependencies",
-    "build_dependencies",
-];
-
-/// `path` under crate directory `dir`, workspace-relative.
-pub(super) fn under(dir: &str, path: &str) -> String {
-    if dir.is_empty() {
-        path.to_string()
-    } else {
-        format!("{dir}/{path}")
-    }
-}
-
-/// `path` from directory `dir`, with `.` and `..` taken out; `None` when it leaves the workspace.
-fn resolve(dir: &str, path: &str) -> Option<String> {
-    if path.starts_with('/') {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for s in dir.split('/').chain(path.split('/')) {
-        match s {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    Some(parts.join("/"))
-}
+use toml::Value;
 
 /// The findings of `c`'s manifest; `judged` holds every data crate.
 pub(super) fn check(
@@ -47,12 +12,7 @@ pub(super) fn check(
     out: &mut Vec<String>,
 ) {
     let file = under(&c.dir, "Cargo.toml");
-    let read = |f: &str| {
-        ctx.read(f)
-            .and_then(|t| toml::from_str::<Table>(&t).ok())
-            .ok_or_else(|| format!("{f}: cannot be read"))
-    };
-    let (doc, root) = match (read(&file), read("Cargo.toml")) {
+    let (doc, root) = match (read(ctx, &file), read(ctx, "Cargo.toml")) {
         (Ok(d), Ok(r)) => (d, r),
         (Err(e), _) | (_, Err(e)) => return out.push(e),
     };
@@ -81,41 +41,13 @@ pub(super) fn check(
         say("a binary: a data crate is a library".into());
     }
 
-    let targets = doc.get("target").and_then(Value::as_table);
-    let targets = targets.into_iter().flatten().filter_map(|(cfg, t)| {
-        t.as_table()
-            .map(|t| (format!("target.{cfg}.").replace('\'', ""), t))
-    });
-    for (place, table) in std::iter::once((String::new(), &doc)).chain(targets) {
-        for key in TABLES {
-            let deps = table.get(key).and_then(Value::as_table);
-            for (name, dep) in deps.into_iter().flatten() {
-                if !is_judged(name, dep, &c.dir, &root, judged) {
-                    let package = dep.get("package").and_then(Value::as_str).unwrap_or(name);
-                    say(format!(
-                        "[{place}{key}] `{name}` (package `{package}`) is not a data crate of this workspace"
-                    ));
-                }
-            }
+    for d in dependencies(c, &doc, &root) {
+        let judged = matches!(&d.source, Source::Path(p) if judged.iter().any(|c| c.dir == *p));
+        if !judged {
+            say(format!(
+                "[{}] `{}` (package `{}`) is not a data crate of this workspace",
+                d.table, d.name, d.package
+            ));
         }
     }
-}
-
-/// Is dependency `name = dep` of the crate at `dir` a path to one of `judged`?
-fn is_judged(name: &str, dep: &Value, dir: &str, root: &Table, judged: &[&CrateInfo]) -> bool {
-    let inherited = dep.get("workspace").and_then(Value::as_bool) == Some(true);
-    let (dep, dir) = if inherited {
-        let shared = root
-            .get("workspace")
-            .and_then(|w| w.get("dependencies"))
-            .and_then(|d| d.get(name));
-        let Some(shared) = shared else { return false };
-        (shared, "")
-    } else {
-        (dep, dir)
-    };
-    dep.get("path")
-        .and_then(Value::as_str)
-        .and_then(|p| resolve(dir, p))
-        .is_some_and(|d| judged.iter().any(|c| c.dir == d))
 }

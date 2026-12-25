@@ -1,6 +1,6 @@
 //! What a data crate's source may hold.
 
-use super::manifest::under;
+use crate::manifest::under;
 use crate::workspace::{CrateInfo, WorkspaceCtx};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::{BTreeMap, BTreeSet};
