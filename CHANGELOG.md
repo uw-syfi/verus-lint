@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.104
+
+- New rule `one_impl_per_body`: no two impls of `trait_name` give `function` the same body. Comments and layout do not count and a parameter
+  counts by its place; `ignore` lists bodies that may repeat (`None`). It compares text and follows no call: another wording passes. When no
+  judged impl gives the function a body, that is a finding.
+
 ## 0.8.103
 
 - `crate_classes`: an entry of `tiers.exceptions` for an `external_body` function says `lines = N`, the code lines that are trusted there: the

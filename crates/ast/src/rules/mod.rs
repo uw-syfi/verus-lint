@@ -39,6 +39,7 @@ pub mod no_trivial_spec_body;
 pub mod no_unused_spec_param;
 pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
+pub mod one_impl_per_body;
 pub mod paired_cfg;
 pub mod pinned_uninterp_keys;
 pub mod plain_beside_trusted;
@@ -325,6 +326,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             ghost_cfg_allowlist::SUMMARY,
             ghost_cfg_allowlist::factory,
             ghost_cfg_allowlist::NAMES,
+        ),
+        (
+            one_impl_per_body::ID,
+            one_impl_per_body::SUMMARY,
+            one_impl_per_body::factory,
+            one_impl_per_body::NAMES,
         ),
         (
             paired_cfg::ID,
