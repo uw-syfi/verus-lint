@@ -286,7 +286,7 @@ impl Rule {
                     let text = n
                         .section
                         .as_deref()
-                        .map_or_else(|| f.text.to_string(), |s| sections(&f.text, s));
+                        .map_or_else(|| f.text.clone(), |s| sections(&f.text, s));
                     logical_lines(&text)
                         .into_iter()
                         .map(|(_, x)| x)
