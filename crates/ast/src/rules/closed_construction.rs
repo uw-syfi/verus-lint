@@ -713,6 +713,14 @@ mod tests {
                 "on its field `steps`",
             ),
             (
+                "fn f(c: &mut Plan) { let n; (n, c.steps) = g(); }",
+                "an assignment to its field `steps`",
+            ),
+            (
+                "fn f() { let mut c = wire::made(); [_, (c.steps[0].rank)] = [0, 1]; }",
+                "an assignment to its field `rank`",
+            ),
+            (
                 "fn f(c: &mut Plan) { let Plan { steps, .. } = c; steps.clear(); }",
                 "is taken apart",
             ),

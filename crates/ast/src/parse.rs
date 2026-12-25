@@ -1594,6 +1594,22 @@ fn field_use(
     })
 }
 
+/// The field uses of an assignment's left side: one place, or each place of a pattern (`(x.a, [y.b, ..]) = ..`).
+fn assigned(left: &verus_syn::Expr, in_verus: bool, ghost: bool) -> Vec<FieldUseInfo> {
+    let mut out = Vec::new();
+    let mut todo = vec![left];
+    while let Some(e) = todo.pop() {
+        match strip_parens(e) {
+            verus_syn::Expr::Tuple(t) => todo.extend(&t.elems),
+            verus_syn::Expr::Array(a) => todo.extend(&a.elems),
+            verus_syn::Expr::Call(c) => todo.extend(&c.args),
+            verus_syn::Expr::Struct(s) => todo.extend(s.fields.iter().map(|f| &f.expr)),
+            e => out.extend(field_use(e, FieldUse::Assign, in_verus, ghost)),
+        }
+    }
+    out
+}
+
 /// Compound assignment operators (`+=` and the rest).
 const fn is_compound_assign(op: &verus_syn::BinOp) -> bool {
     use verus_syn::BinOp as B;
@@ -1907,12 +1923,9 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
     }
 
     fn visit_expr_assign(&mut self, e: &'ast verus_syn::ExprAssign) {
-        self.out.fields.extend(field_use(
-            &e.left,
-            FieldUse::Assign,
-            self.in_verus,
-            self.ghost,
-        ));
+        self.out
+            .fields
+            .extend(assigned(&e.left, self.in_verus, self.ghost));
         visit::visit_expr_assign(self, e);
     }
 
@@ -3472,12 +3485,10 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_expr_assign(&mut self, e: &'ast verus_syn::ExprAssign) {
-        self.out.field_uses.extend(field_use(
-            &e.left,
-            FieldUse::Assign,
-            self.in_verus,
-            self.is_ghost(),
-        ));
+        let ghost = self.is_ghost();
+        self.out
+            .field_uses
+            .extend(assigned(&e.left, self.in_verus, ghost));
         visit::visit_expr_assign(self, e);
     }
 
