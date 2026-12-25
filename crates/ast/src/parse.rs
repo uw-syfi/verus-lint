@@ -1994,6 +1994,7 @@ struct MacroFacts {
     ctors: Vec<ConstructionInfo>,
     fields: Vec<FieldUseInfo>,
     unparsed: Vec<UnparsedMacroInfo>,
+    locals: Vec<LocalInfo>,
 }
 
 /// Visits a macro call's argument expressions ([`macro_facts`]).
@@ -2065,6 +2066,36 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
             .fields
             .extend(field_use(&e.receiver, how, self.in_verus, self.ghost));
         visit::visit_expr_method_call(self, e);
+    }
+
+    fn visit_local(&mut self, l: &'ast verus_syn::Local) {
+        let init = l.init.as_ref().map(|i| &*i.expr);
+        locals(&l.pat, init, &mut self.out.locals);
+        visit::visit_local(self, l);
+    }
+
+    fn visit_expr_let(&mut self, e: &'ast verus_syn::ExprLet) {
+        locals(&e.pat, Some(&e.expr), &mut self.out.locals);
+        visit::visit_expr_let(self, e);
+    }
+
+    fn visit_expr_for_loop(&mut self, e: &'ast verus_syn::ExprForLoop) {
+        locals(&e.pat, Some(&e.expr), &mut self.out.locals);
+        visit::visit_expr_for_loop(self, e);
+    }
+
+    fn visit_expr_match(&mut self, e: &'ast verus_syn::ExprMatch) {
+        for a in &e.arms {
+            locals(&a.pat, Some(&e.expr), &mut self.out.locals);
+        }
+        visit::visit_expr_match(self, e);
+    }
+
+    fn visit_expr_closure(&mut self, c: &'ast verus_syn::ExprClosure) {
+        for i in &c.inputs {
+            locals(&i.pat, None, &mut self.out.locals);
+        }
+        visit::visit_expr_closure(self, c);
     }
 
     fn visit_macro(&mut self, m: &'ast verus_syn::Macro) {
@@ -3307,6 +3338,7 @@ impl<'ast> Visit<'ast> for Collector {
 
     fn visit_expr_closure(&mut self, c: &'ast verus_syn::ExprClosure) {
         for i in &c.inputs {
+            locals(&i.pat, None, &mut self.out.locals);
             if let verus_syn::Pat::Type(t) = &i.pat {
                 self.out
                     .pattern_binds
@@ -3774,7 +3806,9 @@ impl<'ast> Visit<'ast> for Collector {
         self.closure_args(&e.method.to_string(), e.args.iter());
         for a in &e.args {
             if let verus_syn::Expr::Closure(c) = strip_parens(a) {
-                for i in &c.inputs {
+                let untyped =
+                    |i: &&verus_syn::ClosureArg| !matches!(i.pat, verus_syn::Pat::Type(_));
+                for i in c.inputs.iter().filter(untyped) {
                     self.out
                         .pattern_binds
                         .extend(pattern_bind(&i.pat, &e.receiver, self.in_verus));
@@ -3932,6 +3966,7 @@ impl<'ast> Visit<'ast> for Collector {
             self.out.constructions.extend(facts.ctors);
             self.out.field_uses.extend(facts.fields);
             self.out.unparsed_macros.extend(facts.unparsed);
+            self.out.locals.extend(facts.locals);
         }
         visit::visit_macro(self, m);
     }

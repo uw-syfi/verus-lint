@@ -46,6 +46,12 @@ cargo install verus-lint-ast --locked
 verus-lint-ast --config verus-lint.toml [--rule ID] [--changed FILE..]
 ```
 
+## Impls that Verus skips
+
+Verus skips an impl that no `verus!` surrounds in the text that wrote it, with no message, and checked code still relies on its trait's
+`ensures`. `verus-lint-impls` compares rustc's list of impls with Verus' own after a `cargo verus` run:
+[crates/impls/README.md](crates/impls/README.md).
+
 ## Documentation
 
 | Page | Contents |

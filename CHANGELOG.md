@@ -1,9 +1,15 @@
 # Changelog
 
-## 0.8.95
+## 0.8.96
 
 - `closed_construction`: a parameter or a local of another type is free only for a field that type has itself, so a wrapper with `DerefMut`
   to a listed type is not; what is reached from one written as `&T` is only read; and a method call it does not know "may" change the value.
+  A closure's parameter hides an outer name, in a macro's arguments too.
+
+## 0.8.95
+
+- `report_unused_allow` reads each file once. It asked for every line by its number, and each request read the file from its start: over a
+  workspace of 2,630 files that was 6 of the 9 CPU seconds of `planted_controls_reached`. No finding changes.
 
 ## 0.8.94
 

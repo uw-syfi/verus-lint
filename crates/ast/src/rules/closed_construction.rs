@@ -30,7 +30,7 @@
 //! Not seen: a value made by a function of a file this instance does not judge, or by a macro defined in one when the
 //! call names only fields; one made for a type that is inferred, or taken by `mem::take` or `unwrap_or_default` (no name
 //! is written: hold that the types have no `Default` and no parse); a positional field; a write through a `&mut` that a
-//! function returned; what an attribute macro
+//! function returned; a value inside another type's own field of a watched name; what an attribute macro
 //! writes, which is the point where the values come from one; an alias whose type is chosen by a parameter (`type G = Id<T>`).
 //!
 //! Parameters: `types` (required), `fields`, `read_methods` (added to the built-in read-only list), `reason`, `help`, and
@@ -819,6 +819,26 @@ mod tests {
                 "on its field `steps`",
             ),
             (
+                "fn f(x: &Step, q: &mut Step) { let mut g = |x: &mut Step| x.rank = 1; g(q); }",
+                "an assignment to its field `rank`",
+            ),
+            (
+                "fn f(x: &Step, q: &mut Step) { apply(|x| x.rank = 1, q); }",
+                "an assignment to its field `rank`",
+            ),
+            (
+                "fn f(x: &mut Need, q: &mut Step) { apply(|x| x.rank = 1, q); }",
+                "an assignment to its field `rank`",
+            ),
+            (
+                "fn f(x: &Step, q: &mut Step) { let v = vec![apply(|x| x.rank = 1, q)]; }",
+                "an assignment to its field `rank`",
+            ),
+            (
+                "fn f(x: &Step, q: &mut Step) { let v = vec![{ let x = q; x.rank = 1; }]; }",
+                "an assignment to its field `rank`",
+            ),
+            (
                 "fn f(n: &Step, q: &mut Step) { let n = q; n.rank = 1; }",
                 "an assignment to its field `rank`",
             ),
@@ -841,6 +861,7 @@ mod tests {
                    impl Mine { fn f(&mut self) { self.rank = 1; } }\n\
                    fn g(n: &mut Need) { n.rank = 1; }\n\
                    fn h(n: &mut wire::Need) { n.rank += 1; }\n\
+                   fn j(v: &mut Vec<Need>) { v.iter_mut().for_each(|n: &mut Need| n.rank = 1); }\n\
                    fn i() { let mut n = Need { rank: 1 }; n.rank = 2; let m: &mut Need = &mut n; m.rank = 3; }\n";
         assert_eq!(found(CFG, src), []);
         // Written at the `let`, a type silences the name of a field.
