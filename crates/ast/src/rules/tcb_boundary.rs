@@ -416,7 +416,7 @@ fn unsafe_trait_decl(toks: &[Tok], i: usize) -> Option<(String, bool)> {
         (i + 3..toks.len()).find(|&j| toks[j].kind == TokKind::Open && toks[j].text == "{")?;
     let end = group_end(toks, open);
     let clean = !toks[open..end].iter().any(|t| t.is_ident("unsafe"));
-    Some((name, clean))
+    Some((name.to_string(), clean))
 }
 
 /// For `unsafe` at `i` followed by `impl [<..>] Path for ..`: the trait's last path segment.

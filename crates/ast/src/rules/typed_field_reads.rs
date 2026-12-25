@@ -243,7 +243,7 @@ impl Rule {
                 }
                 if i >= 2
                     && let Some(ty) = self.receiver(body, i - 2, &env)
-                    && self.p.fields[&ty].contains(t.text.as_str())
+                    && self.p.fields[&ty].iter().any(|f| t.text == *f)
                 {
                     out.push((t.line, t.col, format!("{ty}.{}", t.text)));
                 }
