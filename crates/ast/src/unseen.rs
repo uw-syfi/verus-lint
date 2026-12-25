@@ -6,8 +6,9 @@
 //! Both exist for a `spec const` too. A rule that asks for one form alone is passed by the other, so every rule asks [`sites`].
 //!
 //! The attribute counts wherever it stands among the item's attributes, in each spelling: `#[verifier::external_body]`,
-//! `#[verifier(external_body)]`, `#[external_body]`, and inside a `#[cfg_attr(.., ..)]`, whatever its condition. The item is read from the
-//! tokens, so one in the body of a macro counts too. An exec or a proof function with `external_body` is another thing, a trusted one, and is not listed.
+//! `#[verifier(external_body)]`, `#[external_body]`, inside a `#[cfg_attr(.., ..)]`, whatever its condition, and as an inner attribute at
+//! the start of the body, `{ #![verifier::external_body] .. }`. The mode counts as a word (`spec fn`) and as an attribute
+//! (`#[verifier::spec] fn`, which needs no `verus!`). The item is read from the tokens, so one in the body of a macro counts too. An exec or a proof function with `external_body` is another thing, a trusted one, and is not listed.
 
 use crate::parse::{ParsedFile, Tok, TokKind};
 
@@ -115,20 +116,8 @@ fn site(toks: &[Tok], name: usize) -> Option<Site> {
             break;
         }
     }
-    if !spec {
-        return None;
-    }
-    let found = |form| {
-        Some(Site {
-            name,
-            form,
-            is_const,
-        })
-    };
-    if uninterp {
-        return found(Form::Uninterp);
-    }
     // The attributes before it, the nearest first.
+    let mut unread = false;
     while at > 0 && toks[at - 1].is_punct("]") {
         let Some(open) = opens(toks, at - 1) else {
             break;
@@ -136,12 +125,117 @@ fn site(toks: &[Tok], name: usize) -> Option<Site> {
         if open == 0 || !toks[open - 1].is_punct("#") {
             break;
         }
-        if toks[open..at].iter().any(|t| t.is_ident("external_body")) {
-            return found(Form::ExternalBody);
-        }
+        let attr = &toks[open..at];
+        unread |= attr.iter().any(|t| t.is_ident("external_body"));
+        spec |= says(attr, "spec");
+        uninterp |= says(attr, "uninterp");
         at = open - 1;
     }
-    None
+    let form = if !spec {
+        return None;
+    } else if uninterp {
+        Form::Uninterp
+    } else if unread || (!is_const && unread_inside(toks, name)) {
+        Form::ExternalBody
+    } else {
+        return None;
+    };
+    Some(Site {
+        name,
+        form,
+        is_const,
+    })
+}
+
+/// Whether the attribute `attr` gives its item the mode `word`: `#[verifier::spec]`, `#[verifier(spec)]`, `#[verus::internal(spec)]`. A function
+/// named by such a word, `when_used_as_spec(spec)`, is another thing.
+fn says(attr: &[Tok], word: &str) -> bool {
+    let of = |t: &Tok| t.is_ident("verifier") || t.is_ident("internal");
+    (2..attr.len()).any(|i| {
+        attr[i].is_ident(word)
+            && ((attr[i - 1].is_punct("(") && of(&attr[i - 2]))
+                || (i > 2
+                    && attr[i - 1].is_punct(":")
+                    && attr[i - 2].is_punct(":")
+                    && of(&attr[i - 3])))
+    })
+}
+
+/// The words that start the next item after a body.
+const NEXT: [&str; 21] = [
+    "pub",
+    "open",
+    "closed",
+    "uninterp",
+    "broadcast",
+    "spec",
+    "proof",
+    "exec",
+    "axiom",
+    "const",
+    "static",
+    "unsafe",
+    "extern",
+    "impl",
+    "trait",
+    "mod",
+    "struct",
+    "enum",
+    "use",
+    "type",
+    "global",
+];
+
+/// Whether the function named by `toks[name]` has `external_body` as an inner attribute, `{ #![verifier::external_body] .. }`.
+fn unread_inside(toks: &[Tok], name: usize) -> bool {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(name + 1) {
+        match t.kind {
+            TokKind::Open => {
+                if depth == 0 && t.is_punct("{") && inner(toks, i + 1) {
+                    return true;
+                }
+                depth += 1;
+            }
+            // Past the end of the impl, the trait or the macro that holds the item.
+            TokKind::Close if depth == 0 => return false,
+            TokKind::Close => depth -= 1,
+            _ if depth > 0 => {}
+            // The end of an item without a body.
+            _ if t.is_punct(";") || t.is_ident("fn") => return false,
+            _ => {
+                let next = t.is_punct("#") || NEXT.iter().any(|w| t.is_ident(w));
+                if next && toks[i - 1].is_punct("}") {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether one of the inner attributes that start at `toks[at]` is `external_body`.
+fn inner(toks: &[Tok], mut at: usize) -> bool {
+    let is = |i: usize, s: &str| toks.get(i).is_some_and(|t| t.is_punct(s));
+    while is(at, "#") && is(at + 1, "!") && is(at + 2, "[") {
+        let (start, mut depth) = (at + 2, 0usize);
+        for (i, t) in toks.iter().enumerate().skip(start) {
+            match t.kind {
+                TokKind::Open => depth += 1,
+                TokKind::Close => depth -= 1,
+                _ if t.is_ident("external_body") => return true,
+                _ => {}
+            }
+            if depth == 0 {
+                at = i + 1;
+                break;
+            }
+        }
+        if at < start {
+            return false;
+        }
+    }
+    false
 }
 
 /// **Every item of `f` that is only a name**, in the file's order.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.102
+
+- A specification that is only a name is seen in two more spellings, by the same three rules: `external_body` as an inner attribute at the start of
+  the body, `{ #![verifier::external_body] .. }`, and the mode as an attribute, `#[verifier::spec] #[verifier::external_body] fn`, which stands
+  outside `verus!` too.
+
 ## 0.8.101
 
 - A `spec fn` with `external_body` is only a name, as an `uninterp` one is, and three rules saw the word alone. `named_items` and

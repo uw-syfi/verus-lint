@@ -432,6 +432,14 @@ mod tests {
             "impl A { #[verifier::external_body] pub closed spec fn f(&self) -> int { arbitrary() } }",
             "trait B { #[verifier::external_body] spec fn f(&self) -> int { arbitrary() } }",
             "#[verifier::external_body] pub spec const F: int = arbitrary();",
+            "spec fn f() -> int { #![verifier::external_body] arbitrary() }",
+            "pub closed spec fn f() -> int { #![verifier::opaque] #![verifier(external_body)] arbitrary() }",
+            "spec fn f(x: int) -> int recommends ({ x > 0 }) { #![verifier::external_body] arbitrary() }",
+            "impl A { spec fn f(&self) -> int { #![verifier::external_body] arbitrary() } }",
+            "spec fn f() -> int recommends forall|x: int| #[trigger] p(x) { #![verifier::external_body] arbitrary() }",
+            "#[verifier::spec] #[verifier::external_body] pub fn f() -> int { arbitrary() }",
+            "#[verifier::external_body] #[verifier(spec)] pub fn f() -> int { arbitrary() }",
+            "#[verus::internal(spec)] pub fn f() -> int { #![verifier::external_body] arbitrary() }",
         ];
         for src in refused {
             let got = unseen(&format!("verus! {{\n{src}\n}}\n"), "");
@@ -464,6 +472,12 @@ mod tests {
             "// #[verifier::external_body]\nspec fn f() -> int { 0 }",
             "/// #[verifier::external_body]\nspec fn f() -> int { 0 }",
             "#[doc = \"external_body\"] spec fn f() -> int { 0 }",
+            "#[verifier::when_used_as_spec(spec)] #[verifier::external_body] pub fn f() -> u8 { 0 }",
+            "fn f() -> u8 { #![verifier::external_body] 0 }",
+            "spec fn f() -> int { 0 } fn g() -> u8 { #![verifier::external_body] 0 }",
+            "spec fn f() -> int { 0 } impl A { fn g() -> u8 { #![verifier::external_body] 0 } }",
+            "trait B { spec fn f(&self) -> int; fn g() -> u8 { #![verifier::external_body] 0 } }",
+            "spec fn f() -> bool { forall|x: int| #![trigger external_body(x)] external_body(x) }",
         ] {
             assert_eq!(unseen(&format!("verus! {{\n{src}\n}}\n"), ""), [], "{src}");
         }
