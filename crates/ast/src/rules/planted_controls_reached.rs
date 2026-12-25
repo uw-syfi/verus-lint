@@ -2552,6 +2552,68 @@ impl<'g, 'a> Reach<'g, 'a> {
     }
 }
 
+/// The plain code that the function `item` (`f` or `Type::f`) of `file` runs in its own crate: itself, and each function outside `verus!`
+/// that it reaches through such functions, by name, with its code lines outside tests; a line of two functions counts for the first. `None`
+/// when `file` has no such function.
+///
+/// The walk ends at a function that Verus checks and at another crate. A mention is settled as the rule settles it (module docs), so
+/// `.f` reaches every method `f` of the crate: that can count too much. Not seen: a constant, a macro's body, and code that runs unnamed
+/// (`==` on a type, a `drop`).
+pub(super) fn plain_code(
+    ctx: &WorkspaceCtx<'_>,
+    file: &str,
+    item: &str,
+) -> Option<Vec<(String, usize)>> {
+    let home = ctx.ws.files.iter().find(|f| f.path == file)?.crate_index;
+    let rule = Rule {
+        p: params(ID, &toml::Table::new()).ok()?,
+        test_callers: GlobSet::empty(),
+        mode: Mode::Planted,
+        witness_files: Vec::new(),
+    };
+    let pre = rule.prepass(ctx);
+    let files = ctx.ws.files.iter().filter(|f| f.crate_index == home);
+    let graph = files
+        .map(|f| {
+            let fc = FileCtx {
+                krate: ctx.crate_of(f).map(|c| c.name.as_str()),
+                pre: &pre,
+                test_features: &ctx.ws.test_features,
+            };
+            rule.gather(f, &fc)
+        })
+        .fold(Graph::default(), Graph::merge);
+    let nodes = &graph.nodes;
+    let start = |n: &Node<'_>| n.file.path == file && n.named_by_site(item);
+    let start = nodes.iter().position(|n| n.runs() && start(n))?;
+    let mut reach = Reach::new(&graph, Vec::new());
+    let (mut found, mut k) = (vec![start], 0);
+    while let Some(&n) = found.get(k) {
+        for &m in &nodes[n].mentions {
+            for to in reach.resolve(m).to_vec() {
+                if !nodes[to].info.in_verus && !found.contains(&to) {
+                    found.push(to);
+                }
+            }
+        }
+        k += 1;
+    }
+    // The mentions stand in a set: by place, so that two runs say the same.
+    found[1..].sort_by_key(|&n| (&nodes[n].file.path, nodes[n].info.line));
+    let mut counted = HashSet::new();
+    let lines = |n: usize| {
+        let (f, g) = (nodes[n].file, nodes[n].info);
+        let code = super::tcb_boundary::code_lines(&f.source);
+        let own = (g.line..=g.end_line).filter(|&l| {
+            code.get(l as usize - 1) == Some(&true)
+                && !f.is_test_line(l)
+                && counted.insert((&f.path, l))
+        });
+        (nodes[n].qualified(), own.count())
+    };
+    Some(found.into_iter().map(lines).collect())
+}
+
 impl Rule {
     /// The workspace facts each file's pass reads.
     fn prepass<'a>(&self, ctx: &WorkspaceCtx<'a>) -> Pre<'a> {

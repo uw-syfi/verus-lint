@@ -133,7 +133,7 @@ enum LocCount {
 /// Per line of `src`: holds something besides whitespace and comments. Line and block comments
 /// (nested, as in Rust) are skipped; string, raw string and char literals are code, so a `//`
 /// inside one does not start a comment.
-fn code_lines(src: &str) -> Vec<bool> {
+pub(super) fn code_lines(src: &str) -> Vec<bool> {
     let b = src.as_bytes();
     let mut lines = vec![false];
     let mut i = 0;

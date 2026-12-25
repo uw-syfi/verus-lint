@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.101
+
+- `crate_classes`: an entry of `tiers.exceptions` for an `external_body` function says `lines = N`, the code lines that are trusted there: the
+  function, and each function of its crate outside `verus!` that it reaches through such functions, comments and tests left out. More is a
+  finding, and so is fewer, until the number is lowered, or no number. The finding names each function with its lines. An entry of another
+  kind with `lines` is a config error. The walk is `planted_controls_reached`'s: a method is found by its name, and a constant, a macro's body
+  and code that runs unnamed are not counted.
+
 ## 0.8.100
 
 - `closed_surface`: `use std::str;` or `use core::u64;` takes nothing from the plain type of that name, `str` written alone; in a path the name is
