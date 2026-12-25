@@ -58,11 +58,15 @@
 //! judged as an impl of the original (`Port`); a rename of a path outside the workspace (`core::`,
 //! `std::`, `alloc::`) names no workspace trait.
 //!
-//! An impl written in a `macro_rules!` body (`impl Trait for $t`) of a judged trait is code Verus
-//! checks only where the macro expands inside `verus!` in a verified crate: it is refused when any
-//! use of the macro (`name!`, in any file of the workspace) is outside `verus!` or in a crate
-//! without `verify = true`. A trait written as a macro variable (`impl $tr for ..`) counts as a
-//! judged trait.
+//! An impl of a judged trait written in a `macro_rules!` body (`impl Trait for $t`) is judged by the
+//! text Verus sees, not by the place of the call. `verus!` hands a macro call inside it on
+//! unexpanded, so Verus skips an impl that `m!` writes there without a `verus!` of its own: with an
+//! `ensures` that is false, `verus! { m!(S); }` verifies with 0 errors. An impl inside a `verus!` of
+//! the macro's own body is checked wherever a verified crate calls the macro, and the same false
+//! `ensures` is an error. So such an impl must stand inside `verus!` in the macro's body, and every
+//! call (`name!`, in any file of the workspace, also through another macro) must be in a crate with
+//! `verify = true`. A call in test code does not count, as an impl by hand there does not. A trait
+//! written as a macro variable (`impl $tr for ..`) counts as a judged trait.
 //!
 //! With `verus_traits`, the forms that would let an impl name a judged trait by another name are
 //! refused rather than resolved: a renaming import of a trait declared inside `verus!`, or of
@@ -632,12 +636,76 @@ fn impls_in(toks: &[Tok], from: usize, to: usize) -> Vec<(usize, String)> {
     out
 }
 
-/// One use of a macro: its crate, inside `verus!`, its file and line.
-type MacroUse<'a> = (Option<usize>, bool, &'a str, u32);
+/// One call of a macro outside test code.
+#[derive(Clone, Copy)]
+struct MacroUse<'a> {
+    /// The crate of the call.
+    krate: Option<usize>,
+    path: &'a str,
+    line: u32,
+    /// The macro whose body holds the call.
+    within: Option<&'a str>,
+}
 
-/// An impl of an indexed trait written in a `macro_rules!` body is code Verus checks only where the
-/// macro expands inside `verus!` in a verified crate: refuse it when some use of the macro is
-/// elsewhere (a `$var` trait counts as any indexed trait).
+/// The `macro_rules!` items of a file: the name, and the first group's tokens (the body of
+/// `name { .. }`).
+fn macro_bodies(toks: &[Tok]) -> Vec<(&str, usize, usize)> {
+    (0..toks.len().saturating_sub(3))
+        .filter(|&i| toks[i].is_ident("macro_rules") && toks[i + 1].text == "!")
+        .filter_map(|i| {
+            let open = (i + 3..toks.len()).find(|&j| toks[j].kind == TokKind::Open)?;
+            Some((toks[i + 2].text.as_str(), open, group_end(toks, open)))
+        })
+        .collect()
+}
+
+/// Every call of each macro name outside test code.
+fn macro_uses<'a>(ctx: &WorkspaceCtx<'a>) -> BTreeMap<&'a str, Vec<MacroUse<'a>>> {
+    let test_modules = ctx.ws.cfg_test_module_files();
+    let mut uses: BTreeMap<&str, Vec<MacroUse<'_>>> = BTreeMap::new();
+    for f in &ctx.ws.files {
+        if f.is_test_file || test_modules.contains(f.path.as_str()) {
+            continue;
+        }
+        let bodies = macro_bodies(&f.tokens);
+        for (i, pair) in f.tokens.windows(2).enumerate() {
+            let t = &pair[0];
+            if t.kind != TokKind::Ident || pair[1].text != "!" || f.is_test_line(t.line) {
+                continue;
+            }
+            uses.entry(&t.text).or_default().push(MacroUse {
+                krate: f.crate_index,
+                path: &f.path,
+                line: t.line,
+                within: bodies
+                    .iter()
+                    .find(|&&(_, a, b)| a < i && i < b)
+                    .map(|&(n, _, _)| n),
+            });
+        }
+    }
+    uses
+}
+
+/// Every call that expands the macro `name`: its own, and those of each macro whose body calls it.
+fn expansions<'a>(uses: &BTreeMap<&'a str, Vec<MacroUse<'a>>>, name: &'a str) -> Vec<MacroUse<'a>> {
+    let (mut out, mut seen, mut todo) = (Vec::new(), BTreeSet::from([name]), vec![name]);
+    while let Some(n) = todo.pop() {
+        for u in uses.get(n).into_iter().flatten() {
+            out.push(*u);
+            if let Some(w) = u.within
+                && seen.insert(w)
+            {
+                todo.push(w);
+            }
+        }
+    }
+    out
+}
+
+/// An impl of an indexed trait written in a `macro_rules!` body is code Verus checks only inside a
+/// `verus!` of that body, in a verified crate: refuse it when a call outside test code expands it
+/// otherwise (a `$var` trait counts as any indexed trait).
 fn macro_impls(
     ctx: &WorkspaceCtx<'_>,
     index: &BTreeMap<&str, Vec<Indexed<'_>>>,
@@ -645,36 +713,12 @@ fn macro_impls(
     reach: &[BTreeSet<usize>],
     out: &mut Vec<Diagnostic>,
 ) {
-    // Every use of each macro name: (crate, inside verus!).
-    let mut uses: BTreeMap<&str, Vec<MacroUse<'_>>> = BTreeMap::new();
-    for f in &ctx.ws.files {
-        let spans = verus_spans(&f.tokens);
-        for i in 1..f.tokens.len().saturating_sub(1) {
-            let (t, bang) = (&f.tokens[i], &f.tokens[i + 1]);
-            if t.kind == TokKind::Ident
-                && bang.text == "!"
-                && !f.tokens[i - 1].is_ident("macro_rules")
-                && !(i >= 2 && f.tokens[i - 2].is_ident("macro_rules"))
-            {
-                let inside = spans.iter().any(|&(a, b)| a < i && i < b);
-                uses.entry(&t.text)
-                    .or_default()
-                    .push((f.crate_index, inside, &f.path, t.line));
-            }
-        }
-    }
+    let uses = macro_uses(ctx);
     for f in ctx.files() {
         let Some(ci) = f.crate_index else { continue };
         let toks = &f.tokens;
-        for i in 0..toks.len().saturating_sub(3) {
-            if !(toks[i].is_ident("macro_rules") && toks[i + 1].text == "!") {
-                continue;
-            }
-            let name = &toks[i + 2].text;
-            let Some(open) = (i + 3..toks.len()).find(|&j| toks[j].kind == TokKind::Open) else {
-                continue;
-            };
-            let close = group_end(toks, open);
+        let spans = verus_spans(toks);
+        for (name, open, close) in macro_bodies(toks) {
             // A renaming import a macro writes is not seen as one (`use $p as X;`): in a crate that reaches a
             // trait declared inside `verus!`, a `use .. as Name` in a macro body is refused.
             let reaches_judged = index
@@ -718,13 +762,27 @@ fn macro_impls(
                 if !judged {
                     continue;
                 }
-                let bad = uses
-                    .get(name.as_str())
+                let own = spans
+                    .iter()
+                    .any(|&(a, b)| open < a && b < close && a < at && at < b);
+                let bad = expansions(&uses, name)
                     .into_iter()
-                    .flatten()
-                    .find(|(c, inside, _, _)| !*inside || !c.is_some_and(|c| verified[c]));
-                if let Some((_, _, path, line)) = bad {
+                    .find(|u| !own || !u.krate.is_some_and(|c| verified[c]));
+                if let Some(u) = bad {
                     let t = &toks[at];
+                    let (why, help) = if own {
+                        (
+                            "a crate without `verify = true`, which Verus does not compile",
+                            "use the macro only in a verified crate, or write the impl there by hand",
+                        )
+                    } else {
+                        (
+                            "but its body has no `verus!` around the impl: Verus skips it, also when the call \
+                             is inside `verus!`",
+                            "put the impl inside `verus!` in the macro's own body, or write it by hand",
+                        )
+                    };
+                    let place = if own { "in " } else { "" };
                     out.push(
                         Diagnostic::at(
                             &f.path,
@@ -732,11 +790,11 @@ fn macro_impls(
                             t.col,
                             format!(
                                 "macro `{name}!` writes an impl of `{tr}`, a trait verified code relies on, and \
-                                 is used at {path}:{line} where Verus does not check it (outside `verus!` or in \
-                                 a crate without `verify = true`)"
+                                 is used at {}:{}, {place}{why}",
+                                u.path, u.line
                             ),
                         )
-                        .help("use the macro only inside `verus!` in a verified crate, or write the impl there by hand"),
+                        .help(help),
                     );
                 }
             }
@@ -1077,32 +1135,63 @@ mod tests {
         assert_eq!(got, [3, 8, 11, 13, 16]);
     }
 
-    /// A `macro_rules!` body that writes an impl of a judged trait: refused when the macro is used
-    /// outside `verus!`, accepted when every use is inside `verus!` in a verified crate.
+    /// A `macro_rules!` body that writes an impl of a judged trait is judged by the text Verus sees:
+    /// the impl inside `verus!` in the body, and each call in a verified crate.
     #[test]
-    fn macro_rules_impls_follow_their_uses() {
-        let v = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n[dependencies]\nt = { path = \"../t\" }\n";
-        let def = "macro_rules! plain_for {\n    ($x:ident) => {\n        impl t::Plain for $x {\n            fn run(&self) {}\n        }\n    };\n}\n";
-        let outside = format!("{def}struct A;\nplain_for!(A);\n");
-        let inside = format!("{def}verus! {{\nstruct A;\nplain_for!(A);\n}}\n");
-        let run = |src: &str| -> Vec<u32> {
-            check_snippet(
-                "ghost_trait_impl",
-                "verus_traits = true",
-                &[
-                    TRAIT_CRATE,
-                    TRAIT_SRC,
-                    ("v/Cargo.toml", v),
-                    ("v/src/lib.rs", src),
-                ],
-            )
-            .unwrap()
-            .iter()
-            .map(|d| d.line)
-            .collect()
+    fn macro_rules_impls_are_judged_by_their_own_text() {
+        const V: &str = "[package]\nname = \"v\"\n[package.metadata.verus]\nverify = true\n[dependencies]\nt = { path = \"../t\" }\n";
+        const U: &str = "[package]\nname = \"u\"\n[dependencies]\nt = { path = \"../t\" }\nv = { path = \"../v\" }\n";
+        // The impl is on line 3 of each body.
+        let plain = "macro_rules! m {\n    ($x:ident) => {\n        impl t::Plain for $x {\n            fn run(&self) {}\n        }\n    };\n}\n";
+        let own = "macro_rules! m {\n    ($x:ident) => { $crate::verus! {\n        impl t::Plain for $x {\n            fn run(&self) {}\n        }\n    } };\n}\n";
+        let run = |v: &str, more: &[(&str, &str)]| -> Vec<(String, u32)> {
+            let mut files = vec![
+                TRAIT_CRATE,
+                TRAIT_SRC,
+                ("v/Cargo.toml", V),
+                ("v/src/lib.rs", v),
+                ("u/Cargo.toml", U),
+            ];
+            files.extend_from_slice(more);
+            check_snippet("ghost_trait_impl", "verus_traits = true", &files)
+                .unwrap()
+                .iter()
+                .map(|d| (d.file.clone().unwrap(), d.line))
+                .collect()
         };
-        assert_eq!(run(&outside), [3], "the impl line in the macro body");
-        assert_eq!(run(&inside), Vec::<u32>::new());
+        let at_impl = [("v/src/lib.rs".to_string(), 3)];
+        let (outside, inside) = ("struct A;\nm!(A);\n", "verus! {\nstruct A;\nm!(A);\n}\n");
+        // Without a `verus!` of its own Verus skips the impl, wherever the call stands.
+        assert_eq!(run(&format!("{plain}{outside}"), &[]), at_impl);
+        assert_eq!(run(&format!("{plain}{inside}"), &[]), at_impl);
+        // With it Verus checks the impl, wherever the call stands in a verified crate.
+        assert_eq!(run(&format!("{own}{outside}"), &[]), []);
+        assert_eq!(run(&format!("{own}{inside}"), &[]), []);
+        // A `verus!` beside the impl is none around it.
+        let beside = "macro_rules! m {\n    ($x:ident) => { $crate::verus! {}\n        impl t::Plain for $x { fn run(&self) {} }\n    };\n}\n";
+        assert_eq!(run(&format!("{beside}{outside}"), &[]), at_impl);
+        // A crate that Verus does not compile, called there directly or through another macro.
+        let shipped = [("u/src/lib.rs", "struct B;\nv::m!(B);\n")];
+        assert_eq!(run(own, &shipped), at_impl);
+        let through =
+            format!("{own}macro_rules! wrap {{\n    ($x:ident) => {{ $crate::m!($x); }};\n}}\n");
+        assert_eq!(
+            run(&through, &[("u/src/lib.rs", "struct B;\nv::wrap!(B);\n")]),
+            at_impl
+        );
+        assert_eq!(run(&through, &[]), []);
+        // Test code is out of scope, as it is for an impl by hand: both forms, a test file and a test module.
+        let test_file = [("u/tests/a.rs", "struct B;\nv::m!(B);\n")];
+        let test_mod = [(
+            "u/src/lib.rs",
+            "#[cfg(test)]\nmod tests {\n    struct B;\n    v::m!(B);\n}\n",
+        )];
+        for body in [plain, own] {
+            assert_eq!(run(body, &test_file), []);
+            assert_eq!(run(body, &test_mod), []);
+        }
+        // A macro that nobody calls writes no impl.
+        assert_eq!(run(plain, &[]), []);
     }
 
     /// `verus_traits` refuses a rename of a judged trait (any module, `pub use` too) and a second

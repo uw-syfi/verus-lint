@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.94
+
+- `ghost_trait_impl` judges an impl that a `macro_rules!` body writes by the text Verus sees, not by the place of the call. The impl must stand
+  inside a `verus!` of the macro's own body, and every call, also through another macro, must be in a verified crate. Before, a call inside
+  `verus!` was enough. `verus!` hands such a call on unexpanded, so Verus skipped the impl: one that breaks its trait's `ensures` verified with
+  0 errors. And a macro with its own `verus!` was refused when the call stood outside one, though Verus checks its impl there. A call in test code
+  does not count, as an impl by hand there does not.
+
 ## 0.8.92
 
 - `crate_classes`: a `tiers` table says which crate may use which, by its normal and build dependencies (renamed,
