@@ -464,7 +464,7 @@ fn a_verified_crate_holds_no_trusted_item() {
 #[test]
 fn an_exception_covers_one_breach_and_no_more() {
     let edge = "{ crate = \"core\", uses = \"tcb/key\", until = \"T1\" }";
-    let item = "{ item = \"engine/src/files.rs::read\", has = \"external_body\", until = \"T2\" }";
+    let item = "{ item = \"engine/src/files.rs::read\", has = \"external_body\", lines = 1, until = \"T2\" }";
     let with = |list: &str| TIERS.replace("exceptions = []", &format!("exceptions = [{list}]"));
     let key = "key.workspace = true\n";
     let read = "verus! { #[verifier::external_body] fn read() {} }\n";
@@ -543,6 +543,8 @@ fn an_exception_says_what_and_until_when() {
         "{ item = \"core/src/lib.rs::f\", until = \"T1\" }",
         "{ crate = \"core\", uses = \"tcb/key\" }",
         "{ crate = \"core\", uses = \"tcb/key\", until = \" \" }",
+        "{ crate = \"core\", uses = \"tcb/key\", lines = 1, until = \"T1\" }",
+        "{ item = \"core/src/lib.rs::f\", has = \"unsafe\", lines = 1, until = \"T1\" }",
     ] {
         assert!(
             check_snippet("crate_classes", &with(e), &GOOD).is_err(),
@@ -665,5 +667,87 @@ fn a_crate_with_no_single_class_is_used_by_none() {
     assert!(
         found[0].contains("uses `server`, a crate with no single class"),
         "{found:#?}"
+    );
+}
+
+/// An excepted `external_body` function, and what it runs in its crate: `Copy::of`, `key` and `word`, 10 lines with its own 3.
+const STORE: &str = "use crate::words::word;
+verus! {
+#[verifier::external_body]
+fn read(x: u8) -> u8 {
+    key(x) + checked(x)
+}
+fn checked(x: u8) -> u8 { behind(x) }
+}
+/// Copies.
+fn key(x: u8) -> u8 {
+    // The copy.
+    Copy::of(x)
+
+}
+struct Copy;
+impl Copy {
+    fn of(x: u8) -> u8 { word(x) }
+}
+fn behind(x: u8) -> u8 { x }
+fn unused() {}
+#[cfg(test)]
+mod tests { fn word() {} fn t() { super::key(1); } }
+";
+
+#[test]
+fn an_excepted_body_is_as_long_as_its_entry_says() {
+    let with = |lines: &str| {
+        let e = format!(
+            "{{ item = \"engine/src/store.rs::read\", has = \"external_body\", {lines}until = \"T\" }}"
+        );
+        TIERS.replace("exceptions = []", &format!("exceptions = [{e}]"))
+    };
+    let of = |store: &str, words: &str| {
+        let mut files = tree(&[]);
+        files.push(("engine/src/store.rs".into(), store.into()));
+        files.push(("engine/src/words.rs".into(), words.into()));
+        // Another crate's function of the name is not this one's.
+        files.push((
+            "core/src/words.rs".into(),
+            "pub fn word(x: u8) -> u8 {\n    x\n}\n".into(),
+        ));
+        files
+    };
+    let words = "pub fn word(x: u8) -> u8 {\n    x\n}\n";
+    let files = of(STORE, words);
+    assert_eq!(judge(&with("lines = 10, "), &files), Vec::<String>::new());
+    let each = "10 code lines are trusted there: read 3, key 3, Copy::of 1, word 3";
+    // No number, one too many: write the lower one down. One too few: the code grew.
+    one(&judge(&with(""), &files), &["has no `lines`", each]);
+    one(
+        &judge(&with("lines = 11, "), &files),
+        &["has `lines = 11`", each],
+    );
+    one(
+        &judge(&with("lines = 9, "), &files),
+        &["has `lines = 9`", each],
+    );
+    // One plain line more in a function that it reaches, in its file or another; a comment and a blank line are none.
+    let more = STORE.replace("    // The copy.", "    let x = x;");
+    one(
+        &judge(&with("lines = 10, "), &of(&more, words)),
+        &["engine/src/store.rs::read", "11 code lines", "key 4"],
+    );
+    let more = words.replace("    x", "    let x = x;\n    x");
+    one(
+        &judge(&with("lines = 10, "), &of(STORE, &more)),
+        &["word 4"],
+    );
+    let less = STORE.replace("Copy::of(x)", "x");
+    one(
+        &judge(&with("lines = 10, "), &of(&less, words)),
+        &["6 code lines"],
+    );
+    let same = STORE.replace("    // The copy.", "    // One.\n\n    /* two\n    */");
+    let same = same.replace("fn unused() {}", "fn unused() {\n    word(2);\n}");
+    assert_eq!(
+        judge(&with("lines = 10, "), &of(&same, words)),
+        Vec::<String>::new()
     );
 }

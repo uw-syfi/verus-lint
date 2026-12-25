@@ -36,6 +36,10 @@
 //! * `exceptions`: what breaks the rule today, each with the task that removes it in `until`: an edge
 //!   (`crate`, `uses`), or an item (`item = "<file>::<item>"`, `has`). One entry covers one breach.
 //!
+//! An excepted `external_body` function calls plain Rust that nothing checks. `lines` holds that down: the code lines of the function and of
+//! each function of its crate outside `verus!` that it reaches through such functions (tests, comments and blank lines are none). More than
+//! `lines` is a finding, and so is fewer, until the entry has the smaller number, or an entry without it.
+//!
 //! A verified or an assembly crate also holds no `external_body` and no `unsafe`, tests included. Every entry names one
 //! crate, package or item, never a glob, and an entry that decides nothing is a finding, so the exceptions only shrink.
 //!
@@ -59,7 +63,7 @@
 //! outside = { "tcb/codec" = ["serde"] }
 //! exceptions = [
 //!   { crate = "engine", uses = "tcb/records", until = "TASK-1" },
-//!   { item = "engine/src/files.rs::Store::read", has = "external_body", until = "TASK-2" },
+//!   { item = "engine/src/files.rs::Store::read", has = "external_body", lines = 41, until = "TASK-2" },
 //! ]
 //! ```
 

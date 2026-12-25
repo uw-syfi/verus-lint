@@ -6,6 +6,7 @@ use crate::modules::Place;
 use crate::parse::FnMode;
 use crate::pattern::Pattern;
 use crate::rules::data_only_crates;
+use crate::rules::planted_controls_reached::plain_code;
 use crate::rules::tcb_boundary::owner;
 use crate::workspace::{CrateInfo, WorkspaceCtx};
 use anyhow::{Result, bail};
@@ -44,6 +45,8 @@ struct Exception {
     uses: Option<String>,
     item: Option<String>,
     has: Option<String>,
+    /// The code lines that an excepted `external_body` function is trusted with ([`plain_code`]): this many, neither more nor fewer.
+    lines: Option<usize>,
     until: String,
 }
 
@@ -71,6 +74,12 @@ impl Exception {
             (None, None, Some(i), Some(w)) => Breach::Item(i.clone(), w.clone()),
             _ => bail!("an exception holds `crate` and `uses`, or `item` and `has`: {self:?}"),
         };
+        if self.lines.is_some() && !matches!(&what, Breach::Item(_, w) if w == TRUSTED_WORDS[0]) {
+            bail!(
+                "exception {}: `lines` counts the code of an `external_body` function",
+                what.name()
+            );
+        }
         if self.until.trim().is_empty() {
             bail!(
                 "exception {}: `until` names no task that removes it",
@@ -164,6 +173,9 @@ const EDGE_HELP: &str = "a verified crate uses verified, ground and data crates 
 const ITEM_HELP: &str =
     "a verified crate holds no trusted item: prove it, or move it into a trusted crate";
 const STALE_HELP: &str = "delete the entry, or correct it";
+const MORE_HELP: &str = "nothing checks this code, so it only shrinks until the task that removes it: move what is new behind a check, or take \
+    as much out";
+const LOWER_HELP: &str = "write this number into the entry's `lines`: it only falls";
 
 impl Tiers {
     /// Refuse a config whose exceptions say nothing definite.
@@ -474,12 +486,41 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// The plain code behind the excepted `external_body` function `item` is as long as its entry `e` says: more lets what nobody checks grow,
+    /// and fewer would let it grow back. An item that is no function has none.
+    fn lines(&mut self, e: &Exception, item: &str) {
+        let place = item.split_once(".rs::");
+        let code = place.and_then(|(f, i)| plain_code(self.ctx, &format!("{f}.rs"), i));
+        let code = code.unwrap_or_default();
+        let n: usize = code.iter().map(|(_, n)| n).sum();
+        if e.lines.unwrap_or(0) == n {
+            return;
+        }
+        let said = e
+            .lines
+            .map_or_else(|| "no `lines`".into(), |l| format!("`lines = {l}`"));
+        let each: Vec<String> = code.iter().map(|(f, n)| format!("{f} {n}")).collect();
+        let more = e.lines.is_some_and(|l| l < n);
+        self.other.push((
+            format!(
+                "exception `{item}` has {said}, and {n} code lines are trusted there: {}",
+                each.join(", ")
+            ),
+            if more { MORE_HELP } else { LOWER_HELP },
+        ));
+    }
+
     /// Take out each breach that an entry of `exceptions` names (one entry, one breach) and report the entries left over.
     fn exceptions(&mut self) {
         for e in &self.t.exceptions {
             let Ok(b) = e.breach() else { continue }; // validate refused it
             if let Some(i) = self.breaches.iter().position(|(x, _)| *x == b) {
                 self.breaches.remove(i);
+                if let Breach::Item(i, w) = &b
+                    && w == TRUSTED_WORDS[0]
+                {
+                    self.lines(e, i);
+                }
                 continue;
             }
             let (Breach::Edge(x, y) | Breach::Item(x, y)) = &b;
