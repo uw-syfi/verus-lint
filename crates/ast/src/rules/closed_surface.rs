@@ -904,12 +904,18 @@ mod tests {
             (NAMED.replace("shared.rs", "none.rs"), SHARED),
             (NAMED.replace("shared.rs", "test.rs"), SHARED),
             (NAMED.to_string(), "mod deep;"),
-            (format!("#[cfg(test)]\n{NAMED}"), SHARED),
         ] {
             let got = beside(&format!("{lib}{own}"), shared);
             let hits = got.iter().filter(|m| m.contains("t/src/lib.rs: `#[path]`"));
             assert_eq!(hits.count(), 1, "{lib}: {got:#?}");
         }
+        // Named under `cfg(test)`, the file counts as test code for its own crate too, which then says so.
+        let got = beside(&format!("#[cfg(test)]\n{NAMED}{own}"), SHARED);
+        assert!(
+            got.len() == 1
+                && got[0].contains("s/src/lib.rs: `mod shared`: its file counts as test code"),
+            "{got:#?}"
+        );
     }
 
     #[test]
