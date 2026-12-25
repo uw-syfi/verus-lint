@@ -129,6 +129,11 @@ struct Index<'a> {
     holders: BTreeSet<&'a str>,
 }
 
+/// `name` as it is without `r#`, which any name may be written with.
+fn plain(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 /// Starts with an uppercase letter: how a type or a variant is spelled.
 fn capital(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_uppercase())
@@ -168,6 +173,7 @@ impl<'a> FileCtx<'a, '_> {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut todo = vec![name];
         while let Some(n) = todo.pop() {
+            let n = plain(n);
             if let Some(t) = self.types.get(n) {
                 return Some(t);
             }
@@ -207,7 +213,7 @@ impl<'a> FileCtx<'a, '_> {
             let Some(t) = segs.next().and_then(|s| self.of(s, func)) else {
                 continue;
             };
-            if capital(last) {
+            if capital(plain(last)) {
                 out.push((line, col, t, format!("is built (`{last}`)")));
             } else if !self.read_methods.iter().any(|m| m == last) {
                 out.push((line, col, t, format!("is made by its function `{last}`")));
@@ -311,7 +317,7 @@ impl<'a> FileCtx<'a, '_> {
             if self.elsewhere(u, self.func((u.line, u.col))) {
                 continue;
             }
-            if let Some(field) = u.fields.iter().find_map(|x| self.fields.get(x.as_str())) {
+            if let Some(field) = u.fields.iter().find_map(|x| self.fields.get(plain(x))) {
                 out.push((u.line, u.col, "", format!("{how} its field `{field}`")));
             }
         }
@@ -353,7 +359,7 @@ impl<'a> FileCtx<'a, '_> {
         for u in &self.f.use_paths {
             let mut segs = u.path.rsplit("::");
             let last = segs.next().unwrap_or_default();
-            if (last == "*" || capital(last))
+            if (last == "*" || capital(plain(last)))
                 && let Some(t) = segs.next().and_then(|s| self.listed(s))
             {
                 out.push((
@@ -370,7 +376,7 @@ impl<'a> FileCtx<'a, '_> {
             let field = || {
                 m.fields.iter().find_map(|d| match d.as_str() {
                     "$" => Some("$"),
-                    d => self.fields.get(d).copied(),
+                    d => self.fields.get(plain(d)).copied(),
                 })
             };
             if let Some(t) = named {
@@ -480,7 +486,7 @@ impl Rule {
                 } else {
                     private.entry(f.crate_index).or_default()
                 };
-                seen.entry(name).or_default().extend(target);
+                seen.entry(plain(name)).or_default().extend(target);
             }
             let own = f.types.iter().filter(|t| t.kind != TypeKind::Alias);
             defined.extend(own.map(|t| t.name.as_str()));
@@ -644,6 +650,15 @@ mod tests {
             ("fn f() { g(Arg::Word(1)) }", "`Arg` is built (`Word`)"),
             ("fn f() { g(Arg::Null) }", "`Arg` is built (`Null`)"),
             (
+                "fn f() { g(wire::r#Plan { steps: s, items: i }) }",
+                "`Plan` is built",
+            ),
+            (
+                "use wire::r#Plan as r#P;\nfn f() { g(P { steps: s, items: i }) }",
+                "`Plan` is built",
+            ),
+            ("fn f() { g(Arg::r#Null) }", "`Arg` is built (`r#Null`)"),
+            (
                 "fn f() { g(wire::Arg::At { byte: 1 }) }",
                 "`Arg` is built (`At`)",
             ),
@@ -780,6 +795,22 @@ mod tests {
                 "is taken apart",
             ),
             (
+                "fn f(v: &mut Vec<Step>) { for Step { args, .. } in v.iter_mut() { args.clear() } }",
+                "is taken apart",
+            ),
+            (
+                "fn f(Step { args, .. }: &mut Step) { args.clear() }",
+                "is taken apart",
+            ),
+            (
+                "fn f() { let g = |Step { args, .. }: &mut Step| args.clear(); }",
+                "is taken apart",
+            ),
+            (
+                "fn f() { let mut c = wire::made(); c.r#steps.clear(); }",
+                "on its field `steps`",
+            ),
+            (
                 "fn f(n: &mut Need, q: &mut Step) { let n = q; n.rank = 1; }",
                 "an assignment to its field `rank`",
             ),
@@ -796,6 +827,9 @@ mod tests {
                    fn h(n: &mut wire::Need) { n.rank += 1; }\n\
                    fn i() { let mut n = Need { rank: 1 }; n.rank = 2; let m: &mut Need = &mut n; m.rank = 3; }\n";
         assert_eq!(found(CFG, src), []);
+        // Written at the `let`, a type silences the name of a field.
+        let told = "fn mk() -> Need { x() }\nfn f() { let mut n: Need = mk(); n.rank = 1; }";
+        assert_eq!(found(CFG, told), []);
         // A type parameter may be a listed type, and a local's type is not written.
         assert_eq!(
             found(CFG, "fn f<T: Ranked>(n: &mut T) { n.rank = 1; }").len(),
@@ -1007,6 +1041,7 @@ mod tests {
                    fn f(c: Plan) -> Result<Plan, String> { let n = c.steps.len() + c.items; Ok(c) }\n\
                    fn g(c: &Plan) -> bool { c.steps.iter().flat_map(|s| &s.args).any(|a| matches!(a, Arg::Word(_))) }\n\
                    fn h(a: &Arg) -> u64 { match a { Arg::Null => 0, Arg::Word(n) => *n, Arg::At { byte } => *byte } }\n\
+                   fn l(Step { args, rank }: &Step) -> u64 { *rank }\n\
                    fn i(c: Plan) -> u64 { let Plan { steps, items } = c; items }\n\
                    fn k(v: &[Arg]) -> u64 { for a in v { if let Arg::Word(n) = a { return *n } } 0 }\n\
                    fn j() -> P { let c: Plan = wire::made(); let d = c.clone(); d }\n";

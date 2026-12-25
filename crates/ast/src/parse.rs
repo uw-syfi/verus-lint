@@ -1853,20 +1853,43 @@ fn pattern_bind(
     value: &verus_syn::Expr,
     in_verus: bool,
 ) -> Option<PatternBindInfo> {
+    pattern_bind_at(pat, scrutinee(value), pos(value.span()), in_verus)
+}
+
+/// [`pattern_bind`] against a value known by its `scrutinee`; `at` is the place when the pattern has none.
+fn pattern_bind_at(
+    pat: &verus_syn::Pat,
+    scrutinee: Scrutinee,
+    at: (u32, u32),
+    in_verus: bool,
+) -> Option<PatternBindInfo> {
     let mut b = BindFinder::default();
     b.visit_pat(pat);
     if b.paths.is_empty() && !b.ref_mut {
         return None;
     }
-    let (line, col) = pat_pos(pat).unwrap_or_else(|| pos(value.span()));
+    let (line, col) = pat_pos(pat).unwrap_or(at);
     Some(PatternBindInfo {
         paths: b.paths,
         ref_mut: b.ref_mut,
-        scrutinee: scrutinee(value),
+        scrutinee,
         in_verus,
         line,
         col,
     })
+}
+
+/// The [`PatternBindInfo`] of a parameter's pattern `pat` of type `ty`, whose value is behind a `&mut` when `ty` is one.
+fn typed_bind(
+    pat: &verus_syn::Pat,
+    ty: &verus_syn::Type,
+    in_verus: bool,
+) -> Option<PatternBindInfo> {
+    let by = match ty {
+        verus_syn::Type::Reference(r) if r.mutability.is_some() => Scrutinee::MutRef,
+        _ => Scrutinee::Other,
+    };
+    pattern_bind_at(pat, by, pos(ty.span()), in_verus)
 }
 
 /// A macro's arguments as the expressions they may build values in: comma-separated expressions; an element
@@ -3271,7 +3294,25 @@ impl<'ast> Visit<'ast> for Collector {
         self.quantifier = false;
     }
 
+    fn visit_signature(&mut self, i: &'ast verus_syn::Signature) {
+        for a in &i.inputs {
+            if let verus_syn::FnArgKind::Typed(t) = &a.kind {
+                self.out
+                    .pattern_binds
+                    .extend(typed_bind(&t.pat, &t.ty, self.in_verus));
+            }
+        }
+        visit::visit_signature(self, i);
+    }
+
     fn visit_expr_closure(&mut self, c: &'ast verus_syn::ExprClosure) {
+        for i in &c.inputs {
+            if let verus_syn::Pat::Type(t) = &i.pat {
+                self.out
+                    .pattern_binds
+                    .extend(typed_bind(&t.pat, &t.ty, self.in_verus));
+            }
+        }
         if std::mem::replace(&mut self.quantifier, false) {
             self.record_quantifier(c);
             visit::visit_expr_closure(self, c);
