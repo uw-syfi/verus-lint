@@ -181,7 +181,7 @@ fn offsets_asserted(args: &[Tok], name: &str, out: &mut BTreeSet<String>) {
                 && inner[comma - 1].is_ident(name)
                 && let Some(f) = inner.get(comma + 1)
             {
-                out.insert(f.text.clone());
+                out.insert(f.text.to_string());
             }
         }
     }

@@ -297,7 +297,7 @@ fn variant_sites(f: &ParsedFile, names: &BTreeSet<String>, v: &Variant) -> Vec<V
         if !path_to_variant || t.kind != TokKind::Ident {
             continue;
         }
-        let spelling = if names.contains(&t.text) {
+        let spelling = if names.contains(t.text.as_str()) {
             Some(format!("`{}::{}`", t.text, v.variant))
         } else if t.is_ident("Self") {
             enclosing_fn(f, t.line)

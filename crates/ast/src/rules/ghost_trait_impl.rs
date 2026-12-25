@@ -627,7 +627,7 @@ fn impls_in(toks: &[Tok], from: usize, to: usize) -> Vec<(usize, String)> {
                     j += 1;
                 }
                 TokKind::Ident if angle == 0 && t.is_ident("for") => break,
-                TokKind::Ident if angle == 0 => last = Some(t.text.clone()),
+                TokKind::Ident if angle == 0 => last = Some(t.text.to_string()),
                 TokKind::Open if t.text == "{" => {
                     last = None;
                     break;

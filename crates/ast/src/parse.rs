@@ -1334,7 +1334,7 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
                     kind: TokKind::Punct {
                         joint: p.spacing() == Spacing::Joint,
                     },
-                    text: compact_str::CompactString::from(p.as_char()),
+                    text: compact_str::format_compact!("{}", p.as_char()),
                     line,
                     col,
                 });

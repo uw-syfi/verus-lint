@@ -433,7 +433,7 @@ fn unsafe_impl_trait(toks: &[Tok], i: usize) -> Option<String> {
             TokKind::Punct { .. } if t.text == "<" => angle += 1,
             TokKind::Punct { .. } if t.text == ">" => angle -= 1,
             TokKind::Ident if angle == 0 && t.is_ident("for") => return last,
-            TokKind::Ident if angle == 0 => last = Some(t.text.clone()),
+            TokKind::Ident if angle == 0 => last = Some(t.text.to_string()),
             TokKind::Open if t.text == "{" => return None,
             _ => {}
         }

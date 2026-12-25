@@ -537,7 +537,7 @@ fn uses(
                     let key = if called {
                         format!("{}()", tok.text)
                     } else {
-                        tok.text.clone()
+                        tok.text.to_string()
                     };
                     *settled
                         .entry(key)

@@ -420,7 +420,7 @@ impl Rule {
                                 w[0].kind == TokKind::Ident
                                     && w[1].kind == TokKind::Open
                                     && w[1].text == "("
-                                    && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
+                                    && alias.get(w[0].text.as_str()).is_some_and(|(at, home, _, _)| {
                                         *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
                                     })
                             })
@@ -476,7 +476,7 @@ impl Rule {
                         w[0].kind == TokKind::Ident
                             && w[1].kind == TokKind::Open
                             && w[1].text == "("
-                            && alias.get(&w[0].text).is_some_and(|(at, home, _, _)| {
+                            && alias.get(w[0].text.as_str()).is_some_and(|(at, home, _, _)| {
                                 *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
                             })
                     });
@@ -508,7 +508,7 @@ impl Rule {
                 if t.kind != TokKind::Ident || next.kind != TokKind::Open || next.text != "(" {
                     continue;
                 }
-                let Some((at, home, line, why)) = alias.get(&t.text) else {
+                let Some((at, home, line, why)) = alias.get(t.text.as_str()) else {
                     continue;
                 };
                 if *at != f.path && Self::reaches(ctx, f, &t.text, *home) {

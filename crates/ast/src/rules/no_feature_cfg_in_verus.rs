@@ -220,7 +220,7 @@ fn pred_atoms(toks: &[Tok], negated: bool, out: &mut Vec<Atom>) {
         .then(|| toks[2].str_value().map(str::to_string))
         .flatten();
     out.push(Atom {
-        name: first.text.clone(),
+        name: first.text.to_string(),
         value,
         negated,
     });
@@ -499,7 +499,7 @@ fn mod_items(f: &ParsedFile) -> Vec<ModItem> {
         };
         out.push(ModItem {
             kw: i,
-            name: name.text.clone(),
+            name: name.text.to_string(),
             hashes,
             body,
             files,
@@ -829,7 +829,7 @@ fn file_sites<'f>(
             toks[i].is_ident("macro_rules") && toks.get(i + 1).is_some_and(|t| t.is_punct("!"))
         })
         .filter_map(|i| {
-            let name = toks.get(i + 2)?.text.clone();
+            let name = toks.get(i + 2)?.text.to_string();
             let close = match_delim(toks, i + 3)?;
             Some((name, i + 3, close))
         })

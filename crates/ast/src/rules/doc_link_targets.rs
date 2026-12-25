@@ -453,7 +453,7 @@ impl Defs {
             if t.kind != TokKind::Ident {
                 continue;
             }
-            self.idents.insert(t.text.clone());
+            self.idents.insert(t.text.to_string());
             if t.text == "macro_rules"
                 && toks.get(i + 1).is_some_and(|n| n.is_punct("!"))
                 && let Some(n) = toks.get(i + 2).filter(|n| n.kind == TokKind::Ident)
@@ -467,7 +467,7 @@ impl Defs {
                 for v in variants(&toks[i + 2..]) {
                     self.def(&v, false, o.as_deref());
                     if o.is_none() {
-                        self.owner_plain.insert((name.text.clone(), v));
+                        self.owner_plain.insert((name.text.to_string(), v));
                     }
                 }
             }
@@ -516,7 +516,7 @@ fn variants(toks: &[Tok]) -> Vec<String> {
                 }
             }
             TokKind::Ident if depth == 1 && expect => {
-                out.push(t.text.clone());
+                out.push(t.text.to_string());
                 expect = false;
             }
             _ => {}
@@ -1351,7 +1351,7 @@ fn inherent_self(toks: &[Tok], line: u32) -> Option<String> {
         {
             break;
         } else if depth == 0 && t.kind == TokKind::Ident {
-            last = Some(t.text.clone());
+            last = Some(t.text.to_string());
         }
     }
     last
