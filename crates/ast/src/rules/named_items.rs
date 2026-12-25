@@ -5,7 +5,8 @@
 //! someone discharges it. This rule keeps each one visible: it must be named by exactly one entry
 //! of a registry, so it has an owner and a date, and a deleted function must leave its entry.
 //!
-//! * The functions: `uninterp = true` (default) takes every `uninterp spec fn`; `names` (globs,
+//! * The functions: `uninterp = true` (default) takes every `spec fn` (and `spec const`) that is only a name, `uninterp` or with
+//!   `external_body` ([`crate::unseen`]); `names` (globs,
 //!   default none) adds every `spec fn` whose name matches (`premise_*`). Only the instance's files
 //!   outside test code, and with `verified_only = true` (default) only crates whose manifest sets
 //!   `[package.metadata.verus] verify = true`.
@@ -34,8 +35,9 @@
 use crate::diag::Diagnostic;
 use crate::ledger::backticked;
 use crate::names::{NameKind, NameParam};
-use crate::parse::{FnInfo, FnMode, ParsedFile};
+use crate::parse::FnMode;
 use crate::registry::{AstRule, Scope, params};
+use crate::unseen;
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobMatcher};
@@ -117,25 +119,6 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     Ok(Box::new(Rule { p, globs }))
 }
 
-/// A `spec fn` declared `uninterp`, found by the keyword among its declaration's tokens.
-fn is_uninterp(f: &ParsedFile, func: &FnInfo) -> bool {
-    if func.mode != FnMode::Spec || func.in_trait {
-        return false;
-    }
-    let Some(i) = f
-        .tokens
-        .iter()
-        .position(|t| (t.line, t.col) == (func.line, func.col) && t.text == func.name)
-    else {
-        return false;
-    };
-    f.tokens[..i]
-        .iter()
-        .rev()
-        .take_while(|t| !matches!(t.text.as_str(), ";" | "{" | "}"))
-        .any(|t| t.text == "uninterp")
-}
-
 /// One function site: file, line, column.
 type Site = (String, u32, u32);
 
@@ -152,13 +135,20 @@ impl Rule {
             {
                 continue;
             }
-            for func in &f.fns {
-                if f.is_test_line(func.line) || func.mode != FnMode::Spec {
-                    continue;
+            if self.p.uninterp {
+                for site in unseen::sites(f) {
+                    let t = &f.tokens[site.name];
+                    if !f.is_test_line(t.line) {
+                        out.entry(t.text.to_string())
+                            .or_insert_with(|| (f.path.clone(), t.line, t.col));
+                    }
                 }
-                let hit = (self.p.uninterp && is_uninterp(f, func))
-                    || self.globs.iter().any(|g| g.is_match(&func.name));
-                if hit {
+            }
+            for func in &f.fns {
+                if !f.is_test_line(func.line)
+                    && func.mode == FnMode::Spec
+                    && self.globs.iter().any(|g| g.is_match(&func.name))
+                {
                     out.entry(func.name.clone())
                         .or_insert_with(|| (f.path.clone(), func.line, func.col));
                 }
@@ -312,6 +302,29 @@ mod tests {
             .into_iter()
             .map(|d| d.message)
             .collect()
+    }
+
+    #[test]
+    fn an_external_body_spec_fn_needs_an_entry_as_an_uninterp_one_does() {
+        let seen = "verus! {\n#[verifier::external_body]\npub closed spec fn shut(s: u32) -> bool { arbitrary() }\n\
+                    #[verifier::external_body]\npub fn trusted() { }\n}\n";
+        let row = |names: &str| {
+            format!(
+                "key = \"a\"\nnames = [\"slot_holds\", \"cache_fact\", \"premise_logits\"{names}]\n"
+            )
+        };
+        let with = |names: &str| {
+            run(
+                CFG,
+                &[
+                    ("lib/a/src/b.rs", seen),
+                    ("release/burndown.d/a.toml", &row(names)),
+                ],
+            )
+        };
+        assert_eq!(with(", \"shut\""), Vec::<String>::new());
+        let d = with("");
+        assert!(d.len() == 1 && d[0].contains("`shut`"), "{d:?}");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! in a ledger and refuses a caller-chosen one.
 //!
 //! * The uninterpreted functions read are those in the instance's files (`include`/`exclude`),
-//!   outside test code. One is integer-keyed when a parameter's type is in `int_types` (default
+//!   outside test code: `uninterp`, or a `spec fn` with `external_body` ([`crate::unseen`]). One is integer-keyed when a parameter's type is in `int_types` (default
 //!   the primitive integers and `nat`/`int`).
 //! * A trusted declaration is a function, anywhere in the workspace outside test code, carrying
 //!   one of `attributes` (default `verifier::external_body`), an `axiom fn`, or a trait method
@@ -40,8 +40,9 @@
 
 use crate::diag::Diagnostic;
 use crate::ledger::logical_lines;
-use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
+use crate::parse::{FnInfo, ParsedFile, Tok, TokKind};
 use crate::registry::{AstRule, Scope, params};
+use crate::unseen;
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow};
 use regex::Regex;
@@ -99,27 +100,6 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         minted: re(r"^minted by `([\w:]+)`")?,
         open: re(r"\(open:[^)]+\)")?,
     }))
-}
-
-/// An uninterpreted function: a `spec fn` declared `uninterp` (a free function, or a method of an
-/// inherent impl, whose parsed body is empty), found by the keyword among the tokens of its
-/// declaration before the name.
-fn is_uninterp(f: &ParsedFile, func: &FnInfo) -> bool {
-    if func.mode != FnMode::Spec || func.in_trait {
-        return false;
-    }
-    let Some(i) = f
-        .tokens
-        .iter()
-        .position(|t| (t.line, t.col) == (func.line, func.col) && t.text == func.name)
-    else {
-        return false;
-    };
-    f.tokens[..i]
-        .iter()
-        .rev()
-        .take_while(|t| !matches!(t.text.as_str(), ";" | "{" | "}"))
-        .any(|t| t.text == "uninterp")
 }
 
 /// Each identifier in `toks` called: followed by `(`, or by a turbofish `::<..>` and then `(`.
@@ -283,10 +263,20 @@ fn keyed<'a>(
 ) -> BTreeMap<&'a str, (&'a ParsedFile, &'a FnInfo)> {
     let mut keyed = BTreeMap::new();
     for f in ctx.files() {
+        let names: BTreeSet<(u32, u32)> = unseen::sites(f)
+            .iter()
+            .map(|s| (f.tokens[s.name].line, f.tokens[s.name].col))
+            .collect();
+        // `col` is the column of the name; the name stands on the line of `fn`, as rustfmt has it, or on a later one.
+        let is_unseen = |x: &FnInfo| {
+            names
+                .iter()
+                .any(|(line, col)| *col == x.col && (x.line..=x.end_line).contains(line))
+        };
         for func in f
             .fns
             .iter()
-            .filter(|x| is_uninterp(f, x) && !f.is_test_line(x.line))
+            .filter(|x| is_unseen(x) && !f.is_test_line(x.line))
         {
             if func.params.iter().any(|p| ints.contains(p.ty.as_str())) {
                 keyed.entry(func.name.as_str()).or_insert((f, func));
@@ -427,6 +417,34 @@ mod tests {
         .into_iter()
         .map(|d| d.message)
         .collect()
+    }
+
+    #[test]
+    fn an_external_body_spec_fn_is_keyed_as_an_uninterp_one_is() {
+        let spec = "verus! {\n#[verifier::external_body]\npub closed spec fn sent(comm: nat, step: nat) -> Seq<u8> {\n    arbitrary()\n}\n}\n";
+        let run = |row: &str| {
+            check_snippet(
+                "pinned_uninterp_keys",
+                INST,
+                &[
+                    ("core/spec/src/lib.rs", spec),
+                    ("core/x/src/lib.rs", TRUSTED),
+                    ("tcb/TRUSTED.d/send.md", row),
+                ],
+            )
+            .unwrap()
+        };
+        let d = run(ROW);
+        assert!(
+            d.len() == 1
+                && d[0]
+                    .message
+                    .contains("uninterpreted `sent` is pinned by trusted `send`"),
+            "{d:#?}"
+        );
+        let note = "Key `sent(comm, step)`: comm minted by `open_comm`; step index.";
+        let noted = run(&format!("{ROW}\n{note}\n"));
+        assert_eq!(noted.len(), 0, "{noted:#?}");
     }
 
     #[test]

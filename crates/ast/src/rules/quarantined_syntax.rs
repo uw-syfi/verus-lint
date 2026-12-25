@@ -7,13 +7,15 @@
 //!   judged.
 //! * `spec_signature_types`: types that may not appear in a `spec fn` signature (`Seq<u8>`:
 //!   raw bytes stay at the byte boundary).
+//! * `unseen_spec_items = true`: every `spec fn` or `spec const` that is only a name, `uninterp` or with `external_body`, which is
+//!   the same thing to the verifier ([`crate::unseen`]). `modes` does not touch it.
 //! * `variants`: enum variants named only where allowed, `[{ type = "Mode", variant = "Dev" }]`, in
 //!   every spelling that reaches them: `Mode::Dev` (path-qualified too), `N::Dev` for a name `N`
 //!   standing for `Mode` anywhere in the workspace (a `use .. as N` rename or a `type N = ..` alias
 //!   naming it, transitively), `Self::Dev` in a function of an `impl` of one of those names, and a
 //!   `use` importing the variant by name (`use ..::Mode::Dev`, `use ..::Mode::{Dev}`, with or without
 //!   `as`) or all of them (`use ..::Mode::*`), which would hide its later bare uses.
-//! * `allow`: per-item exceptions, `[{ file = "a/src/x.rs", item = "f" }]`: a `patterns` or
+//! * `allow`: per-item exceptions, `[{ file = "a/src/x.rs", item = "f" }]`: a `patterns`, `unseen_spec_items` or
 //!   `variants` finding inside the item `item` of `file` (the innermost function whose lines hold
 //!   it, a method being `Type::name` or its bare name; outside any function, the `const` or `static`
 //!   holding it) is kept out. An entry that keeps out no finding of its file is itself a finding, so
@@ -33,6 +35,7 @@ use crate::parse::{FnInfo, FnMode, ParsedFile, Tok, TokKind};
 use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
 use crate::rules::modes::Modes;
+use crate::unseen;
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -79,6 +82,8 @@ struct Params {
     #[serde(default)]
     spec_signature_types: Vec<String>,
     #[serde(default)]
+    unseen_spec_items: bool,
+    #[serde(default)]
     variants: Vec<Variant>,
     reason: Option<String>,
     help: Option<String>,
@@ -98,8 +103,14 @@ struct Rule {
 /// Unknown or malformed parameters, or nothing to quarantine.
 pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
-    if p.patterns.is_empty() && p.spec_signature_types.is_empty() && p.variants.is_empty() {
-        bail!("rule `{ID}`: set `patterns`, `spec_signature_types` or `variants`");
+    if p.patterns.is_empty()
+        && p.spec_signature_types.is_empty()
+        && p.variants.is_empty()
+        && !p.unseen_spec_items
+    {
+        bail!(
+            "rule `{ID}`: set `patterns`, `spec_signature_types`, `unseen_spec_items` or `variants`"
+        );
     }
     let pats = p
         .patterns
@@ -178,6 +189,36 @@ struct VariantSite {
     spelling: String,
 }
 
+impl Rule {
+    /// The findings of `spec_signature_types`.
+    fn check_signatures(
+        &self,
+        f: &ParsedFile,
+        reason: &str,
+        help: &str,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        for func in f.fns.iter().filter(|x| x.mode == FnMode::Spec) {
+            for (ty, shown) in self.types.iter().zip(&self.p.spec_signature_types) {
+                if contains_type(&func.signature, ty) {
+                    out.push(
+                        Diagnostic::at(
+                            &f.path,
+                            func.line,
+                            func.col,
+                            format!(
+                                "`{shown}` in the signature of `spec fn {}` {reason}",
+                                func.name
+                            ),
+                        )
+                        .help(help),
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl AstRule for Rule {
     fn id(&self) -> &'static str {
         ID
@@ -235,6 +276,19 @@ impl AstRule for Rule {
                 );
             }
         }
+        if self.p.unseen_spec_items {
+            for s in unseen::sites(f) {
+                if let Some(k) = allowed_at(s.name) {
+                    used[k] = true;
+                    continue;
+                }
+                let t = &f.tokens[s.name];
+                out.push(
+                    Diagnostic::at(&f.path, t.line, t.col, format!("{} {reason}", s.shown()))
+                        .help(help),
+                );
+            }
+        }
         if !self.p.variants.is_empty() {
             let names = self.names.get_or_init(|| {
                 let tys: Vec<&str> = self.p.variants.iter().map(|v| v.ty.as_str()).collect();
@@ -265,24 +319,7 @@ impl AstRule for Rule {
                 .help("remove the entry: the item has no quarantined construct left (or is gone)"),
             );
         }
-        for func in f.fns.iter().filter(|x| x.mode == FnMode::Spec) {
-            for (ty, shown) in self.types.iter().zip(&self.p.spec_signature_types) {
-                if contains_type(&func.signature, ty) {
-                    out.push(
-                        Diagnostic::at(
-                            &f.path,
-                            func.line,
-                            func.col,
-                            format!(
-                                "`{shown}` in the signature of `spec fn {}` {reason}",
-                                func.name
-                            ),
-                        )
-                        .help(help),
-                    );
-                }
-            }
-        }
+        self.check_signatures(f, reason, help, out);
     }
 }
 
@@ -367,6 +404,95 @@ fn contains_type(sig: &str, ty: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::check_snippet;
+
+    /// The lines with a finding of `unseen_spec_items` in `src`, under `more` parameters.
+    fn unseen(src: &str, more: &str) -> Vec<(u32, String)> {
+        let cfg = format!("unseen_spec_items = true\nreason = \"here\"\n{more}");
+        check_snippet("quarantined_syntax", &cfg, &[("lib/a/src/lib.rs", src)])
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.line, d.message))
+            .collect()
+    }
+
+    #[test]
+    fn both_forms_of_an_unseen_specification_are_refused() {
+        // Each is one line, and refused.
+        let refused = [
+            "uninterp spec fn f(x: int) -> int;",
+            "pub uninterp spec fn f(x: int) -> int;",
+            "#[verifier::external_body] spec fn f() -> int { arbitrary() }",
+            "#[verifier::external_body] pub closed spec fn f() -> int { 0 }",
+            "#[verifier(external_body)] pub(crate) closed spec fn f() -> int { arbitrary() }",
+            "#[external_body] pub(super) open(crate) spec fn f() -> int { arbitrary() }",
+            "#[verifier::external_body] pub(in crate::a) spec(checked) fn f() -> int { arbitrary() }",
+            "#[verifier::external_body] #[verifier::reject_recursive_types(T)] #[allow(a, reason = \"b]\")] spec fn f<T>() -> T { arbitrary() }",
+            "#[allow(dead_code)] #[verifier::external_body] /* a word */ spec fn f() -> int { arbitrary() }",
+            "#[cfg_attr(verus_keep_ghost, verifier::external_body)] spec fn f() -> int { arbitrary() }",
+            "impl A { #[verifier::external_body] pub closed spec fn f(&self) -> int { arbitrary() } }",
+            "trait B { #[verifier::external_body] spec fn f(&self) -> int { arbitrary() } }",
+            "#[verifier::external_body] pub spec const F: int = arbitrary();",
+        ];
+        for src in refused {
+            let got = unseen(&format!("verus! {{\n{src}\n}}\n"), "");
+            assert!(got.len() == 1 && got[0].0 == 2, "{src}: {got:?}");
+            let word = if src.contains("uninterp") {
+                "`uninterp spec fn` here"
+            } else if src.contains("const F") {
+                "`external_body` on a `spec const` here"
+            } else {
+                "`external_body` on a `spec fn` here"
+            };
+            assert_eq!(got[0].1, word, "{src}");
+        }
+        // In the body of a macro, too, whatever its name is there.
+        let made = "macro_rules! m { ($n:ident) => { verus! {\n#[verifier::external_body] pub closed spec fn $n() -> int { arbitrary() }\n} } }\n";
+        assert_eq!(unseen(made, "").len(), 1);
+    }
+
+    #[test]
+    fn what_is_defined_or_not_a_specification_passes() {
+        for src in [
+            "#[verifier::external_body] fn f() -> u8 { 0 }",
+            "#[verifier::external_body] pub exec fn f() -> u8 { 0 }",
+            "#[verifier::external_body] proof fn f() ensures true { }",
+            "#[verifier::external_body] pub broadcast proof fn f() ensures true { }",
+            "#[verifier::external_body] struct S(u8); spec fn f() -> int { 0 }",
+            "#[verifier::external_body] fn g() { } #[verifier::opaque] pub open spec fn f() -> int { 0 }",
+            "#[verifier::external_body] pub const F: u8 = 0;",
+            "pub open spec fn f(external_body: int) -> int { external_body }",
+            "// #[verifier::external_body]\nspec fn f() -> int { 0 }",
+            "/// #[verifier::external_body]\nspec fn f() -> int { 0 }",
+            "#[doc = \"external_body\"] spec fn f() -> int { 0 }",
+        ] {
+            assert_eq!(unseen(&format!("verus! {{\n{src}\n}}\n"), ""), [], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_unseen_specification_passes_in_its_own_file_alone() {
+        let src = "verus! {\n#[verifier::external_body]\npub closed spec fn f() -> int { arbitrary() }\npub uninterp spec fn g() -> int;\n\
+                   impl A {\n#[verifier::external_body]\nspec fn h(&self) -> int { arbitrary() }\n}\n}\n";
+        let pin = |file: &str, item: &str| format!("{{ file = \"{file}\", item = \"{item}\" }}");
+        let (own, other) = ("lib/a/src/lib.rs", "lib/a/src/b.rs");
+        let all = [pin(own, "f"), pin(own, "g"), pin(own, "A::h")].join(", ");
+        assert_eq!(unseen(src, &format!("allow = [{all}]")), []);
+        let lines = |allow: String| -> Vec<u32> {
+            unseen(src, &format!("allow = [{allow}]"))
+                .iter()
+                .map(|d| d.0)
+                .collect()
+        };
+        assert_eq!(lines([pin(own, "f"), pin(own, "g")].join(", ")), [7]);
+        assert_eq!(lines(pin(other, "f")), [3, 4, 7]);
+        // A pin whose function is defined by now is a finding.
+        let defined = "verus! {\npub open spec fn f() -> int { 0 }\n}\n";
+        let got = unseen(defined, &format!("allow = [{}]", pin(own, "f")));
+        assert!(
+            got.len() == 1 && got[0].1.contains("keeps out no finding"),
+            "{got:?}"
+        );
+    }
 
     #[test]
     fn choose_and_nlarith() {

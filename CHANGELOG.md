@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.101
+
+- A `spec fn` with `external_body` is only a name, as an `uninterp` one is, and three rules saw the word alone. `named_items` and
+  `pinned_uninterp_keys` ask for both forms now, and `quarantined_syntax` has `unseen_spec_items = true` for both, where the pattern
+  `uninterp spec fn` saw one. The attribute counts in each spelling, among others, in a `cfg_attr`, in an `impl`, a trait or a macro's body, and on a
+  `spec const` too. An exec or proof function with `external_body` is not meant.
+
 ## 0.8.100
 
 - `closed_surface`: `use std::str;` or `use core::u64;` takes nothing from the plain type of that name, `str` written alone; in a path the name is
