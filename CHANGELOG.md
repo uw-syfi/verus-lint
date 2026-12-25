@@ -2,9 +2,9 @@
 
 ## 0.8.104
 
-- New rule `one_impl_per_body`: no two impls of `trait_name` give `function` the same body. Comments and layout do not count and a parameter
-  counts by its place; `ignore` lists bodies that may repeat (`None`). It compares text and follows no call: another wording passes. When no
-  judged impl gives the function a body, that is a finding.
+- New rule `one_impl_per_body`: no two impls of `trait_name` give `function` the same body. Comments, layout and a last comma do not count, a
+  parameter counts by its place, and a path is the same as its tail; `ignore` lists bodies that may repeat (`None`). It compares text and
+  follows no call: another wording passes. When fewer than two judged impls give the function a body, that is a finding.
 
 ## 0.8.103
 
