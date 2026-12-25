@@ -242,7 +242,7 @@ impl<'a> Names<'a> {
         let types = files.iter().flat_map(|x| x.types.iter());
         let mods = files.iter().flat_map(|x| x.mods.iter());
         let own: BTreeSet<&str> = types.map(|t| word(&t.name)).collect();
-        let mods: BTreeSet<&str> = mods.map(|m| m.name.as_str()).collect();
+        let mods: BTreeSet<&str> = mods.map(|m| word(&m.name)).collect();
         let all = || files.iter().flat_map(|x| imported(x));
         let mut names = Names {
             ways: (own.iter().chain(&mods).copied())
@@ -480,7 +480,8 @@ impl Rule {
             }
         }
         for m in &f.mods {
-            if has(&self.p.reexport, &m.name) || names.crates.contains(&m.name) {
+            let name = word(&m.name);
+            if has(&self.p.reexport, name) || names.crates.contains(name) {
                 say(
                     m.line,
                     m.col,
@@ -1112,7 +1113,7 @@ mod tests {
             ),
             // A module with a crate's name, at any depth: `the_engine::Door` may be either's.
             ("mod h { mod the_engine {} }", named),
-            ("mod std {}", named),
+            ("mod r#std {}", named),
         ] {
             let got = found(&format!("{door}{bad}"));
             assert!(got.len() == 1 && got[0].contains(what), "{bad}: {got:#?}");
