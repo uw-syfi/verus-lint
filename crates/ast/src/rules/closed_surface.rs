@@ -26,7 +26,7 @@
 //! * a `pub use`, in an inline module too, whose path does not start with a crate of `reexport`, `crate`, `self`, `super` or a
 //!   module of the crate, or goes through a name that the crate does not have or that some file of it imports from any other
 //!   crate; a `pub extern crate`. The same holds for a path in an interface. What a glob of `globs` brings is not known: a type
-//!   of it that is written by one word passes if this crate has one of that name;
+//!   of it that is written by one word, or a module of it in a path, passes if this crate has one of that name;
 //! * a module with the name of a crate that the manifest's `[dependencies]` give, or `std`, `core`, `alloc`;
 //! * a `cfg` or `cfg_attr` that names anything but `not`, `all`, `any` and the names in `cfg`: the build
 //!   that is checked is the build that ships. `cfg_attr` may apply lint levels alone;
@@ -196,7 +196,7 @@ fn words(path: &str) -> Vec<&str> {
 
 /// The names by which the code of `f`'s crate that ships can use another crate.
 fn other_crates(f: &ParsedFile, ctx: &WorkspaceCtx<'_>) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = ["std", "core", "alloc"].map(String::from).into();
+    let mut out: BTreeSet<String> = STD.map(String::from).into();
     let root = manifest::read(ctx, "Cargo.toml").unwrap_or_default();
     if let Some(c) = ctx.crate_of(f)
         && let Ok(doc) = manifest::read(ctx, &manifest::under(&c.dir, "Cargo.toml"))
@@ -220,14 +220,19 @@ struct Names<'a> {
     crates: &'a BTreeSet<String>,
 }
 
-/// What the imports of `f` name, and each one's path; what a glob names is not known.
+/// The crates that every crate can use.
+const STD: [&str; 3] = ["std", "core", "alloc"];
+
+/// What the imports of `f` name, and each one's path; what a glob names is not known. Not the standard library's module of a
+/// plain type, `use std::str;`: the type keeps its name beside it.
 fn imported(f: &ParsedFile) -> impl Iterator<Item = (&str, &str)> {
     f.use_paths.iter().filter_map(|u| {
         let new = (f.use_renames.iter()).find(|r| (r.line, r.col) == (u.line, u.col));
         // `a::b::{self}` names `b`.
         let last = u.path.rsplit("::").find(|s| *s != "self").unwrap_or("");
         let name = word(new.map_or(last, |r| r.rename.as_str()));
-        (name != "*").then_some((name, u.path.as_str()))
+        let beside = PLAIN.contains(&name) && STD.contains(&words(&u.path)[0]);
+        (name != "*" && !beside).then_some((name, u.path.as_str()))
     })
 }
 
@@ -1114,6 +1119,8 @@ mod tests {
             // A module with a crate's name, at any depth: `the_engine::Door` may be either's.
             ("mod h { mod the_engine {} }", named),
             ("mod r#std {}", named),
+            ("use engine::u64; pub fn f() -> u64 { x() }", written),
+            ("pub use std::str;", shows),
         ] {
             let got = found(&format!("{door}{bad}"));
             assert!(got.len() == 1 && got[0].contains(what), "{bad}: {got:#?}");
@@ -1124,6 +1131,7 @@ mod tests {
             "use engine::Door as Held; mod m { pub use super::low::Door; }",
             "use engine::Door as Held; pub fn f() -> low::Door { x() }",
             "mod m { pub use plain::Request; pub(crate) use engine::Token; }",
+            "use std::{str, u64}; pub fn f(s: &str) -> u64 { x() } mod m { pub fn g(s: &str) {} }",
             "mod r#in { pub(crate) mod deep { pub struct Key { x: u8 } } } pub use r#in::deep::Key;",
             "use self::low as l; pub use self::l::Door; use plain::deep; pub use self::deep::Answer;",
         ] {
