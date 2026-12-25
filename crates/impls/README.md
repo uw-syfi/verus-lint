@@ -34,11 +34,16 @@ The two files must be of one run, and of the sources on the disk; else it is "no
 nothing that rustc records, an incremental build hands out the `.rmeta` of the build before, and the new `.vir` does not match it. Build with
 `CARGO_INCREMENTAL=0`, or clean the crate first.
 
+A build may come from another checkout, by a copy of the target directory: the sources are then looked for in this one, at the same place under it.
+A source outside the checkout, such as one that a build script wrote, is looked for where it was.
+
 It does not see:
 
 - an impl in a crate that Verus does not compile and no checked crate uses (`--program` names those), or in a program's own `main.rs`:
   it reads libraries;
 - an impl that a `cfg` leaves out of the Verus build;
+- an edit in one of two source files of a crate that had the same text: a `.vir` file names one of the two. This matters only for an edit that
+  leaves the `.rmeta` file as it was, and no edit of an impl or of its attributes did in any trial;
 - a false `PartialEq` by hand beside an `unsafe impl Structural` by hand, which makes `==` on the type a proved equality. Verus refuses
   `#[derive(Structural)]` there; forbid `unsafe` in checked crates.
 

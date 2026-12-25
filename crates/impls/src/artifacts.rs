@@ -5,11 +5,20 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+/// A library to check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Library {
+    /// The name rustc knows it by.
+    pub name: String,
+    pub rmeta: PathBuf,
+    /// Its root source file, in this checkout.
+    pub root: PathBuf,
+}
+
 /// What a package gives to check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Built {
-    /// Its library: the name rustc knows it by and its `.rmeta` file.
-    Library(String, PathBuf),
+    Library(Library),
     /// Programs only, and Verus compiled none of them. Their own `main.rs` is not read.
     Programs,
     /// Programs only, and Verus compiled one: it judged impls that nothing here reads.
@@ -34,7 +43,7 @@ pub fn packages(files: &[String]) -> Result<HashMap<String, Built>, String> {
 
 fn add(found: &mut HashMap<String, Built>, package: String, built: Built) {
     match (found.get(&package), &built) {
-        (_, Built::Library(..)) | (None | Some(Built::Programs), _) => {
+        (_, Built::Library(_)) | (None | Some(Built::Programs), _) => {
             found.insert(package, built);
         }
         _ => {}
@@ -58,10 +67,12 @@ fn artifact(m: &Value) -> Option<(String, Built)> {
         .find(|f| f.ends_with(".rmeta"))
         .map(PathBuf::from);
     if kind("lib") || kind("rlib") {
-        return Some((
-            package,
-            Built::Library(m["target"]["name"].as_str()?.replace('-', "_"), rmeta?),
-        ));
+        let library = Library {
+            name: m["target"]["name"].as_str()?.replace('-', "_"),
+            rmeta: rmeta?,
+            root: m["target"]["src_path"].as_str()?.into(),
+        };
+        return Some((package, Built::Library(library)));
     }
     let checked = rmeta.is_some_and(|f| f.with_extension("vir").exists());
     kind("bin").then_some((
@@ -86,7 +97,7 @@ fn package(id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Built, add, artifact, package};
+    use super::{Built, Library, add, artifact, package};
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -104,8 +115,12 @@ mod tests {
 
     #[test]
     fn a_library_counts_before_a_program_and_a_build_script_not_at_all() {
-        let m = |kind: &str, file: &str| json!({"reason": "compiler-artifact", "package_id": "path+file:///x/a-b#0.1.0", "target": {"kind": [kind], "name": "a-b"}, "filenames": [file]});
-        let library = Built::Library("a_b".to_owned(), "/x/liba_b-1.rmeta".into());
+        let m = |kind: &str, file: &str| json!({"reason": "compiler-artifact", "package_id": "path+file:///x/a-b#0.1.0", "target": {"kind": [kind], "name": "a-b", "src_path": "/x/src/lib.rs"}, "filenames": [file]});
+        let library = Built::Library(Library {
+            name: "a_b".to_owned(),
+            rmeta: "/x/liba_b-1.rmeta".into(),
+            root: "/x/src/lib.rs".into(),
+        });
         assert_eq!(artifact(&m("custom-build", "/x/build-script-build")), None);
         assert_eq!(
             artifact(&m("lib", "/x/liba_b-1.rmeta")),
