@@ -719,7 +719,7 @@ impl Rule {
 /// whose lines (from its `fn` keyword to its end) hold it, with its impl's self type and trait.
 /// Otherwise, the match sits in the attributes of the item that follows it: the nearest
 /// function, or documentable item (a struct, say), starting at or below it.
-fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<String>)> {
+pub(super) fn owner(f: &ParsedFile, t: &Tok) -> Option<(String, Option<String>, Option<String>)> {
     let of = |g: &FnInfo| (g.name.clone(), g.impl_self.clone(), g.impl_trait.clone());
     if let Some(g) = f
         .fns
