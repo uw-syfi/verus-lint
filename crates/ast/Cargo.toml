@@ -1,6 +1,6 @@
 [package]
 name = "verus-lint-ast"
-version = "0.8.96"
+version = "0.8.97"
 edition = "2024"
 license = "MIT"
 description = "Fast source-level lints for Verus codebases: one verus_syn parse, configurable built-in and project rules"
@@ -29,6 +29,7 @@ serde_json = "1.0.151"
 sha2 = "0.10"
 toml = "1.1.6"
 verus_syn = { version = "0.0.0-2026-09-06-0133", features = ["full", "visit"] }
+compact_str = { version = "0.10.0", features = ["serde"] }
 
 [lints]
 workspace = true

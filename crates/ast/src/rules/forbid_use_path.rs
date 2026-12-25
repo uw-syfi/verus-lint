@@ -260,7 +260,7 @@ impl AstRule for Rule {
         // What the patterns do not see: a name that a plain `use` brought in.
         for (i, t) in f.tokens.iter().enumerate() {
             let starts = t.kind == TokKind::Ident && before(&f.tokens, i) == Before::Nothing;
-            if !starts || (!is_local_prefix(&t.text) && !imports.0.contains_key(&t.text)) {
+            if !starts || (!is_local_prefix(&t.text) && !imports.0.contains_key(t.text.as_str())) {
                 continue;
             }
             let path = segments(&f.tokens, i);

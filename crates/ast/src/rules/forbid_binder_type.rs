@@ -269,7 +269,7 @@ fn calls_in(toks: &[Tok]) -> Vec<String> {
             }
         }
         if toks.get(k).is_some_and(|x| x.text == "(") {
-            out.push(t.text.clone());
+            out.push(t.text.to_string());
         }
     }
     out

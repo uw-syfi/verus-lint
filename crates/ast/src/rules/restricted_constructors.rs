@@ -195,7 +195,7 @@ fn type_before(toks: &[Tok], i: usize) -> Option<String> {
             } else if d == 1 && t.is_ident("as") {
                 break;
             } else if d == 1 && t.kind == TokKind::Ident {
-                last = Some(t.text.clone());
+                last = Some(t.text.to_string());
             }
         }
         return last;
@@ -208,7 +208,7 @@ fn type_before(toks: &[Tok], i: usize) -> Option<String> {
         } else if t.is_punct(">") {
             d -= 1;
         } else if d == 0 && t.kind == TokKind::Ident {
-            last = Some(t.text.clone());
+            last = Some(t.text.to_string());
         }
     }
     last

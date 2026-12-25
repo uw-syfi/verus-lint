@@ -233,7 +233,7 @@ pub fn intro_premise<'p>(
     if !own_specs.contains(call.name)
         || ante
             .iter()
-            .any(|t| t.kind == TokKind::Ident && holders.contains(&t.text))
+            .any(|t| t.kind == TokKind::Ident && holders.contains(t.text.as_str()))
     {
         return None;
     }
@@ -241,7 +241,7 @@ pub fn intro_premise<'p>(
         pieces
             .iter()
             .map(|p| match p {
-                [t] if t.kind == TokKind::Ident => Some(t.text.clone()),
+                [t] if t.kind == TokKind::Ident => Some(t.text.to_string()),
                 _ => None,
             })
             .collect()

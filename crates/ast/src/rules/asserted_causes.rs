@@ -407,14 +407,14 @@ fn in_negated_matches(toks: &[Tok], i: usize) -> bool {
 impl Rule {
     /// What the refusal variant at token `i` (`Refusal :: V`) leaves out, or `None` when it is whole.
     fn left_out(&self, toks: &[Tok], i: usize, declared: &VariantFields<'_>) -> Option<String> {
-        if !(self.0.refusals.contains(&toks[i].text)
+        if !(self.0.refusals.iter().any(|r| toks[i].text == *r)
             && punct(toks, i + 1, ":")
             && punct(toks, i + 2, ":"))
         {
             return None;
         }
         let variant = toks.get(i + 3).filter(|t| t.kind == TokKind::Ident)?;
-        if self.0.not_causes.contains(&variant.text) {
+        if self.0.not_causes.iter().any(|c| variant.text == *c) {
             return None;
         }
         let open = i + 4;

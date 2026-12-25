@@ -113,7 +113,7 @@ impl Rule {
             return if field {
                 None
             } else {
-                env.get(&t.text).cloned()
+                env.get(t.text.as_str()).cloned()
             };
         }
         // An element: `<recv>.launches[i]` or `<recv>.launches@[i]`.
@@ -124,7 +124,7 @@ impl Rule {
             }
             let coll = &toks[o];
             if coll.kind == TokKind::Ident && o >= 1 && toks[o - 1].is_punct(".") {
-                return self.p.elements.get(&coll.text).cloned();
+                return self.p.elements.get(coll.text.as_str()).cloned();
             }
         }
         None
@@ -161,7 +161,7 @@ impl Rule {
                 if (after_let || in_closure)
                     && let Some(ty) = self.type_of(&ty)
                 {
-                    env.insert(body[i - 1].text.clone(), ty);
+                    env.insert(body[i - 1].text.to_string(), ty);
                 }
             }
             // `for x in <..>.launches<..>` and `let x = <..>.launches[..];`.
@@ -176,10 +176,10 @@ impl Rule {
                 let expr = &rest[..stop];
                 if let Some(elem) = expr.windows(2).find_map(|w| {
                     (w[0].is_punct(".") && w[1].kind == TokKind::Ident)
-                        .then(|| self.p.elements.get(&w[1].text))
+                        .then(|| self.p.elements.get(w[1].text.as_str()))
                         .flatten()
                 }) {
-                    env.insert(name.text.clone(), elem.clone());
+                    env.insert(name.text.to_string(), elem.clone());
                 }
             }
         }
@@ -243,7 +243,7 @@ impl Rule {
                 }
                 if i >= 2
                     && let Some(ty) = self.receiver(body, i - 2, &env)
-                    && self.p.fields[&ty].contains(&t.text)
+                    && self.p.fields[&ty].iter().any(|f| t.text == *f)
                 {
                     out.push((t.line, t.col, format!("{ty}.{}", t.text)));
                 }

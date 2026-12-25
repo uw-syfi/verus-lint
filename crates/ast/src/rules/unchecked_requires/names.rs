@@ -296,8 +296,8 @@ fn type_parameters(toks: &[Tok]) -> Vec<String> {
         let end = type_end(toks, at, &[",", ">"]);
         let p = &toks[at..end];
         match p {
-            [k, n, ..] if k.is_ident("const") => out.push(n.text.clone()),
-            [n, ..] if n.kind == TokKind::Ident => out.push(n.text.clone()),
+            [k, n, ..] if k.is_ident("const") => out.push(n.text.to_string()),
+            [n, ..] if n.kind == TokKind::Ident => out.push(n.text.to_string()),
             _ => {}
         }
         if !toks.get(end).is_some_and(|t| t.is_punct(",")) {
@@ -674,8 +674,8 @@ impl<'a> Names<'a> {
                             .iter()
                             .filter(|t| t.kind == TokKind::Ident);
                         assoc.insert(
-                            f.tokens[i + 1].text.clone(),
-                            bounds.map(|t| t.text.clone()).collect(),
+                            f.tokens[i + 1].text.to_string(),
+                            bounds.map(|t| t.text.to_string()).collect(),
                         );
                         i = end;
                     }
@@ -706,7 +706,7 @@ impl<'a> Names<'a> {
                 && t.kind == TokKind::Ident
                 && !(i > 0 && toks[i - 1].is_punct("'"))
             {
-                path.push(t.text.clone());
+                path.push(t.text.to_string());
             } else if depth == 0 && t.is_punct("+") && !path.is_empty() {
                 paths.push(std::mem::take(&mut path));
             }
@@ -897,8 +897,10 @@ impl<'a> Names<'a> {
                     if f.tokens[j + 2].is_punct("=")
                         && let Some(tree) = tree_of(&f.tokens[j + 3..end])
                     {
-                        self.assoc
-                            .insert((t, f.tokens[j + 1].text.clone()), (tree, module.clone()));
+                        self.assoc.insert(
+                            (t, f.tokens[j + 1].text.to_string()),
+                            (tree, module.clone()),
+                        );
                     }
                     j = end;
                 }
