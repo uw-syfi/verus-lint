@@ -25,6 +25,7 @@ pub mod registry;
 pub mod rules;
 pub mod runner;
 pub mod snippet;
+pub mod unseen;
 pub mod workspace;
 
 pub use cache::ParseCache;
