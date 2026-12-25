@@ -420,9 +420,12 @@ impl Rule {
                                 w[0].kind == TokKind::Ident
                                     && w[1].kind == TokKind::Open
                                     && w[1].text == "("
-                                    && alias.get(w[0].text.as_str()).is_some_and(|(at, home, _, _)| {
-                                        *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
-                                    })
+                                    && alias.get(w[0].text.as_str()).is_some_and(
+                                        |(at, home, _, _)| {
+                                            *at == f.path
+                                                || Self::reaches(ctx, f, &w[0].text, *home)
+                                        },
+                                    )
                             })
                     })
             });
@@ -476,9 +479,11 @@ impl Rule {
                         w[0].kind == TokKind::Ident
                             && w[1].kind == TokKind::Open
                             && w[1].text == "("
-                            && alias.get(w[0].text.as_str()).is_some_and(|(at, home, _, _)| {
-                                *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
-                            })
+                            && alias
+                                .get(w[0].text.as_str())
+                                .is_some_and(|(at, home, _, _)| {
+                                    *at == f.path || Self::reaches(ctx, f, &w[0].text, *home)
+                                })
                     });
                     if let Some(w) = calls {
                         let why = format!("calls `{}`", w[0].text);

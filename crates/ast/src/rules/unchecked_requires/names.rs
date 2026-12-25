@@ -897,8 +897,10 @@ impl<'a> Names<'a> {
                     if f.tokens[j + 2].is_punct("=")
                         && let Some(tree) = tree_of(&f.tokens[j + 3..end])
                     {
-                        self.assoc
-                            .insert((t, f.tokens[j + 1].text.to_string()), (tree, module.clone()));
+                        self.assoc.insert(
+                            (t, f.tokens[j + 1].text.to_string()),
+                            (tree, module.clone()),
+                        );
                     }
                     j = end;
                 }
