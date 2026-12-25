@@ -433,11 +433,18 @@ fn one_run(tcx: TyCtxt<'_>, c: CrateNum, library: &Library, j: &Judged) -> Resul
     let mut kind = None;
     for f in tcx.sess.source_map().files().iter().filter(|f| f.cnum == c) {
         kind = Some(f.src_hash.kind);
-        if !j.sources.contains_key(f.src_hash.hash_bytes()) {
-            return Err(format!(
-                "its .vir file is of another run: Verus read another {}",
-                f.name.prefer_local_unconditionally()
-            ));
+        let file = f.name.prefer_local_unconditionally();
+        match j.sources.get(f.src_hash.hash_bytes()) {
+            None => {
+                return Err(format!(
+                    "its .vir file is of another run: Verus read another {file}"
+                ));
+            }
+            // Text that a macro made is no file.
+            Some(None) if f.name.is_real() => {
+                return Err(format!("its .vir file does not say where {file} is"));
+            }
+            Some(_) => {}
         }
     }
     let kind = kind.ok_or("rustc names no source file of it")?;
@@ -457,12 +464,8 @@ fn one_run(tcx: TyCtxt<'_>, c: CrateNum, library: &Library, j: &Judged) -> Resul
         &library.root,
     )
     .ok_or_else(|| format!("its .vir file does not name {}", library.root.display()))?;
-    let mut unnamed = 0;
-    for (hash, file) in &j.sources {
-        let Some(file) = file else {
-            unnamed += 1;
-            continue;
-        };
+    // The sources without a file are not the crate's own: those were asked for above.
+    for (hash, file) in j.sources.iter().filter_map(|(h, f)| Some((h, f.as_ref()?))) {
         let file = file
             .strip_prefix(&there)
             .map_or(file.clone(), |f| here.join(f));
@@ -474,12 +477,6 @@ fn one_run(tcx: TyCtxt<'_>, c: CrateNum, library: &Library, j: &Judged) -> Resul
                 file.display()
             ));
         }
-    }
-    if unnamed > 0 {
-        println!(
-            "sources of {}: {unnamed} not compared with the disk: Verus names no file for them",
-            library.name
-        );
     }
     Ok(())
 }

@@ -4,7 +4,7 @@
 
 - Each source that the `.vir` file names is held against the file on disk. An incremental build hands out the `.rmeta` of the build before when an edit
   changes nothing in it, such as a comment at the end of a file; an old `.vir` beside it passed as of one run. For a build that was copied from
-  another checkout, the files of this one count. Sources that Verus names no file for are counted in the output.
+  another checkout, the files of this one count. A source of the crate that Verus names no file for is "not checked" too.
 
 ## 0.1.1
 
