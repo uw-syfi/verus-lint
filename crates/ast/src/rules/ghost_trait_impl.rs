@@ -65,7 +65,9 @@
 //! the macro's own body is checked wherever a verified crate calls the macro, and the same false
 //! `ensures` is an error. So such an impl must stand inside `verus!` in the macro's body, and every
 //! call (`name!`, in any file of the workspace, also through another macro) must be in a crate with
-//! `verify = true`. A call in test code does not count, as an impl by hand there does not. A trait
+//! `verify = true`. An impl handed to a macro as its argument (`m! { impl Trait for S { .. } }`) is
+//! refused in the same way: Verus reads it only inside a `verus!` of that argument, in a verified
+//! crate. A call in test code does not count, as an impl by hand there does not. A trait
 //! written as a macro variable (`impl $tr for ..`) counts as a judged trait.
 //!
 //! With `verus_traits`, the forms that would let an impl name a judged trait by another name are
@@ -714,6 +716,18 @@ fn macro_impls(
     out: &mut Vec<Diagnostic>,
 ) {
     let uses = macro_uses(ctx);
+    let judged = |ci: usize, tr: &str| {
+        if tr.starts_with('$') {
+            return !index.is_empty();
+        }
+        index.get(tr).is_some_and(|ts| {
+            ts.iter().any(|t| {
+                reach[ci].contains(&t.krate)
+                    && (t.verus_decl || !t.contracts.is_empty() || !t.ghost.is_empty())
+            })
+        })
+    };
+    let test_modules = ctx.ws.cfg_test_module_files();
     for f in ctx.files() {
         let Some(ci) = f.crate_index else { continue };
         let toks = &f.tokens;
@@ -749,17 +763,7 @@ fn macro_impls(
                 }
             }
             for (at, tr) in impls_in(toks, open, close) {
-                let judged = if tr.starts_with('$') {
-                    !index.is_empty()
-                } else {
-                    index.get(tr.as_str()).is_some_and(|ts| {
-                        ts.iter().any(|t| {
-                            reach[ci].contains(&t.krate)
-                                && (t.verus_decl || !t.contracts.is_empty() || !t.ghost.is_empty())
-                        })
-                    })
-                };
-                if !judged {
+                if !judged(ci, &tr) {
                     continue;
                 }
                 let own = spans
@@ -798,6 +802,55 @@ fn macro_impls(
                     );
                 }
             }
+        }
+        if !f.is_test_file && !test_modules.contains(f.path.as_str()) {
+            argument_impls(f, &spans, verified[ci], &|tr| judged(ci, tr), out);
+        }
+    }
+}
+
+/// An impl of a judged trait written in the argument of a macro call: `verus!` hands the call on
+/// unexpanded, so Verus reads the impl only inside a `verus!` of the argument itself.
+fn argument_impls(
+    f: &crate::ParsedFile,
+    spans: &[(usize, usize)],
+    verified: bool,
+    judged: &dyn Fn(&str) -> bool,
+    out: &mut Vec<Diagnostic>,
+) {
+    let toks = &f.tokens;
+    let bodies = macro_bodies(toks);
+    let mut seen = BTreeSet::new();
+    for i in 0..toks.len().saturating_sub(2) {
+        let (t, open) = (&toks[i], i + 2);
+        if t.kind != TokKind::Ident
+            || t.is_ident("verus")
+            || t.is_ident("macro_rules")
+            || toks[i + 1].text != "!"
+            || toks[open].kind != TokKind::Open
+            || f.is_test_line(t.line)
+            || bodies.iter().any(|&(_, a, b)| a < i && i < b)
+        {
+            continue;
+        }
+        for (at, tr) in impls_in(toks, open, group_end(toks, open)) {
+            let read = verified && spans.iter().any(|&(a, b)| open < a && a < at && at < b);
+            if read || !judged(&tr) || !seen.insert(at) {
+                continue;
+            }
+            out.push(
+                Diagnostic::at(
+                    &f.path,
+                    toks[at].line,
+                    toks[at].col,
+                    format!(
+                        "an impl of `{tr}`, a trait verified code relies on, is written in the argument of \
+                         `{}!`: Verus skips it, also when the call is inside `verus!`",
+                        t.text
+                    ),
+                )
+                .help("write the impl inside `verus!` in a verified crate, not through a macro"),
+            );
         }
     }
 }
@@ -1192,6 +1245,32 @@ mod tests {
         }
         // A macro that nobody calls writes no impl.
         assert_eq!(run(plain, &[]), []);
+        // An impl handed to a macro as its argument (line 3): read only inside a `verus!` of the argument.
+        let handed = "struct A;\npass! {\n    impl t::Plain for A { fn run(&self) {} }\n}\n";
+        assert_eq!(run(handed, &[]), at_impl);
+        assert_eq!(
+            run(&format!("verus! {{ {} }}\n", handed.trim_end()), &[]),
+            at_impl
+        );
+        assert_eq!(
+            run(
+                "struct A;\npass! { verus! {\n    impl t::Plain for A { fn run(&self) {} }\n} }\n",
+                &[]
+            ),
+            []
+        );
+        assert_eq!(
+            run(&format!("#[cfg(test)]\nmod tests {{\n{handed}}}\n"), &[]),
+            []
+        );
+        // Another trait, or the words in a string, are none of the rule's business.
+        assert_eq!(
+            run(
+                "struct A;\npass! {\n    impl Clone for A {}\n}\nfn f() { say!(\"impl t::Plain for A {}\"); }\n",
+                &[]
+            ),
+            []
+        );
     }
 
     /// `verus_traits` refuses a rename of a judged trait (any module, `pub use` too) and a second
