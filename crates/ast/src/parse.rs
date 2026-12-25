@@ -482,6 +482,8 @@ pub struct RevealInfo {
 pub struct UsePath {
     /// Segments joined by `::` (a leading `::` dropped); a glob ends in `::*`.
     pub path: String,
+    /// Written `pub` alone, not `pub(crate)`.
+    pub public: bool,
     /// Line.
     pub line: u32,
     /// Column.
@@ -2103,7 +2105,7 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
     }
 }
 
-fn use_paths(tree: &verus_syn::UseTree, prefix: &str, out: &mut Vec<UsePath>) {
+fn use_paths(tree: &verus_syn::UseTree, prefix: &str, public: bool, out: &mut Vec<UsePath>) {
     let join = |seg: &str| {
         if prefix.is_empty() {
             seg.to_string()
@@ -2112,11 +2114,14 @@ fn use_paths(tree: &verus_syn::UseTree, prefix: &str, out: &mut Vec<UsePath>) {
         }
     };
     match tree {
-        verus_syn::UseTree::Path(p) => use_paths(&p.tree, &join(&p.ident.to_string()), out),
+        verus_syn::UseTree::Path(p) => {
+            use_paths(&p.tree, &join(&p.ident.to_string()), public, out);
+        }
         verus_syn::UseTree::Name(n) => {
             let (line, col) = pos(n.ident.span());
             out.push(UsePath {
                 path: join(&n.ident.to_string()),
+                public,
                 line,
                 col,
             });
@@ -2125,6 +2130,7 @@ fn use_paths(tree: &verus_syn::UseTree, prefix: &str, out: &mut Vec<UsePath>) {
             let (line, col) = pos(r.ident.span());
             out.push(UsePath {
                 path: join(&r.ident.to_string()),
+                public,
                 line,
                 col,
             });
@@ -2133,11 +2139,15 @@ fn use_paths(tree: &verus_syn::UseTree, prefix: &str, out: &mut Vec<UsePath>) {
             let (line, col) = pos(g.star_token.span);
             out.push(UsePath {
                 path: join("*"),
+                public,
                 line,
                 col,
             });
         }
-        verus_syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_paths(t, prefix, out)),
+        verus_syn::UseTree::Group(g) => g
+            .items
+            .iter()
+            .for_each(|t| use_paths(t, prefix, public, out)),
     }
 }
 
@@ -3426,7 +3436,7 @@ impl<'ast> Visit<'ast> for Collector {
             !matches!(i.vis, verus_syn::Visibility::Inherited),
             &mut self.out.use_renames,
         );
-        use_paths(&i.tree, "", &mut self.out.use_paths);
+        use_paths(&i.tree, "", is_pub(&i.vis), &mut self.out.use_paths);
         visit::visit_item_use(self, i);
     }
 
