@@ -16,7 +16,8 @@
 //! * **a field write**: an assignment to a place through a field of a listed struct, a `&mut` borrow of one, or a method
 //!   call on one (`x.events.clear()`, `x.events.iter_mut()`) unless the method is read-only. The rule sees no types, so any
 //!   value's field of that name counts, but for one directly on `self` in an `impl` of another type, or on a parameter or
-//!   a local whose written type is another. A crate that reaches no crate of the listed types through its manifest cannot hold such a
+//!   a local whose written type is another; that type has a field of the name itself, or it leads to a listed one. What is
+//!   reached from a parameter or a local that is written as `&T` is only read. A crate that reaches no crate of the listed types through its manifest cannot hold such a
 //!   value: its own fields of the same names are its own. `fields` names the fields to watch in place of all of them;
 //! * **a pattern that binds into one**: a struct or variant pattern naming `T` matched against a `&mut` borrow, a `&mut`
 //!   parameter or a name out of one (`for e in v.iter_mut()`), or with a `ref mut` binding;
@@ -123,8 +124,8 @@ struct Index<'a> {
     private: BTreeMap<Option<usize>, Aliases<'a>>,
     /// The fields of each listed type.
     fields: BTreeMap<&'a str, BTreeSet<&'a str>>,
-    /// Every struct and enum of the workspace.
-    defined: BTreeSet<&'a str>,
+    /// Every struct and enum of the workspace, with its fields.
+    defined: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// The directories of the crates that can hold a value of a listed type.
     holders: BTreeSet<&'a str>,
 }
@@ -264,33 +265,38 @@ impl<'a> FileCtx<'a, '_> {
         }
     }
 
-    /// Whether a place of one field, on `self` or on `base`, is of a type that is written here and not listed: by the
-    /// parameter `base` and by each name of a body that hides it.
+    /// Whether a place changes no listed value by the types written here: it starts at a shared reference, or it is one
+    /// field of another type that has a field of that name. Asked of the parameter `base` and of each name of a body that
+    /// hides it.
     fn elsewhere(&self, u: &FieldUseInfo, func: Option<&FnInfo>) -> bool {
-        let other = |t: &str| self.listed(t).is_none();
-        let (1, Some(g)) = (u.fields.len(), func) else {
+        let Some(g) = func else {
             return false;
         };
+        let own = |t: &str| {
+            let fields = self.idx.defined.get(t);
+            fields.is_some_and(|f| u.fields.len() == 1 && f.contains(plain(&u.fields[0])))
+                && self.listed(t).is_none()
+        };
         if u.on_self {
-            return g.impl_self.as_deref().is_some_and(other);
+            return g.impl_self.as_deref().is_some_and(own);
         }
         let Some(base) = u.base.as_deref() else {
             return false;
         };
-        // A struct or enum of the workspace: what a wrapper or an alias of a listed type leads to is not known.
-        let known = |t: &TypeTree| {
-            let named = |t: &TypeTree| t.ident.as_deref().is_some_and(|i| !other(i));
-            base_name(t).is_some_and(|b| {
-                self.idx.defined.contains(b) && !g.type_params.iter().any(|p| p == b) && other(b)
-            }) && !t.any_below(&named)
+        // A box or an alias of a listed type leads to it, and what a type parameter is, is not known.
+        let safe = |t: &TypeTree| {
+            let named = |t: &TypeTree| t.ident.as_deref().is_some_and(|i| self.listed(i).is_some());
+            let shared = t.text.starts_with('&') && !is_mut_ref(&t.text);
+            let param = |b: &str| g.type_params.iter().any(|p| p == b);
+            shared || base_name(t).is_some_and(|b| own(b) && !param(b)) && !t.any_below(&named)
         };
         let param = (g.params.iter())
             .find(|p| p.name.as_deref() == Some(base))
-            .map(|p| known(&p.tree));
+            .map(|p| safe(&p.tree));
         let locals =
-            (self.locals(g, base, (u.line, u.col))).map(|l| l.ty.as_ref().is_some_and(known));
+            (self.locals(g, base, (u.line, u.col))).map(|l| l.ty.as_ref().is_some_and(safe));
         let mut all = param.into_iter().chain(locals).peekable();
-        all.peek().is_some() && all.all(|other| other)
+        all.peek().is_some() && all.all(|safe| safe)
     }
 
     /// The bindings of `name` in the body of `g` before `at`.
@@ -310,7 +316,7 @@ impl<'a> FileCtx<'a, '_> {
         for u in self.f.field_uses.iter().filter(|u| !u.ghost) {
             let how = match &u.how {
                 FieldUse::Method(m) if self.read_methods.contains(m) => continue,
-                FieldUse::Method(m) => format!("is changed: `.{m}()` on"),
+                FieldUse::Method(m) => format!("may be changed by `.{m}()` on"),
                 FieldUse::Assign => "is changed: an assignment to".into(),
                 FieldUse::MutRef => "is changed: a `&mut` borrow of".into(),
             };
@@ -468,7 +474,7 @@ impl Rule {
         let mut exported = Aliases::new();
         let mut private: BTreeMap<Option<usize>, Aliases<'a>> = BTreeMap::new();
         let mut fields: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut defined: BTreeSet<&str> = BTreeSet::new();
+        let mut defined: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut homes: BTreeSet<&str> = BTreeSet::new();
         for f in &ctx.ws.files {
             let renames = (f.use_renames.iter())
@@ -488,8 +494,10 @@ impl Rule {
                 };
                 seen.entry(plain(name)).or_default().extend(target);
             }
-            let own = f.types.iter().filter(|t| t.kind != TypeKind::Alias);
-            defined.extend(own.map(|t| t.name.as_str()));
+            for t in f.types.iter().filter(|t| t.kind != TypeKind::Alias) {
+                let names = t.fields.iter().filter_map(|x| x.name.as_deref());
+                defined.entry(&t.name).or_default().extend(names);
+            }
             for t in (f.types.iter()).filter(|t| types.contains(t.name.as_str())) {
                 homes.extend(ctx.crate_of(f).map(|c| c.dir.as_str()));
                 if t.kind == TypeKind::Struct {
@@ -811,6 +819,14 @@ mod tests {
                 "on its field `steps`",
             ),
             (
+                "fn f(n: &Step, q: &mut Step) { let n = q; n.rank = 1; }",
+                "an assignment to its field `rank`",
+            ),
+            (
+                "fn f(c: &mut Plan) { c.steps.words(); }",
+                "may be changed by `.words()` on its field `steps`",
+            ),
+            (
                 "fn f(n: &mut Need, q: &mut Step) { let n = q; n.rank = 1; }",
                 "an assignment to its field `rank`",
             ),
@@ -845,6 +861,13 @@ mod tests {
                 format!("pub type Rows = Vec<Step>;\nfn f(n: &mut {ty}) {{ n[0].rank = 1; }}");
             assert_eq!(found(CFG, &src).len(), 1, "{ty}");
         }
+        // A type of the workspace without the field reaches it in what it holds, through `DerefMut`.
+        let held = "struct Held { inner: Plan }\n\
+                    fn f(w: &mut Held) { w.steps.clear(); }\n\
+                    impl Held { fn g(&mut self) { self.steps.clear(); } }\n\
+                    fn h() { let mut w: Held = get(); w.steps.clear(); }";
+        let lines: Vec<u32> = found(CFG, held).iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, [2, 3, 4]);
         // `fields` watches the named ones alone.
         let one = format!("{CFG}\nfields = [\"steps\"]");
         assert_eq!(found(&one, "fn f() { let mut n = get(); n.rank = 1; }"), []);
@@ -1042,6 +1065,8 @@ mod tests {
                    fn g(c: &Plan) -> bool { c.steps.iter().flat_map(|s| &s.args).any(|a| matches!(a, Arg::Word(_))) }\n\
                    fn h(a: &Arg) -> u64 { match a { Arg::Null => 0, Arg::Word(n) => *n, Arg::At { byte } => *byte } }\n\
                    fn l(Step { args, rank }: &Step) -> u64 { *rank }\n\
+                   fn m(s: &Step, o: &other::Opts) -> u64 { s.args[0].words() + s.rank.pow(2) + o.rank.index() }\n\
+                   fn n(c: &Plan) -> bool { let s: &[Step] = &c.steps; s[0].rank.is_one() }\n\
                    fn i(c: Plan) -> u64 { let Plan { steps, items } = c; items }\n\
                    fn k(v: &[Arg]) -> u64 { for a in v { if let Arg::Word(n) = a { return *n } } 0 }\n\
                    fn j() -> P { let c: Plan = wire::made(); let d = c.clone(); d }\n";

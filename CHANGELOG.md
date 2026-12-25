@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.95
+
+- `closed_construction`: a parameter or a local of another type is free only for a field that type has itself, so a wrapper with `DerefMut`
+  to a listed type is not; what is reached from one written as `&T` is only read; and a method call it does not know "may" change the value.
+
 ## 0.8.94
 
 - New rule `closed_construction` (workspace): a value of a listed type is built and changed only outside the files the instance judges. For
