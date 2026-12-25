@@ -5,35 +5,73 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-/// Each package's library: its name to rustc and its `.rmeta` file. Of two messages for one package the later counts.
-pub fn libraries(files: &[String]) -> Result<HashMap<String, (String, PathBuf)>, String> {
+/// What a package gives to check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Built {
+    /// Its library: the name rustc knows it by and its `.rmeta` file.
+    Library(String, PathBuf),
+    /// Programs only, and Verus compiled none of them. Their own `main.rs` is not read.
+    Programs,
+    /// Programs only, and Verus compiled one: it judged impls that nothing here reads.
+    CheckedPrograms,
+}
+
+/// Each package that cargo built a library or a program of. Of two messages for one library the later counts. A build script alone is no
+/// sign that its package was built.
+pub fn packages(files: &[String]) -> Result<HashMap<String, Built>, String> {
     let mut found = HashMap::new();
     for file in files {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
         for line in text.lines().filter(|l| l.starts_with('{')) {
             let m: Value = serde_json::from_str(line).map_err(|e| format!("{file}: {e}"))?;
-            found.extend(library(&m));
+            if let Some((package, built)) = artifact(&m) {
+                add(&mut found, package, built);
+            }
         }
     }
     Ok(found)
 }
 
-fn library(m: &Value) -> Option<(String, (String, PathBuf))> {
-    if m["reason"] != "compiler-artifact"
-        || !m["target"]["kind"]
-            .as_array()?
-            .iter()
-            .any(|k| k == "lib" || k == "rlib")
-    {
+fn add(found: &mut HashMap<String, Built>, package: String, built: Built) {
+    match (found.get(&package), &built) {
+        (_, Built::Library(..)) | (None | Some(Built::Programs), _) => {
+            found.insert(package, built);
+        }
+        _ => {}
+    }
+}
+
+fn artifact(m: &Value) -> Option<(String, Built)> {
+    let kind = |k: &str| {
+        m["target"]["kind"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == k))
+    };
+    if m["reason"] != "compiler-artifact" {
         return None;
     }
+    let package = package(m["package_id"].as_str()?)?;
     let rmeta = m["filenames"]
         .as_array()?
         .iter()
         .filter_map(Value::as_str)
-        .find(|f| f.ends_with(".rmeta"))?;
-    let name = m["target"]["name"].as_str()?.replace('-', "_");
-    Some((package(m["package_id"].as_str()?)?, (name, rmeta.into())))
+        .find(|f| f.ends_with(".rmeta"))
+        .map(PathBuf::from);
+    if kind("lib") || kind("rlib") {
+        return Some((
+            package,
+            Built::Library(m["target"]["name"].as_str()?.replace('-', "_"), rmeta?),
+        ));
+    }
+    let checked = rmeta.is_some_and(|f| f.with_extension("vir").exists());
+    kind("bin").then_some((
+        package,
+        if checked {
+            Built::CheckedPrograms
+        } else {
+            Built::Programs
+        },
+    ))
 }
 
 /// The package's name in cargo's id: `path+file:///x/dir#name@1.0.0`, or `path+file:///x/name#1.0.0`.
@@ -48,7 +86,9 @@ fn package(id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::package;
+    use super::{Built, add, artifact, package};
+    use serde_json::json;
+    use std::collections::HashMap;
 
     #[test]
     fn both_forms_of_a_package_id() {
@@ -60,5 +100,31 @@ mod tests {
             package("path+file:///x/planted#0.1.0").as_deref(),
             Some("planted")
         );
+    }
+
+    #[test]
+    fn a_library_counts_before_a_program_and_a_build_script_not_at_all() {
+        let m = |kind: &str, file: &str| json!({"reason": "compiler-artifact", "package_id": "path+file:///x/a-b#0.1.0", "target": {"kind": [kind], "name": "a-b"}, "filenames": [file]});
+        let library = Built::Library("a_b".to_owned(), "/x/liba_b-1.rmeta".into());
+        assert_eq!(artifact(&m("custom-build", "/x/build-script-build")), None);
+        assert_eq!(
+            artifact(&m("lib", "/x/liba_b-1.rmeta")),
+            Some(("a-b".to_owned(), library.clone()))
+        );
+        assert_eq!(
+            artifact(&m("bin", "/x/liba_b-2.rmeta")),
+            Some(("a-b".to_owned(), Built::Programs))
+        );
+        for order in [
+            [library.clone(), Built::Programs],
+            [Built::CheckedPrograms, library.clone()],
+        ] {
+            let mut found = HashMap::new();
+            order.map(|b| add(&mut found, "a-b".to_owned(), b));
+            assert_eq!(found["a-b"], library);
+        }
+        let mut found = HashMap::new();
+        [Built::CheckedPrograms, Built::Programs].map(|b| add(&mut found, "a-b".to_owned(), b));
+        assert_eq!(found["a-b"], Built::CheckedPrograms);
     }
 }

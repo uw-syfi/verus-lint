@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use artifacts::Built;
 use rustc_hir::definitions::DefPathData;
 use rustc_middle::ty::print::PrintTraitRefExt;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -67,16 +68,27 @@ fn args() -> Result<Args, String> {
         (Some(p), Some(file)) => Some((p.clone(), program::not_verified(&file, &p)?)),
         _ => return Err(USAGE.to_owned()),
     };
-    let built = artifacts::libraries(&files)?;
-    let crates = packages
-        .iter()
-        .map(|p| {
-            built
-                .get(p)
-                .cloned()
-                .ok_or_else(|| format!("{p}: no library of this package in {}", files.join(", ")))
-        })
-        .collect::<Result<_, _>>()?;
+    let built = artifacts::packages(&files)?;
+    let mut crates = vec![];
+    for p in packages {
+        match built.get(&p) {
+            Some(Built::Library(name, file)) => crates.push((name.clone(), file.clone())),
+            Some(Built::Programs) => println!(
+                "impls of {p}: not looked at: it has programs and no library, and Verus compiled none of them"
+            ),
+            Some(Built::CheckedPrograms) => {
+                return Err(format!(
+                    "{p}: Verus compiled a program of it, and this reads libraries only"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{p}: cargo built no library or program of it by {}",
+                    files.join(", ")
+                ));
+            }
+        }
+    }
     Ok(Args {
         out,
         list,
