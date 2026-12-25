@@ -1841,6 +1841,7 @@ fn macro_facts(m: &verus_syn::Macro, in_verus: bool, ghost: bool, out: &mut Macr
             dst,
             FieldUse::Method("write_fmt".to_string()),
             in_verus,
+            ghost,
         ));
     }
     let mut f = MacroArgFinder {

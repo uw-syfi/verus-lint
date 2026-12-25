@@ -386,7 +386,7 @@ fn holders<'a>(ctx: &WorkspaceCtx<'a>, homes: &BTreeSet<&str>) -> BTreeSet<&'a s
         if !known {
             held.insert(&c.dir);
         }
-        uses.push((&c.dir, paths));
+        uses.push((c.dir.as_str(), paths));
     }
     loop {
         let reach = |(c, paths): &&(&'a str, BTreeSet<String>)| {
