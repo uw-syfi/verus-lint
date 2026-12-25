@@ -23,8 +23,8 @@
 //! * `async`: its type is not written;
 //! * an impl, derived or written, of a trait that is not in `traits` (`Deref` hands out what the type
 //!   closes over);
-//! * a `pub use` whose path does not start with a crate of `reexport`, `crate`, `self`, `super` or a
-//!   module of the crate; a `pub extern crate`;
+//! * a `pub use`, in an inline module too, whose path does not start with a crate of `reexport`, `crate`, `self`, `super` or a
+//!   module of the crate, or goes through a name that some file of the crate imports from any other crate; a `pub extern crate`;
 //! * a `cfg` or `cfg_attr` that names anything but `not`, `all`, `any` and the names in `cfg`: the build
 //!   that is checked is the build that ships. `cfg_attr` may apply lint levels alone;
 //! * a macro call whose name is not in `macros`, and every `macro_rules!`: an item a macro writes is
@@ -185,27 +185,54 @@ struct Names<'a> {
     own: BTreeSet<&'a str>,
     mods: BTreeSet<&'a str>,
     imports: BTreeMap<&'a str, &'a str>,
+    /// What a file of this crate imports from a crate that is neither this one nor in `reexport`: `super::x` may be that.
+    foreign: BTreeSet<&'a str>,
+}
+
+/// What the imports of `f` name, and each one's path; what a glob names is not known.
+fn imported(f: &ParsedFile) -> impl Iterator<Item = (&str, &str)> {
+    f.use_paths.iter().filter_map(|u| {
+        let new = (f.use_renames.iter()).find(|r| (r.line, r.col) == (u.line, u.col));
+        // `a::b::{self}` names `b`.
+        let last = u.path.rsplit("::").find(|s| *s != "self").unwrap_or("");
+        let name = new.map_or(last, |r| r.rename.as_str());
+        (name != "*").then_some((name, u.path.as_str()))
+    })
 }
 
 impl<'a> Names<'a> {
     /// The names in `f`, a file of the crate of `files`.
-    fn of(f: &'a ParsedFile, files: &[&'a ParsedFile]) -> Self {
+    fn of(f: &'a ParsedFile, files: &[&'a ParsedFile], reexport: &[String]) -> Self {
         let types = files.iter().flat_map(|x| x.types.iter());
         let mods = files.iter().flat_map(|x| x.mods.iter());
-        let mut imports = BTreeMap::new();
-        for u in &f.use_paths {
-            imports.insert(u.path.rsplit("::").next().unwrap_or(""), u.path.as_str());
-        }
-        // A renamed type of this crate is written by its own name; one of a `reexport` crate may have any.
-        for u in &f.use_renames {
-            let from = u.path.first().map_or(u.name.as_str(), String::as_str);
-            imports.insert(&u.rename, from);
-        }
-        Names {
+        let mut names = Names {
             own: types.map(|t| t.name.as_str()).collect(),
             mods: mods.map(|m| m.name.as_str()).collect(),
-            imports,
+            // A renamed type of this crate is written by its own name; one of a `reexport` crate may have any.
+            imports: imported(f).collect(),
+            foreign: BTreeSet::new(),
+        };
+        // An import may go through the name that another one gives, so until nothing is added.
+        loop {
+            let away = files
+                .iter()
+                .flat_map(|x| imported(x))
+                .filter(|(name, path)| {
+                    let segs: Vec<&str> = path.split("::").collect();
+                    let shown = reexport.iter().any(|r| r == segs[0]);
+                    !names.foreign.contains(name) && !shown && !names.stays(&segs)
+                });
+            let away: Vec<&str> = away.map(|(name, _)| name).collect();
+            if away.is_empty() {
+                return names;
+            }
+            names.foreign.extend(away);
         }
+    }
+
+    /// The path `segs` starts in this crate, and goes through no name that a file of it imports from another.
+    fn stays(&self, segs: &[&str]) -> bool {
+        self.is_ours(segs[0]) && !segs.iter().any(|x| self.foreign.contains(x))
     }
 
     /// A path that starts with `head` stays in this crate.
@@ -328,11 +355,11 @@ impl Rule {
         let shown = |head: &str| self.p.reexport.iter().any(|r| r == head);
         let (head, last) = (segs[0], segs[segs.len() - 1]);
         if segs.len() > 1 {
-            return shown(head) || (names.is_ours(head) && names.own.contains(last));
+            return shown(head) || (names.own.contains(last) && names.stays(segs));
         }
         if let Some(path) = names.imports.get(last) {
-            let head = path.split("::").next().unwrap_or("");
-            return shown(head) || (names.is_ours(head) && names.own.contains(last));
+            let path: Vec<&str> = path.split("::").collect();
+            return shown(path[0]) || (names.own.contains(last) && names.stays(&path));
         }
         names.own.contains(last) || PLAIN.contains(&last) || self.p.types.iter().any(|t| t == last)
     }
@@ -429,6 +456,20 @@ impl Rule {
                         "`mod {}`: its file counts as test code, so nothing here was judged",
                         m.name
                     ),
+                );
+            }
+        }
+    }
+
+    /// A `pub use` shows an item of this crate or of one in `reexport`.
+    fn shows(&self, f: &ParsedFile, names: &Names<'_>, say: &mut dyn FnMut(u32, u32, String)) {
+        for u in f.use_paths.iter().filter(|u| u.public) {
+            let segs: Vec<&str> = u.path.split("::").collect();
+            if !(names.stays(&segs) || self.p.reexport.iter().any(|r| r == segs[0])) {
+                say(
+                    u.line,
+                    u.col,
+                    format!("`pub use {}` shows another crate's item", u.path),
                 );
             }
         }
@@ -571,16 +612,19 @@ impl AstRule for Rule {
         // A file that several crates compile is a module of each, whichever file of the crate names it.
         let of_others = files.iter().flat_map(|x| shared(x, ctx)).map(|(_, g)| g);
         let files: Vec<&ParsedFile> = files.iter().copied().chain(of_others).collect();
-        let names = Names::of(f, &files);
+        let names = Names::of(f, &files, &self.p.reexport);
         // It is judged where it stands, but for its names: `super::T` is another type in this crate.
         for (m, g) in here.iter().filter(|(_, g)| g.crate_index != f.crate_index) {
-            self.interfaces(g, &Names::of(g, &files), &mut |_, _, what| {
+            let names = Names::of(g, &files, &self.p.reexport);
+            let mut there = |_, _, what: String| {
                 say(
                     m.line,
                     m.col,
                     format!("`mod {}`, as this crate compiles it: {what}", m.name),
                 );
-            });
+            };
+            self.interfaces(g, &names, &mut there);
+            self.shows(g, &names, &mut there);
         }
         self.types(f, &mut say);
         self.interfaces(f, &names, &mut say);
@@ -590,21 +634,7 @@ impl AstRule for Rule {
         Self::files(f, &all, &mut say);
         Self::functions(f, &mut say);
         self.builds(f, &here, &mut say);
-        for u in f.surface.iter().filter(|u| u.public && u.keyword == "use") {
-            let head = u
-                .name
-                .trim_start_matches("::")
-                .split("::")
-                .next()
-                .unwrap_or("");
-            if !(names.is_ours(head) || self.p.reexport.iter().any(|r| r == head)) {
-                say(
-                    u.line,
-                    u.col,
-                    format!("`pub use {}` shows another crate's item", u.name),
-                );
-            }
-        }
+        self.shows(f, &names, &mut say);
     }
 }
 
@@ -855,9 +885,14 @@ mod tests {
 
     /// What crate `t` is told, whose `lib.rs` is `lib`, beside crate `s` with `s/src/shared.rs`.
     fn beside(lib: &str, shared: &str) -> Vec<String> {
+        beside_lib("mod shared;\nstruct Own { x: u8 }", lib, shared)
+    }
+
+    /// So, with `own` as the `lib.rs` of `s`.
+    fn beside_lib(own: &str, lib: &str, shared: &str) -> Vec<String> {
         let files = [
             ("s/Cargo.toml", "[package]\nname = \"s\""),
-            ("s/src/lib.rs", "mod shared;\nstruct Own { x: u8 }"),
+            ("s/src/lib.rs", own),
             ("s/src/shared.rs", shared),
             ("s/src/test.rs", ""),
             ("t/Cargo.toml", "[package]\nname = \"t\""),
@@ -916,6 +951,104 @@ mod tests {
                 && got[0].contains("s/src/lib.rs: `mod shared`: its file counts as test code"),
             "{got:#?}"
         );
+    }
+
+    #[test]
+    fn a_name_that_a_file_imports_from_another_crate_is_not_ours() {
+        let inner = "mod shared;\nmod inner { pub struct Door { x: u8 } }";
+        let own = "mod shared;\nstruct Own { x: u8 }";
+        let shows = "`pub use ";
+        let written = "`own` is written with";
+        // The files of `s`, what `t` adds to the shared text, that text, and where and how it is refused.
+        let cases = [
+            (
+                inner,
+                "use engine as inner;",
+                "use super::inner;\npub use inner::Door;",
+                "t/src/lib.rs",
+                shows,
+            ),
+            (
+                inner,
+                "use engine as inner;",
+                "pub use super::inner::Door;",
+                "t/src/lib.rs",
+                shows,
+            ),
+            (
+                inner,
+                "use engine as inner;",
+                "pub use super::inner::*;",
+                "t/src/lib.rs",
+                shows,
+            ),
+            (
+                own,
+                "use engine::Token as Own;\nmod hidden { struct Own { x: u8 } }",
+                SHARED,
+                "t/src/lib.rs",
+                written,
+            ),
+            // In one crate too.
+            (
+                "use engine as e;\npub use self::e::Door;",
+                "",
+                "",
+                "s/src/lib.rs",
+                shows,
+            ),
+            (
+                "mod shared;\nuse engine::Token as Own;\nmod hidden { struct Own { x: u8 } }",
+                "",
+                SHARED,
+                "s/src/shared.rs",
+                written,
+            ),
+        ];
+        for (s, t, shared, at, what) in cases {
+            let lib = if t.is_empty() {
+                String::new()
+            } else {
+                format!("{NAMED}{t}")
+            };
+            let got = beside_lib(s, &lib, shared);
+            assert!(
+                got.len() == 1 && got[0].starts_with(at) && got[0].contains(what),
+                "{t} {shared}: {got:#?}"
+            );
+        }
+        let good = beside_lib(
+            inner,
+            &format!("{NAMED}mod inner {{ pub struct Door {{ x: u8 }} }}"),
+            "pub use super::inner::Door;",
+        );
+        assert_eq!(good, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pub_use_is_judged_in_every_module_and_through_every_import() {
+        let door = "mod low { pub struct Door { x: u8 } }\n";
+        for bad in [
+            "mod m { pub use engine::Token; }",
+            "verus! { mod m { mod n { pub use ::engine::{plain::Kind}; } } }",
+            "use engine::Token; mod m { pub use super::Token; }",
+            "use engine::deep::{self}; pub use self::deep::Token;",
+            "use engine as e; use self::e::deep as d; pub use crate::d::Token;",
+        ] {
+            let got = found(&format!("{door}{bad}"));
+            let hits = got.iter().filter(|m| m.contains("shows another crate's"));
+            assert!(got.len() == 1 && hits.count() == 1, "{bad}: {got:#?}");
+        }
+        for good in [
+            "use vstd::prelude::*; pub use low::*;",
+            "use engine::{self}; pub use self::low::Door;",
+            "use engine::Door as Held; mod m { pub use super::low::Door; }",
+            "use engine::Door as Held; pub fn f() -> low::Door { x() }",
+            "mod m { pub use plain::Request; pub(crate) use engine::Token; }",
+        ] {
+            let got = found(&format!("{door}{good}"));
+            assert_eq!(got, Vec::<String>::new(), "{good}");
+        }
     }
 
     #[test]
