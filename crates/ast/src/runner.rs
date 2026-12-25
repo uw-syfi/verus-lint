@@ -375,7 +375,7 @@ fn config_finding(
         return Diagnostic::workspace(message);
     };
     let line = std::fs::read_to_string(p).map_or(0, |t| entry_line(&t, id, entry));
-    Diagnostic::at(config_path_shown(&ws.root, p), line, 0, message)
+    Diagnostic::at(&config_path_shown(&ws.root, p), line, 0, message)
 }
 
 /// One finding per `exclude` entry of `inst` that keeps out no finding: run the instance with
