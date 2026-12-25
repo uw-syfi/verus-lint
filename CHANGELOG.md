@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.94
+
+- New rule `closed_construction` (workspace): a value of a listed type is built and changed only outside the files the instance judges. For
+  plain data with `pub` fields that a generator writes: a file may name such a type, take a value, return it and read it, but a literal, a
+  variant, `T::default()`, `from_str::<T>`, a write into one of its fields, a pattern that binds into it, or a macro the rule cannot read
+  that names it is a finding. Renames and aliases are followed through the whole workspace.
+  A field counts by its name alone, but not in code that is not compiled (`spec`, `proof`, clauses), and not in a crate that reaches no
+  crate of the listed types through its manifest. The parser records both: `ghost` of field uses, constructions and paths, `UnparsedMacroInfo::fields`; and `locals`, `turbofish_methods`.
+  `also` lists more types for some of the judged files.
+- A destructuring assignment, `(x.a, y.b) = ..`, assigns to each of its fields (`FieldUse::Assign`; `type_invariant_construction` reads it too).
+- Every instance: `counts` holds a file at exactly so many findings. More are reported, and fewer too until the number is lowered.
+
 ## 0.8.93
 
 - `ghost_trait_impl` judges an impl that a macro writes by the text Verus sees, not by the place of the call. `verus!` hands a macro call

@@ -184,9 +184,26 @@ pub struct ExprPathInfo {
     pub generic_args: Vec<TypeTree>,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
+    /// In code that is not compiled, as [`FieldUseInfo::ghost`] says.
+    pub ghost: bool,
     /// A path pattern (`E::V =>`, which syntax trees spell as a path expression), not an expression.
     pub in_pattern: bool,
     /// Line.
+    pub line: u32,
+    /// Column.
+    pub col: u32,
+}
+
+/// A name that a `let`, an `if let`, a `for`, a `match` arm or a closure binds in a body.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalInfo {
+    /// The name.
+    pub name: String,
+    /// Its type when that is written: by an annotation, or by a struct literal it is set to (`let x = a::T { .. }`).
+    pub ty: Option<TypeTree>,
+    /// It comes out of a value that holds a `&mut` borrow or a call of `iter_mut` or another `.._mut` method.
+    pub by_mut: bool,
+    /// Line of the name.
     pub line: u32,
     /// Column.
     pub col: u32,
@@ -228,6 +245,8 @@ pub struct Param {
     pub name: Option<String>,
     /// The type, tokens joined without spaces.
     pub ty: String,
+    /// The type as a tree.
+    pub tree: TypeTree,
     /// Line.
     pub line: u32,
     /// Column.
@@ -278,6 +297,8 @@ pub struct ConstructionInfo {
     pub braced: bool,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
+    /// In code that is not compiled, as [`FieldUseInfo::ghost`] says.
+    pub ghost: bool,
     /// Line of the path's first segment.
     pub line: u32,
     /// Column.
@@ -312,6 +333,9 @@ pub struct FieldUseInfo {
     pub how: FieldUse,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
+    /// In code that is not compiled: the body of a `spec` or `proof` function, a contract clause, a loop's clause, an
+    /// `assert` or `assume`, a `proof { }` block, a `let ghost` or `let tracked`.
+    pub ghost: bool,
     /// Line of the place.
     pub line: u32,
     /// Column.
@@ -329,6 +353,8 @@ pub struct UnparsedMacroInfo {
     /// What follows a `.` (field names as in `$s.n = 0`, numbers as in `$s.0`, and `$` as in `$s.$f`), sorted and
     /// deduplicated.
     pub dotted: Vec<String>,
+    /// Those of `dotted` that no argument list follows, so a field and no method (`n` in `$s.n.len()`), and `$`.
+    pub fields: Vec<String>,
     /// Inside a `verus! { }` body.
     pub in_verus: bool,
     /// Line of the macro name.
@@ -1145,6 +1171,10 @@ pub struct ParsedFile {
     pub quantifiers: Vec<QuantInfo>,
     /// Paths used as expressions, in source order.
     pub expr_paths: Vec<ExprPathInfo>,
+    /// Method calls with a turbofish (`x.parse::<T>()`): `path` is the method's name.
+    pub turbofish_methods: Vec<ExprPathInfo>,
+    /// The names bound in bodies, parameters aside.
+    pub locals: Vec<LocalInfo>,
     /// Struct, tuple-struct, unit-struct and enum-variant constructions ([`ConstructionInfo`]).
     pub constructions: Vec<ConstructionInfo>,
     /// Field places an expression may change ([`FieldUseInfo`]).
@@ -1499,6 +1529,7 @@ const PATTERN_MACROS: [&str; 3] = ["matches", "assert_matches", "debug_assert_ma
 fn path_construction(
     p: &verus_syn::Path,
     in_verus: bool,
+    ghost: bool,
     any_case: bool,
 ) -> Option<ConstructionInfo> {
     let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
@@ -1512,18 +1543,24 @@ fn path_construction(
         path: segs.join("::"),
         braced: false,
         in_verus,
+        ghost,
         line,
         col,
     })
 }
 
 /// The construction of a struct expression.
-fn struct_construction(e: &verus_syn::ExprStruct, in_verus: bool) -> Option<ConstructionInfo> {
+fn struct_construction(
+    e: &verus_syn::ExprStruct,
+    in_verus: bool,
+    ghost: bool,
+) -> Option<ConstructionInfo> {
     let (line, col) = pos(e.path.segments.first()?.ident.span());
     Some(ConstructionInfo {
         path: path_string(&e.path),
         braced: true,
         in_verus,
+        ghost,
         line,
         col,
     })
@@ -1555,7 +1592,12 @@ fn place_fields(mut e: &verus_syn::Expr) -> (Vec<String>, Option<String>) {
 }
 
 /// The field use of `place` ([`FieldUseInfo`]), `None` when it is not rooted in a field access.
-fn field_use(place: &verus_syn::Expr, how: FieldUse, in_verus: bool) -> Option<FieldUseInfo> {
+fn field_use(
+    place: &verus_syn::Expr,
+    how: FieldUse,
+    in_verus: bool,
+    ghost: bool,
+) -> Option<FieldUseInfo> {
     let (fields, base) = place_fields(place);
     if fields.is_empty() {
         return None;
@@ -1567,9 +1609,26 @@ fn field_use(place: &verus_syn::Expr, how: FieldUse, in_verus: bool) -> Option<F
         base,
         how,
         in_verus,
+        ghost,
         line,
         col,
     })
+}
+
+/// The field uses of an assignment's left side: one place, or each place of a pattern (`(x.a, [y.b, ..]) = ..`).
+fn assigned(left: &verus_syn::Expr, in_verus: bool, ghost: bool) -> Vec<FieldUseInfo> {
+    let mut out = Vec::new();
+    let mut todo = vec![left];
+    while let Some(e) = todo.pop() {
+        match strip_parens(e) {
+            verus_syn::Expr::Tuple(t) => todo.extend(&t.elems),
+            verus_syn::Expr::Array(a) => todo.extend(&a.elems),
+            verus_syn::Expr::Call(c) => todo.extend(&c.args),
+            verus_syn::Expr::Struct(s) => todo.extend(s.fields.iter().map(|f| &f.expr)),
+            e => out.extend(field_use(e, FieldUse::Assign, in_verus, ghost)),
+        }
+    }
+    out
 }
 
 /// Compound assignment operators (`+=` and the rest).
@@ -1591,22 +1650,33 @@ const fn is_compound_assign(op: &verus_syn::BinOp) -> bool {
 }
 
 /// Every identifier in a token stream, groups included, and what follows a `.`: an identifier, a number (a
-/// positional field), or `$` (a field a macro argument names, as in `$s.$f`).
-fn stream_idents(ts: TokenStream, out: &mut Vec<String>, dotted: &mut Vec<String>) {
+/// positional field), or `$` (a field a macro argument names, as in `$s.$f`), with whether no argument list and no
+/// turbofish follows it.
+fn stream_idents(ts: TokenStream, out: &mut Vec<String>, dotted: &mut Vec<(String, bool)>) {
     // A `.` is a field access unless it is part of `..` (a range), whose second dot ends it.
     let (mut after_dot, mut prev_dot) = (false, false);
-    for t in ts {
+    let mut ts = ts.into_iter().peekable();
+    while let Some(t) = ts.next() {
         let dot = matches!(&t, TokenTree::Punct(p) if p.as_char() == '.');
+        let field = match ts.peek() {
+            Some(TokenTree::Group(g)) => g.delimiter() != proc_macro2::Delimiter::Parenthesis,
+            Some(TokenTree::Punct(p)) => {
+                p.as_char() != ':' || p.spacing() != proc_macro2::Spacing::Joint
+            }
+            _ => true,
+        };
         match t {
             TokenTree::Ident(i) => {
                 if after_dot {
-                    dotted.push(i.to_string());
+                    dotted.push((i.to_string(), field));
                 }
                 out.push(i.to_string());
             }
             TokenTree::Group(g) => stream_idents(g.stream(), out, dotted),
-            TokenTree::Punct(p) if after_dot && p.as_char() == '$' => dotted.push("$".to_string()),
-            TokenTree::Literal(l) if after_dot => dotted.push(l.to_string()),
+            TokenTree::Punct(p) if after_dot && p.as_char() == '$' => {
+                dotted.push(("$".to_string(), true));
+            }
+            TokenTree::Literal(l) if after_dot => dotted.push((l.to_string(), true)),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
         after_dot = dot && !prev_dot;
@@ -1666,6 +1736,7 @@ fn scrutinee(e: &verus_syn::Expr) -> Scrutinee {
         verus_syn::Expr::Unary(u) if matches!(u.op, verus_syn::UnOp::Deref(_)) => {
             one(&u.expr).map_or(Scrutinee::Other, Scrutinee::Deref)
         }
+        x if gives_mut(x) => Scrutinee::MutRef,
         x => match one(x) {
             Some(s) if s == "self" => Scrutinee::SelfValue,
             Some(s) => Scrutinee::Path(s),
@@ -1679,6 +1750,67 @@ fn scrutinee(e: &verus_syn::Expr) -> Scrutinee {
             }
         },
     }
+}
+
+/// Does `e` hold a `&mut` borrow, or a call of a method named `.._mut`, whose results may be written through?
+fn gives_mut(e: &verus_syn::Expr) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_expr_reference(&mut self, e: &'ast verus_syn::ExprReference) {
+            self.0 |= e.mutability.is_some();
+            visit::visit_expr_reference(self, e);
+        }
+        fn visit_expr_method_call(&mut self, e: &'ast verus_syn::ExprMethodCall) {
+            self.0 |= e.method.to_string().ends_with("_mut");
+            visit::visit_expr_method_call(self, e);
+        }
+        // A block and a closure have places of their own; what they give is not followed.
+        fn visit_expr_block(&mut self, _: &'ast verus_syn::ExprBlock) {}
+        fn visit_expr_closure(&mut self, _: &'ast verus_syn::ExprClosure) {}
+    }
+    let mut f = Finder(false);
+    f.visit_expr(e);
+    f.0
+}
+
+/// The names `pat` binds ([`LocalInfo`]), matched against `value` if that is known.
+fn locals(pat: &verus_syn::Pat, value: Option<&verus_syn::Expr>, out: &mut Vec<LocalInfo>) {
+    struct Names(Vec<proc_macro2::Ident>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, i: &'ast verus_syn::PatIdent) {
+            self.0.push(i.ident.clone());
+            visit::visit_pat_ident(self, i);
+        }
+    }
+    let (whole, written) = match pat {
+        verus_syn::Pat::Type(t) => (&*t.pat, Some(&*t.ty)),
+        p => (p, None),
+    };
+    let by_mut = value.is_some_and(gives_mut)
+        || matches!(written, Some(verus_syn::Type::Reference(r)) if r.mutability.is_some());
+    let ty = match (whole, written, value.map(strip_parens)) {
+        (verus_syn::Pat::Ident(_), Some(t), _) => Some(type_tree(t)),
+        (verus_syn::Pat::Ident(_), None, Some(verus_syn::Expr::Struct(s))) => {
+            let path = verus_syn::TypePath {
+                qself: None,
+                path: s.path.clone(),
+            };
+            Some(type_tree(&verus_syn::Type::Path(path)))
+        }
+        _ => None,
+    };
+    let mut names = Names(Vec::new());
+    names.visit_pat(whole);
+    out.extend(names.0.into_iter().map(|i| {
+        let (line, col) = pos(i.span());
+        LocalInfo {
+            name: i.to_string(),
+            ty: ty.clone(),
+            by_mut,
+            line,
+            col,
+        }
+    }));
 }
 
 /// The struct paths a pattern destructures by name with a binding, and whether it binds by `ref mut`.
@@ -1721,20 +1853,43 @@ fn pattern_bind(
     value: &verus_syn::Expr,
     in_verus: bool,
 ) -> Option<PatternBindInfo> {
+    pattern_bind_at(pat, scrutinee(value), pos(value.span()), in_verus)
+}
+
+/// [`pattern_bind`] against a value known by its `scrutinee`; `at` is the place when the pattern has none.
+fn pattern_bind_at(
+    pat: &verus_syn::Pat,
+    scrutinee: Scrutinee,
+    at: (u32, u32),
+    in_verus: bool,
+) -> Option<PatternBindInfo> {
     let mut b = BindFinder::default();
     b.visit_pat(pat);
     if b.paths.is_empty() && !b.ref_mut {
         return None;
     }
-    let (line, col) = pat_pos(pat).unwrap_or_else(|| pos(value.span()));
+    let (line, col) = pat_pos(pat).unwrap_or(at);
     Some(PatternBindInfo {
         paths: b.paths,
         ref_mut: b.ref_mut,
-        scrutinee: scrutinee(value),
+        scrutinee,
         in_verus,
         line,
         col,
     })
+}
+
+/// The [`PatternBindInfo`] of a parameter's pattern `pat` of type `ty`, whose value is behind a `&mut` when `ty` is one.
+fn typed_bind(
+    pat: &verus_syn::Pat,
+    ty: &verus_syn::Type,
+    in_verus: bool,
+) -> Option<PatternBindInfo> {
+    let by = match ty {
+        verus_syn::Type::Reference(r) if r.mutability.is_some() => Scrutinee::MutRef,
+        _ => Scrutinee::Other,
+    };
+    pattern_bind_at(pat, by, pos(ty.span()), in_verus)
 }
 
 /// A macro's arguments as the expressions they may build values in: comma-separated expressions; an element
@@ -1779,7 +1934,7 @@ fn macro_arg_exprs(m: &verus_syn::Macro, name: &str) -> Option<Vec<verus_syn::Ex
 /// What a macro call's arguments hold ([`macro_arg_exprs`]): their constructions (every path, any case) and
 /// field uses, nested macro calls included; or, when they do not parse, the call itself as unparsed. A
 /// `verus!` body is not an argument list; the caller parses it.
-fn macro_facts(m: &verus_syn::Macro, in_verus: bool, out: &mut MacroFacts) {
+fn macro_facts(m: &verus_syn::Macro, in_verus: bool, ghost: bool, out: &mut MacroFacts) {
     let name = m
         .path
         .segments
@@ -1791,8 +1946,11 @@ fn macro_facts(m: &verus_syn::Macro, in_verus: bool, out: &mut MacroFacts) {
         stream_idents(m.tokens.clone(), &mut idents, &mut dotted);
         idents.sort_unstable();
         idents.dedup();
-        dotted.sort_unstable();
-        dotted.dedup();
+        let names = |all: bool| {
+            let kept = dotted.iter().filter(|(_, field)| all || *field);
+            let set: std::collections::BTreeSet<&String> = kept.map(|(n, _)| n).collect();
+            set.into_iter().cloned().collect::<Vec<_>>()
+        };
         let (line, col) = m
             .path
             .segments
@@ -1801,7 +1959,8 @@ fn macro_facts(m: &verus_syn::Macro, in_verus: bool, out: &mut MacroFacts) {
         out.unparsed.push(UnparsedMacroInfo {
             name,
             idents,
-            dotted,
+            dotted: names(true),
+            fields: names(false),
             in_verus,
             line,
             col,
@@ -1815,10 +1974,12 @@ fn macro_facts(m: &verus_syn::Macro, in_verus: bool, out: &mut MacroFacts) {
             dst,
             FieldUse::Method("write_fmt".to_string()),
             in_verus,
+            ghost,
         ));
     }
     let mut f = MacroArgFinder {
         in_verus,
+        ghost,
         in_pat: false,
         out,
     };
@@ -1838,6 +1999,7 @@ struct MacroFacts {
 /// Visits a macro call's argument expressions ([`macro_facts`]).
 struct MacroArgFinder<'a> {
     in_verus: bool,
+    ghost: bool,
     /// Inside a pattern: a path there matches a value, it builds none.
     in_pat: bool,
     out: &'a mut MacroFacts,
@@ -1845,7 +2007,9 @@ struct MacroArgFinder<'a> {
 
 impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
     fn visit_expr_struct(&mut self, e: &'ast verus_syn::ExprStruct) {
-        self.out.ctors.extend(struct_construction(e, self.in_verus));
+        self.out
+            .ctors
+            .extend(struct_construction(e, self.in_verus, self.ghost));
         visit::visit_expr_struct(self, e);
     }
 
@@ -1853,7 +2017,7 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
         if e.qself.is_none() && !self.in_pat {
             self.out
                 .ctors
-                .extend(path_construction(&e.path, self.in_verus, true));
+                .extend(path_construction(&e.path, self.in_verus, self.ghost, true));
         }
         visit::visit_expr_path(self, e);
     }
@@ -1867,24 +2031,30 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
     fn visit_expr_assign(&mut self, e: &'ast verus_syn::ExprAssign) {
         self.out
             .fields
-            .extend(field_use(&e.left, FieldUse::Assign, self.in_verus));
+            .extend(assigned(&e.left, self.in_verus, self.ghost));
         visit::visit_expr_assign(self, e);
     }
 
     fn visit_expr_binary(&mut self, e: &'ast verus_syn::ExprBinary) {
         if is_compound_assign(&e.op) {
-            self.out
-                .fields
-                .extend(field_use(&e.left, FieldUse::Assign, self.in_verus));
+            self.out.fields.extend(field_use(
+                &e.left,
+                FieldUse::Assign,
+                self.in_verus,
+                self.ghost,
+            ));
         }
         visit::visit_expr_binary(self, e);
     }
 
     fn visit_expr_reference(&mut self, e: &'ast verus_syn::ExprReference) {
         if e.mutability.is_some() {
-            self.out
-                .fields
-                .extend(field_use(&e.expr, FieldUse::MutRef, self.in_verus));
+            self.out.fields.extend(field_use(
+                &e.expr,
+                FieldUse::MutRef,
+                self.in_verus,
+                self.ghost,
+            ));
         }
         visit::visit_expr_reference(self, e);
     }
@@ -1893,12 +2063,12 @@ impl<'ast> Visit<'ast> for MacroArgFinder<'_> {
         let how = FieldUse::Method(e.method.to_string());
         self.out
             .fields
-            .extend(field_use(&e.receiver, how, self.in_verus));
+            .extend(field_use(&e.receiver, how, self.in_verus, self.ghost));
         visit::visit_expr_method_call(self, e);
     }
 
     fn visit_macro(&mut self, m: &'ast verus_syn::Macro) {
-        macro_facts(m, self.in_verus, self.out);
+        macro_facts(m, self.in_verus, self.ghost, self.out);
     }
 }
 
@@ -2443,6 +2613,8 @@ struct Collector {
     inline: Vec<(String, Option<String>)>,
     /// Some module of `inline` has a `path` attribute that depends on a `cfg` or is no string.
     inline_unclear: bool,
+    /// Inside a clause, an `assert`, a `proof { }` or a ghost `let` ([`Collector::is_ghost`]).
+    ghost: bool,
 }
 
 impl Collector {
@@ -2594,6 +2766,7 @@ impl Collector {
                             }
                             _ => None,
                         },
+                        tree: type_tree(&t.ty),
                         ty: compact(quote_tokens(&*t.ty)),
                         line,
                         col,
@@ -2845,7 +3018,41 @@ fn use_renames(
     }
 }
 
+impl Collector {
+    /// Visit `what` as code that is not compiled ([`FieldUseInfo::ghost`]).
+    fn as_ghost(&mut self, what: impl FnOnce(&mut Self)) {
+        let was = std::mem::replace(&mut self.ghost, true);
+        what(self);
+        self.ghost = was;
+    }
+
+    /// Whether this place is not compiled: said by the code around it, or by its function's mode.
+    fn is_ghost(&self) -> bool {
+        self.ghost || (self.func.as_ref()).is_some_and(|f| f.mode != FnMode::Exec)
+    }
+}
+
 impl<'ast> Visit<'ast> for Collector {
+    fn visit_signature_spec(&mut self, i: &'ast verus_syn::SignatureSpec) {
+        self.as_ghost(|v| visit::visit_signature_spec(v, i));
+    }
+
+    fn visit_specification(&mut self, i: &'ast verus_syn::Specification) {
+        self.as_ghost(|v| visit::visit_specification(v, i));
+    }
+
+    fn visit_assert(&mut self, i: &'ast verus_syn::Assert) {
+        self.as_ghost(|v| visit::visit_assert(v, i));
+    }
+
+    fn visit_assert_forall(&mut self, i: &'ast verus_syn::AssertForall) {
+        self.as_ghost(|v| visit::visit_assert_forall(v, i));
+    }
+
+    fn visit_assume(&mut self, i: &'ast verus_syn::Assume) {
+        self.as_ghost(|v| visit::visit_assume(v, i));
+    }
+
     fn visit_item_fn(&mut self, i: &'ast verus_syn::ItemFn) {
         let end = i
             .semi_token
@@ -3079,11 +3286,33 @@ impl<'ast> Visit<'ast> for Collector {
         ) {
             self.quantifier = true;
         }
-        visit::visit_expr_unary(self, e);
+        if matches!(e.op, verus_syn::UnOp::Proof(_)) {
+            self.as_ghost(|v| visit::visit_expr_unary(v, e));
+        } else {
+            visit::visit_expr_unary(self, e);
+        }
         self.quantifier = false;
     }
 
+    fn visit_signature(&mut self, i: &'ast verus_syn::Signature) {
+        for a in &i.inputs {
+            if let verus_syn::FnArgKind::Typed(t) = &a.kind {
+                self.out
+                    .pattern_binds
+                    .extend(typed_bind(&t.pat, &t.ty, self.in_verus));
+            }
+        }
+        visit::visit_signature(self, i);
+    }
+
     fn visit_expr_closure(&mut self, c: &'ast verus_syn::ExprClosure) {
+        for i in &c.inputs {
+            if let verus_syn::Pat::Type(t) = &i.pat {
+                self.out
+                    .pattern_binds
+                    .extend(typed_bind(&t.pat, &t.ty, self.in_verus));
+            }
+        }
         if std::mem::replace(&mut self.quantifier, false) {
             self.record_quantifier(c);
             visit::visit_expr_closure(self, c);
@@ -3370,25 +3599,32 @@ impl<'ast> Visit<'ast> for Collector {
             });
         }
         if is_compound_assign(&e.op) {
-            self.out
-                .field_uses
-                .extend(field_use(&e.left, FieldUse::Assign, self.in_verus));
+            self.out.field_uses.extend(field_use(
+                &e.left,
+                FieldUse::Assign,
+                self.in_verus,
+                self.is_ghost(),
+            ));
         }
         visit::visit_expr_binary(self, e);
     }
 
     fn visit_expr_assign(&mut self, e: &'ast verus_syn::ExprAssign) {
+        let ghost = self.is_ghost();
         self.out
             .field_uses
-            .extend(field_use(&e.left, FieldUse::Assign, self.in_verus));
+            .extend(assigned(&e.left, self.in_verus, ghost));
         visit::visit_expr_assign(self, e);
     }
 
     fn visit_expr_reference(&mut self, e: &'ast verus_syn::ExprReference) {
         if e.mutability.is_some() {
-            self.out
-                .field_uses
-                .extend(field_use(&e.expr, FieldUse::MutRef, self.in_verus));
+            self.out.field_uses.extend(field_use(
+                &e.expr,
+                FieldUse::MutRef,
+                self.in_verus,
+                self.is_ghost(),
+            ));
         }
         visit::visit_expr_reference(self, e);
     }
@@ -3432,14 +3668,18 @@ impl<'ast> Visit<'ast> for Collector {
             path: segs.join("::"),
             generic_args,
             in_verus: self.in_verus,
+            ghost: self.is_ghost(),
             in_pattern: self.in_pat,
             line,
             col,
         });
         if e.qself.is_none() && !self.in_pat {
-            self.out
-                .constructions
-                .extend(path_construction(&e.path, self.in_verus, false));
+            self.out.constructions.extend(path_construction(
+                &e.path,
+                self.in_verus,
+                self.is_ghost(),
+                false,
+            ));
         }
         visit::visit_expr_path(self, e);
     }
@@ -3447,7 +3687,7 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_expr_struct(&mut self, e: &'ast verus_syn::ExprStruct) {
         self.out
             .constructions
-            .extend(struct_construction(e, self.in_verus));
+            .extend(struct_construction(e, self.in_verus, self.is_ghost()));
         visit::visit_expr_struct(self, e);
     }
 
@@ -3476,7 +3716,13 @@ impl<'ast> Visit<'ast> for Collector {
                 .pattern_binds
                 .extend(pattern_bind(&l.pat, &init.expr, self.in_verus));
         }
-        visit::visit_local(self, l);
+        let init = l.init.as_ref().map(|i| &*i.expr);
+        locals(&l.pat, init, &mut self.out.locals);
+        if l.ghost.is_some() || l.tracked.is_some() {
+            self.as_ghost(|v| visit::visit_local(v, l));
+        } else {
+            visit::visit_local(self, l);
+        }
     }
 
     fn visit_pat(&mut self, p: &'ast verus_syn::Pat) {
@@ -3490,6 +3736,7 @@ impl<'ast> Visit<'ast> for Collector {
             self.out
                 .pattern_binds
                 .extend(pattern_bind(&a.pat, &e.expr, self.in_verus));
+            locals(&a.pat, Some(&e.expr), &mut self.out.locals);
         }
         visit::visit_expr_match(self, e);
     }
@@ -3498,7 +3745,16 @@ impl<'ast> Visit<'ast> for Collector {
         self.out
             .pattern_binds
             .extend(pattern_bind(&e.pat, &e.expr, self.in_verus));
+        locals(&e.pat, Some(&e.expr), &mut self.out.locals);
         visit::visit_expr_let(self, e);
+    }
+
+    fn visit_expr_for_loop(&mut self, e: &'ast verus_syn::ExprForLoop) {
+        self.out
+            .pattern_binds
+            .extend(pattern_bind(&e.pat, &e.expr, self.in_verus));
+        locals(&e.pat, Some(&e.expr), &mut self.out.locals);
+        visit::visit_expr_for_loop(self, e);
     }
 
     fn visit_expr_call(&mut self, e: &'ast verus_syn::ExprCall) {
@@ -3514,8 +3770,35 @@ impl<'ast> Visit<'ast> for Collector {
         let how = FieldUse::Method(e.method.to_string());
         self.out
             .field_uses
-            .extend(field_use(&e.receiver, how, self.in_verus));
+            .extend(field_use(&e.receiver, how, self.in_verus, self.is_ghost()));
         self.closure_args(&e.method.to_string(), e.args.iter());
+        for a in &e.args {
+            if let verus_syn::Expr::Closure(c) = strip_parens(a) {
+                for i in &c.inputs {
+                    self.out
+                        .pattern_binds
+                        .extend(pattern_bind(&i.pat, &e.receiver, self.in_verus));
+                    locals(&i.pat, Some(&e.receiver), &mut self.out.locals);
+                }
+            }
+        }
+        if let Some(t) = &e.turbofish {
+            let types = t.args.iter().filter_map(|g| match g {
+                verus_syn::GenericArgument::Type(t) => Some(type_tree(t)),
+                _ => None,
+            });
+            let (line, col) = pos(e.method.span());
+            let call = ExprPathInfo {
+                path: e.method.to_string(),
+                generic_args: types.collect(),
+                in_verus: self.in_verus,
+                ghost: self.is_ghost(),
+                in_pattern: false,
+                line,
+                col,
+            };
+            self.out.turbofish_methods.push(call);
+        }
         self.out.literal_exempt.push(LiteralExempt {
             from: pos(e.paren_token.span.open()),
             to: last_pos(e.paren_token.span.close()),
@@ -3645,7 +3928,7 @@ impl<'ast> Visit<'ast> for Collector {
         } else {
             // An expression macro (`vec![..]`, `assert_eq!(..)`): its arguments may build values.
             let mut facts = MacroFacts::default();
-            macro_facts(m, self.in_verus, &mut facts);
+            macro_facts(m, self.in_verus, self.is_ghost(), &mut facts);
             self.out.constructions.extend(facts.ctors);
             self.out.field_uses.extend(facts.fields);
             self.out.unparsed_macros.extend(facts.unparsed);
