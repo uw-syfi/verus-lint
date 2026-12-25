@@ -35,7 +35,7 @@ pub struct Tok {
     /// Kind.
     pub kind: TokKind,
     /// Text: the identifier, punctuation character, literal spelling or delimiter.
-    pub text: String,
+    pub text: compact_str::CompactString,
     /// 1-based line.
     pub line: u32,
     /// 1-based column.
@@ -1300,7 +1300,7 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
                 let (line, col) = pos(i.span());
                 out.push(Tok {
                     kind: TokKind::Ident,
-                    text: i.to_string(),
+                    text: compact_str::format_compact!("{i}"),
                     line,
                     col,
                 });
@@ -1309,7 +1309,7 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
                 let (line, col) = pos(l.span());
                 out.push(Tok {
                     kind: TokKind::Literal,
-                    text: l.to_string(),
+                    text: compact_str::format_compact!("{l}"),
                     line,
                     col,
                 });
@@ -1334,7 +1334,7 @@ fn flatten(ts: TokenStream, out: &mut Vec<Tok>) {
                     kind: TokKind::Punct {
                         joint: p.spacing() == Spacing::Joint,
                     },
-                    text: p.as_char().to_string(),
+                    text: compact_str::CompactString::from(p.as_char()),
                     line,
                     col,
                 });
