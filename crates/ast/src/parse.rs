@@ -1626,7 +1626,7 @@ fn stream_idents(ts: TokenStream, out: &mut Vec<String>, dotted: &mut Vec<(Strin
             }
             TokenTree::Group(g) => stream_idents(g.stream(), out, dotted),
             TokenTree::Punct(p) if after_dot && p.as_char() == '$' => {
-                dotted.push(("$".to_string(), true))
+                dotted.push(("$".to_string(), true));
             }
             TokenTree::Literal(l) if after_dot => dotted.push((l.to_string(), true)),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
