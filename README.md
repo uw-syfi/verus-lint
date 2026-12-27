@@ -43,7 +43,7 @@ share one trait and registry. See [crates/ast/README.md](crates/ast/README.md).
 
 ```sh
 cargo install verus-lint-ast --locked
-verus-lint-ast --config verus-lint.toml [--rule ID] [--changed FILE..]
+verus-lint-ast --config verus-lint.toml [--rule ID] [--changed FILE.. | --within FOLDER [--not-asked FILE]]
 ```
 
 ## Impls that Verus skips

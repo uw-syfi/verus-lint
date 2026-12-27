@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.105
+
+- `--within FOLDER`: the whole workspace is judged, and only findings in files below that folder are reported and count for the exit status, for
+  crates of another author that stand beside the ones the rules were written for. A folder without a file of the workspace is an error, and
+  findings that name no file are about the workspace and are not reported.
+- `--not-asked FILE`, with it: rule instances left out there, each line `<instance id> = "<reason>"`. An id the config lacks and a blank reason are
+  errors.
+
 ## 0.8.104
 
 - New rule `one_impl_per_body`: no two impls of `trait_name` give `function` the same body. Comments, layout and a last comma do not count, a
