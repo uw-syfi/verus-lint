@@ -10,6 +10,7 @@ use crate::cache::ParseCache;
 use crate::config::AstConfig;
 use crate::registry::RuleRegistry;
 use crate::runner::{RunOptions, instances, run};
+use crate::within;
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, ValueEnum};
@@ -41,6 +42,14 @@ pub struct AstArgs {
     /// Report only findings these files can affect (workspace-relative or absolute paths).
     #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub changed: Option<Vec<String>>,
+    /// Report only findings in files below this folder (workspace-relative); the whole workspace
+    /// is judged. A folder without a file of the workspace is an error.
+    #[arg(long, value_name = "FOLDER", conflicts_with = "changed")]
+    pub within: Option<String>,
+    /// With `--within`: a TOML file of rule instances whose findings there are left out, each line
+    /// `<instance id> = "<reason>"`. An id the config lacks and a blank reason are errors.
+    #[arg(long, value_name = "FILE", requires = "within")]
+    pub not_asked: Option<PathBuf>,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     pub format: Format,
@@ -140,7 +149,13 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let t_parse = t0.elapsed();
-    let report = run(
+    let left_out = a
+        .not_asked
+        .as_deref()
+        .map(|p| within::not_asked(p, &cfg))
+        .transpose()?
+        .unwrap_or_default();
+    let mut report = run(
         &ws,
         &cfg,
         registry,
@@ -151,6 +166,9 @@ fn run_inner(a: &AstArgs, registry: &RuleRegistry) -> Result<ExitCode> {
             allowed: a.allowed,
         },
     )?;
+    if let Some(dir) = &a.within {
+        within::keep(&mut report, &ws, dir, &left_out)?;
+    }
     match a.format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&report.diagnostics)?),
         Format::Text => {
