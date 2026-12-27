@@ -798,16 +798,34 @@ fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
     })
 }
 
+/// Does a clause go on at `at`, right behind a brace group: was that group part of an expression (`match r { .. },`,
+/// `if a { .. } else { .. }`, `S { .. } == s`), or does the body follow it (`ensures match r { .. } { .. }`)? Behind a body
+/// stands the next item, and behind a loop's body the next statement: that may begin with `*`, `-` or one `&`, so these
+/// three do not count, and a clause that goes on with one of them is read as if it ended.
+fn clause_goes_on(toks: &[Tok], at: usize) -> bool {
+    let Some(t) = toks.get(at) else { return false };
+    let twice = |p: &str| t.is_punct(p) && toks.get(at + 1).is_some_and(|n| n.is_punct(p));
+    t.is_ident("else")
+        || twice("&")
+        || twice("|")
+        || [",", ".", "=", "+", "/", ">", "{"]
+            .iter()
+            .any(|p| t.is_punct(p))
+}
+
 /// From `from`, the last token of a ghost statement (`clause = false`: through its `;`, past every
 /// group, or through the brace group after a `by`, as in `assert(p) by { .. }`) or clause (up to,
-/// not including, the next `{`, or through the next `;`); never past the enclosing group.
+/// not including, the `{` of the body, or through the next `;`); never past the enclosing group.
 fn ghost_end(toks: &[Tok], from: usize, clause: bool) -> usize {
     let mut at = from;
     let mut by = false;
     while at < toks.len() {
         let tok = &toks[at];
         match tok.kind {
-            TokKind::Open if tok.is_punct("{") && clause => return at - 1,
+            TokKind::Open if tok.is_punct("{") && clause => match match_delim(toks, at) {
+                Some(close) if clause_goes_on(toks, close + 1) => at = close,
+                _ => return at - 1,
+            },
             TokKind::Open => match match_delim(toks, at) {
                 Some(close) if tok.is_punct("{") && by => return close,
                 Some(close) => at = close,
@@ -3962,6 +3980,46 @@ mod tests {
             "",
         );
         assert!(d.len() == 1 && d[0].contains("::window_ok: "), "{d:#?}");
+    }
+
+    #[test]
+    fn a_brace_group_in_a_clause_ends_no_clause() {
+        // What stands in a `match`, an `if` or a struct in a clause runs nothing, and nor does what stands behind it.
+        let main = "use crate::spec::run;\nfn main() { run(1); }\n";
+        let asked = |clause: &str, body: &str| {
+            let spec = format!(
+                "verus! {{\npub fn run(u: u64) -> (r: bool)\n    {clause}\n{{\n    {body}\n}}\n}}\n"
+            );
+            run(
+                &[(LIB, CHECK), ("boot/src/spec.rs", &spec), (MAIN, main)],
+                "",
+            )
+        };
+        let named = "limits::window_ok(u)";
+        for clause in [
+            format!("ensures\n        match r {{ true => {named}, _ => true }},"),
+            format!("ensures\n        match r {{ true => true, _ => false }},\n        {named},"),
+            format!("ensures match r {{ true => {named}, _ => true }}"),
+            format!("ensures\n        if r {{ true }} else {{ {named} }},"),
+            format!("ensures\n        r ==> {{ let v = u; {named} }},\n        r,"),
+            format!("requires\n        S {{ v: u }} == s(u),\n        {named},"),
+            format!("requires\n        match u {{ 0 => {named}, _ => true }} && {named},"),
+        ] {
+            let d = asked(&clause, "u > 4");
+            assert!(
+                d.len() == 1 && d[0].contains("::window_ok: ") && d[0].contains("nothing calls it"),
+                "{clause}: {d:#?}"
+            );
+            // The body behind such a clause still runs.
+            assert_eq!(asked(&clause, named), Vec::<String>::new(), "{clause}");
+        }
+        // Behind a loop's body stands a statement, whatever it begins with: the body runs.
+        for next in ["*x = 1;", "-1;", "&u;", "u > 1;", "if u > 1 { }"] {
+            let body = format!(
+                "while u > 1\n        invariant u > 0,\n        decreases u,\n    {{\n        {named};\n    }}\n    {next}\n    true"
+            );
+            assert_eq!(asked("ensures r,", &body), Vec::<String>::new(), "{next}");
+        }
     }
 
     #[test]

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `planted_controls_reached`, `proof_reachable`: a clause (`requires`, `ensures`, `invariant` ...) does not end at the brace of a `match`, an `if` or a
+  struct in it. What stood in and behind such a group counted as running code, so a check named there looked called.
+
 ## 0.8.105
 
 - `--within FOLDER`: the whole workspace is judged, and only findings in files below that folder are reported and count for the exit status, for
