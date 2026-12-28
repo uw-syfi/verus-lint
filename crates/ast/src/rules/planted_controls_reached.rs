@@ -799,7 +799,7 @@ fn item_end(toks: &[Tok], from: usize) -> Option<usize> {
 }
 
 /// Does a clause go on at `at`, right behind a brace group: was that group part of an expression (`match r { .. },`,
-/// `if a { .. } else { .. }`, `S { .. } == s`), or does the body follow it (`ensures match r { .. } { .. }`)? Behind a body
+/// `if a { .. } else { .. }`, `match r { .. } == s`), or does the body follow it (`ensures match r { .. } { .. }`)? Behind a body
 /// stands the next item, and behind a loop's body the next statement: that may begin with `*`, `-` or one `&`, so these
 /// three do not count, and a clause that goes on with one of them is read as if it ended.
 fn clause_goes_on(toks: &[Tok], at: usize) -> bool {
@@ -3984,7 +3984,7 @@ mod tests {
 
     #[test]
     fn a_brace_group_in_a_clause_ends_no_clause() {
-        // What stands in a `match`, an `if` or a struct in a clause runs nothing, and nor does what stands behind it.
+        // What stands in a `match`, an `if` or a block in a clause runs nothing, and nor does what stands behind it.
         let main = "use crate::spec::run;\nfn main() { run(1); }\n";
         let asked = |clause: &str, body: &str| {
             let spec = format!(
@@ -4002,7 +4002,7 @@ mod tests {
             format!("ensures match r {{ true => {named}, _ => true }}"),
             format!("ensures\n        if r {{ true }} else {{ {named} }},"),
             format!("ensures\n        r ==> {{ let v = u; {named} }},\n        r,"),
-            format!("requires\n        S {{ v: u }} == s(u),\n        {named},"),
+            format!("requires\n        (S {{ v: u }}) == s(u),\n        {named},"),
             format!("requires\n        match u {{ 0 => {named}, _ => true }} && {named},"),
         ] {
             let d = asked(&clause, "u > 4");
