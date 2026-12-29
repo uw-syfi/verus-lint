@@ -331,6 +331,7 @@ mod tests {
     }
 
     const ALL: &str = "types = [\"Set\"]";
+    const NONE: [&str; 0] = [];
 
     #[test]
     fn a_field_that_all_write_alike_is_found_and_one_that_differs_is_not() {
@@ -356,7 +357,7 @@ mod tests {
             "const C: Set = Set { off: &[], one: true };",
             "const D: Set = Set { off: &[4], one: true };",
         ];
-        assert!(keys(ALL, &files).is_empty());
+        assert_eq!(keys(ALL, &files), NONE);
         let one = "types = [\"Set\"]\nothers = 1";
         assert_eq!(
             keys(one, &files),
