@@ -14,17 +14,19 @@ mod verus;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use artifacts::{Built, Library};
 use rustc_hir::definitions::DefPathData;
 use rustc_middle::ty::print::PrintTraitRefExt;
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_span::SourceFileHash;
 use rustc_span::def_id::{CrateNum, DefId};
+use rustc_span::{SourceFileHash, Symbol};
 use verus::{Judged, Listed, Name, Trait};
+use vir::ast::{CrateId, Segment};
 
 /// The Verus release whose `.vir` files this program reads.
-pub const VERUS: &str = "0.2026.07.18.3a4d30b";
+pub const VERUS: &str = "0.2026.12.27.fb52791";
 
 const USAGE: &str = "usage: verus-lint-impls --out DIR --artifacts FILE.. [--program NAME --metadata FILE] [--list] PACKAGE..
   PACKAGE           a package whose library is to be checked; one that Verus did not compile has no .vir file and no judged impl
@@ -101,23 +103,45 @@ fn args() -> Result<Args, String> {
 /// nothing of Verus.
 fn name(tcx: TyCtxt<'_>, id: DefId) -> Name {
     let path = tcx.def_path(id);
-    let mut segments = vec![];
-    for s in &path.data {
-        match &s.data {
-            DefPathData::ValueNs(n) | DefPathData::TypeNs(n) => segments.push(n.to_string()),
-            DefPathData::Impl => segments.push(format!("impl&%{}", s.disambiguator)),
-            DefPathData::ForeignMod => {}
-            other => segments.push(format!("{other:?}#{}", s.disambiguator)),
-        }
-    }
+    let segment = |data: &DefPathData, n: u32| {
+        Ok(match data {
+            DefPathData::ValueNs(s) => Segment::V(Arc::new(s.to_string()), n),
+            DefPathData::TypeNs(s) => Segment::T(Arc::new(s.to_string()), n),
+            DefPathData::Ctor => Segment::Ctor(n),
+            DefPathData::Impl => Segment::Impl(n),
+            DefPathData::ForeignMod => Segment::ForeignMod(n),
+            DefPathData::OpaqueTy => Segment::OpaqueTy(n),
+            DefPathData::Closure => Segment::Closure(n),
+            DefPathData::AnonConst => Segment::AnonConst(n),
+            other => return Err(format!("{other:?}#{n}")),
+        })
+    };
     Name {
         krate: krate(tcx, path.krate),
-        path: segments,
+        path: path
+            .data
+            .iter()
+            .map(|s| segment(&s.data, s.disambiguator))
+            .collect(),
+    }
+}
+
+/// Which crate `c` is to Verus (`mk_crate_id` of rust_verify): `core`, `alloc` and `vstd` are known by an item only they define, so
+/// that another crate of the same name is not taken for one of them.
+fn crate_id(tcx: TyCtxt<'_>, c: CrateNum) -> CrateId {
+    let name = tcx.crate_name(c);
+    let defines = |d: Option<DefId>| d.is_some_and(|d| d.krate == c);
+    let vstd = Symbol::intern("verus::vstd::invariant::open_invariant_end");
+    match name.as_str() {
+        "core" if defines(tcx.lang_items().sized_trait()) => CrateId::Core,
+        "alloc" if defines(tcx.lang_items().owned_box()) => CrateId::Alloc,
+        "vstd" if defines(tcx.get_diagnostic_item(vstd)) => CrateId::Vstd,
+        n => CrateId::Id(Arc::new(n.to_owned()), tcx.stable_crate_id(c).as_u64()),
     }
 }
 
 fn krate(tcx: TyCtxt<'_>, c: CrateNum) -> String {
-    verus::crate_name(tcx.crate_name(c).as_str(), tcx.stable_crate_id(c).as_u64())
+    verus::crate_text(&crate_id(tcx, c))
 }
 
 /// `file:line:column` of an impl and, for one that a macro wrote, of the outermost macro's call.
@@ -172,7 +196,8 @@ impl Check {
             else {
                 continue;
             };
-            judged.insert(c, verus::read(&vir, tcx.crate_name(c).as_str() == "vstd")?);
+            let vstd = matches!(crate_id(tcx, c), CrateId::Vstd);
+            judged.insert(c, verus::read(&vir, vstd)?);
         }
         // A trait is checked code's when its own crate declares it to Verus.
         let mut traits: HashMap<&Name, Trait> = HashMap::new();
@@ -181,7 +206,7 @@ impl Check {
                 let all = traits.entry(n).or_default();
                 all.own |= t.own;
                 all.promises |= t.promises;
-                all.switch = all.switch.take().or_else(|| t.switch.clone());
+                all.switches.extend(t.switches.iter().cloned());
             }
         }
         let mut ids: HashMap<Name, DefId> = HashMap::new();
@@ -254,8 +279,8 @@ impl Check {
             .find(|n| n.krate == home && !same.contains_key(n))
         {
             return Err(format!(
-                "{crate_name}: Verus lists an impl {} that rustc does not have",
-                n.path.join("::")
+                "{crate_name}: Verus lists an impl {:?} that rustc does not have",
+                n.path
             ));
         }
         let mut k = Counts::default();
@@ -271,7 +296,7 @@ impl Check {
             let l = j.and_then(|j| j.impls.get(n));
             // The switch of an outside trait: only `spec` items, listed by Verus under the outside trait's name. A skipped one switches
             // nothing on.
-            if traits.values().any(|t| t.switch.as_ref() == Some(&of)) {
+            if traits.values().any(|t| t.switches.contains(&of)) {
                 if l.is_some_and(|l| l.judged > 0) {
                     k.judged += 1
                 } else {
@@ -383,12 +408,13 @@ fn why(
     }
 }
 
-/// Whether `verus!` wrote the item (it leaves an attribute of its own; a derive's impl has its type's), and whether the item or a module
+/// Whether `verus!` wrote the item (it leaves `verus::internal(verus_macro)`; `#[verus_verify]` leaves another word of
+/// `verus::internal`, which does not count; a derive's impl has its type's), and whether the item or a module
 /// around it is marked `verifier::external`.
 fn marks(tcx: TyCtxt<'_>, id: DefId) -> (bool, bool) {
     let mut around = std::iter::successors(Some(id), |d| tcx.opt_parent(*d));
     let external = around.any(|d| has(tcx, d, "verifier", "external"));
-    let written = tcx.is_automatically_derived(id) || has(tcx, id, "verus", "internal");
+    let written = tcx.is_automatically_derived(id) || has(tcx, id, "verus", "verus_macro");
     (written, external)
 }
 
@@ -482,24 +508,24 @@ fn one_run(tcx: TyCtxt<'_>, c: CrateNum, library: &Library, j: &Judged) -> Resul
 }
 
 /// Whether checked code gets an `ensures` of this trait, which stands outside checked code, for the type `of`: always when the trait's
-/// specification has no switch, else when the type has an impl of the switch.
+/// specification has no switch, else when the type has an impl of one of its switches.
 fn promised<'tcx>(tcx: TyCtxt<'tcx>, t: &Trait, of: Ty<'tcx>, ids: &HashMap<Name, DefId>) -> bool {
-    let Some(switch) = &t.switch else {
+    if t.switches.is_empty() {
         return t.promises;
-    };
-    // A switch no loaded crate has cannot be read: then the promise counts as on.
-    let Some(switch) = ids.get(switch) else {
-        return t.promises;
-    };
+    }
     // One type constructor, whatever its arguments: rather one refusal too many.
     let same = |a: Ty<'tcx>| match (a.peel_refs().ty_adt_def(), of.peel_refs().ty_adt_def()) {
         (Some(a), Some(b)) => a.did() == b.did(),
         _ => a.to_string() == of.to_string(),
     };
+    // A switch no loaded crate has cannot be read: then the promise counts as on.
     t.promises
-        && tcx
-            .all_impls(*switch)
-            .any(|i| same(tcx.impl_trait_ref(i).skip_binder().self_ty()))
+        && t.switches.iter().any(|switch| {
+            ids.get(switch).is_none_or(|switch| {
+                tcx.all_impls(*switch)
+                    .any(|i| same(tcx.impl_trait_ref(i).skip_binder().self_ty()))
+            })
+        })
 }
 
 fn loaded_from(tcx: TyCtxt<'_>, c: CrateNum, file: &Path) -> bool {

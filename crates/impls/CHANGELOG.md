@@ -1,5 +1,13 @@
 # Changelog of verus-lint-impls
 
+## 0.1.3
+
+- Reads the files of Verus 0.2026.12.27.fb52791 and is built with Rust 1.100.1. No longer reads those of 0.2026.07.18.3a4d30b.
+- "`verus!` wrote it" now asks for the word `verus_macro`: this release's `#[verus_verify]` leaves a `verus::internal` attribute too, and an impl
+  with it and no `verus!` stays refused.
+- An impl that Verus marks as external and did not take over is one whose contract is only assumed. A trait with several switches promises when any
+  of them is implemented. `core`, `alloc` and `vstd` are known by what they define, not by name, as Verus knows them.
+
 ## 0.1.2
 
 - Each source that the `.vir` file names is held against the file on disk. An incremental build hands out the `.rmeta` of the build before when an edit
