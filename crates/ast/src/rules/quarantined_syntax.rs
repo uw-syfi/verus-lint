@@ -115,7 +115,7 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let pats = p
         .patterns
         .iter()
-        .map(|s| Pattern::new(s).ok_or_else(|| anyhow!("rule `{ID}`: empty pattern")))
+        .map(|s| Pattern::new(s).map_err(|e| anyhow!("rule `{ID}`: {e}")))
         .collect::<Result<_>>()?;
     let types = p
         .spec_signature_types

@@ -91,7 +91,7 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let exprs = p
         .forbid_exprs
         .iter()
-        .map(|s| Pattern::new(s).ok_or_else(|| anyhow!("rule `{ID}`: empty expression")))
+        .map(|s| Pattern::new(s).map_err(|e| anyhow!("rule `{ID}`: {e}")))
         .collect::<Result<_>>()?;
     Ok(Box::new(Rule { p, exprs }))
 }
