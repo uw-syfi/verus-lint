@@ -26,6 +26,7 @@ pub mod registry;
 pub mod rules;
 pub mod runner;
 pub mod snippet;
+mod texts;
 pub mod unseen;
 pub mod within;
 pub mod workspace;

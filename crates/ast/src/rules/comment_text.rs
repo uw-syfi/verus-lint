@@ -28,9 +28,10 @@
 //! help = "say the reason itself"
 //! ```
 
-use crate::comments::{CommentLine, comment_lines};
+use crate::comments::comment_lines;
 use crate::diag::Diagnostic;
 use crate::registry::{AstRule, Scope, params};
+use crate::texts::{listed, paragraphs};
 use crate::workspace::{WorkspaceCtx, globset};
 use anyhow::{Context, Result, bail};
 use globset::GlobSet;
@@ -105,61 +106,6 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
         vendored: p.vendored,
         forbid: p.forbid.into_iter().map(form).collect::<Result<_>>()?,
     }))
-}
-
-/// Comment lines on consecutive lines, joined by blanks, with each one's offset in the text.
-struct Comment {
-    text: String,
-    starts: Vec<(usize, u32)>,
-}
-
-impl Comment {
-    fn line_at(&self, offset: usize) -> u32 {
-        let i = self.starts.partition_point(|(s, _)| *s <= offset);
-        self.starts[i.saturating_sub(1)].1
-    }
-}
-
-/// The comments of a file; an empty line of a comment ends a paragraph, and nothing is joined over it.
-fn paragraphs(lines: Vec<CommentLine>) -> Vec<Comment> {
-    let mut out: Vec<Comment> = Vec::new();
-    let mut last = 0;
-    for l in lines.into_iter().filter(|l| !l.text.is_empty()) {
-        match out.last_mut().filter(|_| l.line <= last + 1) {
-            Some(c) => {
-                c.text.push(' ');
-                c.starts.push((c.text.len(), l.line));
-                c.text.push_str(&l.text);
-            }
-            None => out.push(Comment {
-                starts: vec![(0, l.line)],
-                text: l.text,
-            }),
-        }
-        last = l.line;
-    }
-    out
-}
-
-/// The files that the manifest at `at` lists as other people's, workspace-relative.
-fn listed(ctx: &WorkspaceCtx<'_>, at: &str) -> Result<Vec<String>> {
-    let text = ctx.read(at).context("cannot be read")?;
-    let doc: toml::Table = toml::from_str(&text)?;
-    let dir = at.rsplit_once('/').map_or("", |(d, _)| d);
-    let files = doc.get("file").and_then(toml::Value::as_array);
-    files
-        .into_iter()
-        .flatten()
-        .map(|f| {
-            let path = f.get("path").and_then(toml::Value::as_str);
-            let path = path.context("a `[[file]]` has no `path`")?;
-            Ok(if dir.is_empty() {
-                path.to_string()
-            } else {
-                format!("{dir}/{path}")
-            })
-        })
-        .collect()
 }
 
 impl Rule {

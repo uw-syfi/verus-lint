@@ -30,6 +30,7 @@ pub mod heavy_open_spec;
 pub mod lint_policy;
 pub mod modes;
 pub mod named_items;
+pub mod names_in_text;
 pub mod no_cfg_on_ghost_stmt;
 pub mod no_duplicate_pub_type_name;
 pub mod no_exec_layers;
@@ -41,6 +42,7 @@ pub mod no_unused_spec_param;
 pub mod no_wildcard_match_arm;
 pub mod no_wildcard_struct_pattern;
 pub mod one_impl_per_body;
+pub mod package_names_in_text;
 pub mod paired_cfg;
 pub mod pinned_uninterp_keys;
 pub mod plain_beside_trusted;
@@ -83,7 +85,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 64] = [
+    let all: [BuiltIn; 66] = [
         (
             closed_construction::ID,
             closed_construction::SUMMARY,
@@ -406,6 +408,18 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             comment_text::ID,
             comment_text::SUMMARY,
             comment_text::factory,
+            &[],
+        ),
+        (
+            names_in_text::ID,
+            names_in_text::SUMMARY,
+            names_in_text::factory,
+            &[],
+        ),
+        (
+            package_names_in_text::ID,
+            package_names_in_text::SUMMARY,
+            package_names_in_text::factory,
             &[],
         ),
         (
