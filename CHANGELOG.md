@@ -3,7 +3,7 @@
 ## 0.8.106
 
 - New rule `shown_names`: what the public items of one crate show of the crates in `crates` is the list `shown`, each line
-  `"<where> <item> <name>" = "<reason>"`: in a signature, a contract, an open body, a public field or variant, a type of a trait impl or a
+  `"<where> <item> <name>" = "<reason>"`: in a signature, a contract, an open body, a public field or variant, the head or a type of an impl, or a
   `pub use`. A name that is shown and not listed is a finding, and so is a line that shows nothing any more. A name is followed through
   imports, renames and private aliases of the crate; a glob import from one of `crates` is a finding.
 
