@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.114
+
+- `crate_hygiene`: `max_file_lines_verus`, the cap of a file that holds a `verus!` block, in place of `max_file_lines`. verusfmt lays the text of such a
+  block out in about a quarter more lines than it is written in, so one number for all files is two limits. A file counts by its block, not by its path.
+
 ## 0.8.113
 
 - `names_in_text`, `package_names_in_text`: a text of the workspace is judged by the workspace's own code alone, a text beside it by the code of both. So a

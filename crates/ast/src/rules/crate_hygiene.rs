@@ -7,6 +7,7 @@
 //! max_crate_lines = 8000             # all lines of the crate's included files
 //! max_crate_non_test_lines = 3500    # lines outside test code
 //! max_file_lines = 1000
+//! max_file_lines_verus = 1250          # instead of it, for a file with a `verus!` block (its formatter lays code out in more lines)
 //!
 //! [ast.rules.hygiene]
 //! kind = "crate_hygiene"
@@ -100,6 +101,8 @@ struct Params {
     max_crate_lines: Option<u64>,
     max_crate_non_test_lines: Option<u64>,
     max_file_lines: Option<u32>,
+    /// The cap of a file that holds a `verus!` block; without it `max_file_lines` is every file's.
+    max_file_lines_verus: Option<u32>,
     #[serde(default)]
     forbid_macros: Vec<String>,
     forbid_identifiers: Option<IdentCfg>,
@@ -210,7 +213,11 @@ impl AstRule for Rule {
     }
 
     fn check_file(&self, f: &ParsedFile, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
-        if let Some(max) = self.p.max_file_lines
+        let cap = match self.p.max_file_lines_verus {
+            Some(max) if f.macros.iter().any(|m| m.name == "verus") => Some(max),
+            _ => self.p.max_file_lines,
+        };
+        if let Some(max) = cap
             && f.lines > max
         {
             out.push(
@@ -891,6 +898,49 @@ mod tests {
         .unwrap();
         let m: Vec<_> = d.iter().map(|d| d.message.clone()).collect();
         assert_eq!(m.len(), 3, "{m:#?}"); // two files over 10, crate over 20 lines; non-test 12 is at the cap
+    }
+
+    #[test]
+    fn a_file_with_a_verus_block_has_a_cap_of_its_own() {
+        let plain = |n: usize| "fn f() {}\n".repeat(n);
+        let block = |n: usize| format!("verus! {{\n{}}}\n", "proof fn f() {}\n".repeat(n - 2));
+        // The word alone, in a comment and in a string, is no block.
+        let named = format!(
+            "// verus! {{ }}\nconst S: &str = \"verus! {{ }}\";\n{}",
+            plain(9)
+        );
+        let files = [
+            ("a/src/plain_at.rs", plain(10)),
+            ("a/src/plain_over.rs", plain(11)),
+            ("a/src/named_over.rs", named),
+            ("a/src/block_at.rs", block(13)),
+            ("a/src/block_over.rs", block(14)),
+            (
+                "a/src/in_module_over.rs",
+                format!("mod m {{\n{}}}\n", block(12)),
+            ),
+        ];
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let judged = |cfg: &str| {
+            let d = check_snippet("crate_hygiene", cfg, &files).unwrap();
+            let mut m: Vec<_> = d
+                .iter()
+                .map(|d| format!("{}: {}", d.file.as_deref().unwrap_or("?"), d.message))
+                .collect();
+            m.sort();
+            m
+        };
+        assert_eq!(
+            judged("max_file_lines = 10\nmax_file_lines_verus = 13"),
+            [
+                "a/src/block_over.rs: file has 14 lines (cap 13)",
+                "a/src/in_module_over.rs: file has 14 lines (cap 13)",
+                "a/src/named_over.rs: file has 11 lines (cap 10)",
+                "a/src/plain_over.rs: file has 11 lines (cap 10)",
+            ]
+        );
+        assert_eq!(judged("max_file_lines = 10").len(), 5); // without it, one cap for every file
+        assert_eq!(judged("max_file_lines_verus = 13").len(), 2); // alone, no other file has a cap
     }
 
     #[test]
