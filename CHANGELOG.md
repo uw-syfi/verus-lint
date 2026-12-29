@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.112
+
+- `names_in_text`, `package_names_in_text`: an entry of `known` that keeps out no finding is reported only where every directory of `beside` is there. A
+  copy of the workspace alone lacks the texts that the entry may be for.
+
 ## 0.8.111
 
 - New rule `names_in_text`: a name that a comment or a Markdown page writes is a name that the code has. A rename leaves the old name in texts, and the

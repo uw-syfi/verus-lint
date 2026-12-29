@@ -272,7 +272,7 @@ impl AstRule for Rule {
                 ));
             }
         }
-        self.read.known.unused(out);
+        self.read.unused(ctx, out);
     }
 }
 
