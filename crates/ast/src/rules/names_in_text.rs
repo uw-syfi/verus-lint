@@ -17,7 +17,7 @@
 //!   not judged, and neither is a word of a URL;
 //! * `quoted`: only words between backticks and in the code blocks of a page are judged;
 //! * `known`: tables `{ names, files, reason }`, names of others that a text may say: globs, in all files or in those of `files`.
-//!   An entry that keeps out no finding is a finding.
+//!   An entry that keeps out no finding is a finding, unless a directory of `beside` is missing: then nobody can tell.
 //!
 //! The instance's `include` and `exclude` say nothing here. Test code of a crate is judged with `tests = true`.
 //!
@@ -175,7 +175,7 @@ impl AstRule for Rule {
                 out.push(Diagnostic::at(&s.file, s.line, 0, message).help(self.help.clone()));
             }
         }
-        self.read.known.unused(out);
+        self.read.unused(ctx, out);
     }
 }
 
@@ -332,6 +332,7 @@ names = ['[A-Z][a-z0-9]+[A-Z]\w*', 'lemma_\w+']
                 CODE,
                 ("a.md", "InfiniBand OldName\n"),
                 ("b.md", "OldName\n"),
+                ("../ci/a.py", ""),
             ],
         );
         let want = [
@@ -341,6 +342,9 @@ names = ['[A-Z][a-z0-9]+[A-Z]\w*', 'lemma_\w+']
         let mut got = got;
         got.sort();
         assert_eq!(got, want);
+        // Without `../ci` the name may be said there.
+        let got = found_by(&cfg, &[CODE, ("b.md", "OldName\n")]);
+        assert_eq!(got, Vec::<String>::new());
     }
 
     #[test]
