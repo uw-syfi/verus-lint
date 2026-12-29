@@ -16,7 +16,12 @@
 //! * `loc`: caps on the lines of all included files together (non-test and total). By default
 //!   every line counts. With `count = "code"`, a line counts only if it holds something besides
 //!   whitespace and comments (`//`, `///`, `//!` and `/* */`, nested or not), so documenting
-//!   trusted code costs no budget. The ledger's counts use the same mode.
+//!   trusted code costs no budget. The ledger's counts use the same mode. With `test_cfgs` (compiler
+//!   cfgs that no shipped build sets, say the one of a fake driver), a line that compiles only under
+//!   them counts as test code: an item, statement, field, field value or match arm under
+//!   `#[cfg(x)]`, `#[cfg(any(x, test))]` with every alternative listed, or `#[cfg(all(x, ..))]`, and
+//!   each line of a file that only a `mod` under such a cfg declares. What `not(x)` gates still
+//!   counts. Only this count changes: every rule judges those lines as before.
 //! * `ledger`: a markdown table listing every included crate with its line counts, plus a
 //!   totals sentence, kept equal to the source. With `counts = false` the table only has to list
 //!   every included crate (and nothing else); the `loc` caps still bound the code, and a cap
@@ -69,7 +74,7 @@ use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Rule id.
 pub const ID: &str = "tcb_boundary";
@@ -117,6 +122,9 @@ struct LocCfg {
     /// code must lower the cap in the same change and no headroom is left for later.
     #[serde(default)]
     exact: bool,
+    /// Compiler cfgs that no shipped build sets: what compiles only under them is counted as tests.
+    #[serde(default)]
+    test_cfgs: Vec<String>,
 }
 
 /// Which lines `loc` (and the ledger) count.
@@ -238,23 +246,28 @@ pub(super) fn code_lines(src: &str) -> Vec<bool> {
     lines
 }
 
-/// `(lines, non-test lines)` of `f` under `mode`.
-fn file_counts(f: &ParsedFile, mode: LocCount) -> (u64, u64) {
-    match mode {
-        LocCount::All => (u64::from(f.lines), u64::from(f.non_test_lines)),
-        LocCount::Code => {
-            let code = code_lines(f.source.strip_prefix('\u{feff}').unwrap_or(&f.source));
-            let mut all = 0;
-            let mut prod = 0;
-            for (n, _) in (1u32..).zip(&code).filter(|(_, c)| **c) {
-                all += 1;
-                if !f.is_test_line(n) {
-                    prod += 1;
-                }
-            }
-            (all, prod)
+/// `(lines, non-test lines)` of `f` under `mode`; `cfgs` are the names of `loc.test_cfgs` and `test`.
+fn file_counts(f: &ParsedFile, mode: LocCount, cfgs: &BTreeSet<String>) -> (u64, u64) {
+    let spans: Vec<(u32, u32)> = f
+        .cfg_spans
+        .iter()
+        .filter(|(_, _, names)| names.iter().all(|n| cfgs.contains(n)))
+        .map(|&(a, b, _)| (a, b))
+        .collect();
+    let test = |n: u32| f.is_test_line(n) || spans.iter().any(|&(a, b)| a <= n && n <= b);
+    let counted: Vec<bool> = match mode {
+        LocCount::All => (0..f.lines).map(|_| true).collect(),
+        LocCount::Code => code_lines(f.source.strip_prefix('\u{feff}').unwrap_or(&f.source)),
+    };
+    let mut all = 0;
+    let mut prod = 0;
+    for (n, _) in (1u32..).zip(&counted).filter(|(_, c)| **c) {
+        all += 1;
+        if !test(n) {
+            prod += 1;
         }
     }
+    (all, prod)
 }
 
 fn col_crate() -> String {
@@ -569,13 +582,25 @@ impl AstRule for Rule {
 
     fn check_workspace(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
         let mode = self.p.loc.as_ref().map_or(LocCount::All, |l| l.count);
+        let mut cfgs: BTreeSet<String> = self
+            .p
+            .loc
+            .iter()
+            .flat_map(|l| l.test_cfgs.iter().cloned())
+            .collect();
+        if !cfgs.is_empty() {
+            cfgs.insert("test".into());
+        }
+        let gated = ctx.ws.cfg_module_files(&cfgs);
         let mut per_crate: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
         for f in ctx.files() {
             let dir = ctx.crate_of(f).map_or("", |c| c.dir.as_str());
             let e = per_crate.entry(dir).or_default();
-            let (all, prod) = file_counts(f, mode);
+            let (all, prod) = file_counts(f, mode, &cfgs);
             e.0 += all;
-            e.1 += prod;
+            if !gated.contains(f.path.as_str()) {
+                e.1 += prod;
+            }
         }
         let (total, prod) = per_crate
             .values()
@@ -1601,5 +1626,123 @@ mod tests {
         .unwrap();
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("`ExDevice`"), "{d:#?}");
+    }
+
+    const FAKE_MANIFEST: (&str, &str) = ("a/Cargo.toml", "[package]\nname = \"a\"\n");
+
+    /// `(lines, non-test lines)` that the count finds in `files`.
+    fn counted(test_cfgs: &str, files: &[(&str, &str)]) -> (String, String) {
+        let cfg = format!(
+            "tests = true\nloc = {{ max_non_test = 0, max_total = 0, count = \"code\"{test_cfgs} }}"
+        );
+        let d = check_snippet("tcb_boundary", &cfg, &[&[FAKE_MANIFEST], files].concat()).unwrap();
+        let n = |what: &str| {
+            let of = d.iter().find(|x| x.message.contains(what));
+            of.map_or_else(
+                || "0".into(),
+                |x| x.message.split(' ').nth(4).unwrap_or("?").to_string(),
+            )
+        };
+        (n(" lines, tests included"), n(" non-test lines"))
+    }
+
+    const LISTED: &str = ", test_cfgs = [\"fake\", \"probe\"]";
+
+    #[test]
+    fn what_compiles_only_under_a_listed_cfg_counts_as_tests() {
+        // Each piece, and how many of its lines count without the list and with it.
+        let pieces = [
+            ("#[cfg(fake)]\nfn f() {\n    g();\n}\n", 4, 0),
+            ("#[cfg(any(test, fake))]\nuse a::b;\n", 2, 0),
+            ("#[cfg(any(probe, fake))]\nstatic S: u8 = 1;\n", 2, 0),
+            ("#[cfg(all(fake, unix))]\nfn f() {}\n", 2, 0),
+            (
+                "struct S {\n    a: u8,\n    #[cfg(probe)]\n    b: u8,\n}\n",
+                5,
+                3,
+            ),
+            (
+                "fn f() -> S {\n    S {\n        a: 1,\n        #[cfg(probe)]\n        b: h(\n            2,\n        ),\n    }\n}\n",
+                9,
+                5,
+            ),
+            (
+                "fn f(&self) {\n    #[cfg(probe)]\n    self.log.op(\n        1,\n    );\n    #[cfg(fake)]\n    let a = 1;\n    #[cfg(fake)]\n    x.y = 2;\n    g();\n}\n",
+                11,
+                3,
+            ),
+            (
+                "fn f(x: u8) {\n    match x {\n        #[cfg(fake)]\n        1 => {\n            g();\n        }\n        _ => {}\n    }\n}\n",
+                9,
+                5,
+            ),
+            (
+                "impl T {\n    #[cfg(fake)]\n    fn f() {}\n    fn g() {}\n}\n",
+                5,
+                3,
+            ),
+        ];
+        for (src, all, left) in pieces {
+            let files = [("a/src/lib.rs", src)];
+            let said = |c| counted(c, &files);
+            assert_eq!(said(LISTED), (all.to_string(), left.to_string()), "{src}");
+        }
+    }
+
+    /// Planted negative controls: what a build without the cfg compiles, or a cfg that is not listed, counts.
+    #[test]
+    fn what_a_shipped_build_can_compile_still_counts() {
+        for gate in [
+            "#[cfg(not(fake))]",
+            "#[cfg(other)]",
+            "#[cfg(any(fake, other))]",
+            "#[cfg(any(fake, not(fake)))]",
+            "#[cfg(any(fake, feature = \"x\"))]",
+            "#[cfg(all(not(fake), other))]",
+            "#[cfg(fake = \"1\")]",
+            "#[cfg_attr(fake, inline)]",
+            "#[allow(fake)]",
+        ] {
+            let src = format!("{gate}\nfn f() {{}}\n");
+            let said = counted(LISTED, &[("a/src/lib.rs", &src)]);
+            assert_eq!(said, ("2".into(), "2".into()), "{gate}");
+        }
+        let src = "#[cfg(fake)]\nfn f() {}\n";
+        let said = counted("", &[("a/src/lib.rs", src)]);
+        assert_eq!(said, ("2".into(), "2".into()), "no list");
+    }
+
+    #[test]
+    fn a_file_that_only_a_listed_cfg_declares_counts_as_tests() {
+        let files = |lib: &'static str| {
+            [
+                ("a/src/lib.rs", lib),
+                ("a/src/fake.rs", "fn f() {}\nmod below;\n"),
+                ("a/src/fake/below.rs", "fn g() {}\n"),
+            ]
+        };
+        let said = |lib| counted(LISTED, &files(lib));
+        assert_eq!(said("#[cfg(fake)]\nmod fake;\n"), ("5".into(), "0".into()));
+        // Planted negative controls: declared for every build, for the builds without the cfg, and twice.
+        assert_eq!(said("mod fake;\n"), ("4".into(), "4".into()));
+        assert_eq!(
+            said("#[cfg(not(fake))]\nmod fake;\n"),
+            ("5".into(), "5".into())
+        );
+        let twice = "#[cfg(fake)]\nmod fake;\n#[path = \"fake.rs\"]\nmod served;\n";
+        // Of `served` the compiler looks for `below` beside lib.rs, so fake/below.rs is still the fake's alone.
+        assert_eq!(said(twice), ("7".into(), "4".into()));
+        let below = |at| {
+            let files = [
+                ("a/src/lib.rs", twice),
+                ("a/src/fake.rs", "#[path = \"fake/x.rs\"]\nmod x;\n"),
+                ("a/src/fake/x.rs", "mod y;\n"),
+                (at, "fn g() {}\n"),
+            ];
+            counted(LISTED, &files)
+        };
+        // What the second declaration reaches in its turn, file by file.
+        assert_eq!(below("a/src/fake/y.rs"), ("8".into(), "6".into()));
+        assert_eq!(below("a/src/fake/z.rs"), ("8".into(), "5".into()));
     }
 }

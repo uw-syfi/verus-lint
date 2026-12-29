@@ -564,6 +564,43 @@ impl Workspace {
             .collect()
     }
 
+    /// Files that compile only when one of the cfgs `names` is set: an out-of-line `mod name;` that needs
+    /// one ([`crate::parse::ModDecl::cfg_names`]) declares them, or a file under such a module's directory
+    /// is one. A file that another declaration compiles without them is not one.
+    #[must_use]
+    pub fn cfg_module_files(&self, names: &BTreeSet<String>) -> BTreeSet<&str> {
+        let needs = |_: &ParsedFile, m: &crate::parse::ModDecl| {
+            !m.cfg_names.is_empty() && m.cfg_names.iter().all(|n| names.contains(n))
+        };
+        let gated: BTreeSet<&str> = self
+            .gated_module_files(&needs)
+            .into_iter()
+            .map(|(p, _, _)| p)
+            .collect();
+        // Every file that a declaration without the cfgs reaches, from the files that are open anyway.
+        let mut open: BTreeSet<(&str, Place)> = BTreeSet::new();
+        let mut todo: Vec<(&ParsedFile, Place)> = self
+            .files
+            .iter()
+            .filter(|f| !gated.contains(f.path.as_str()))
+            .map(|f| (f, Place::by_name(&f.path)))
+            .collect();
+        while let Some((f, place)) = todo.pop() {
+            if !open.insert((f.path.as_str(), place.clone())) {
+                continue;
+            }
+            for m in f.mods.iter().filter(|m| m.external && !needs(f, m)) {
+                for c in place.candidates(m).unwrap_or_default() {
+                    if let Some(g) = self.file_opened(&c.opened, &c.path) {
+                        todo.push((g, c.place));
+                    }
+                }
+            }
+        }
+        let also: BTreeSet<&str> = open.into_iter().map(|(p, _)| p).collect();
+        gated.difference(&also).copied().collect()
+    }
+
     /// The file at workspace-relative `path` (`..` resolved), if it was read. `opened`: the same path as
     /// the compiler opens it, which a symlink before a `..` leads elsewhere.
     #[must_use]
