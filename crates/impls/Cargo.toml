@@ -15,7 +15,8 @@ readme = "README.md"
 [dependencies]
 # The release whose files it reads. `vir` holds the types Verus writes into a .vir file.
 vir = { git = "https://github.com/verus-lang/verus.git", rev = "fb5279106582f89d3b3124a4650f55c31780443c" }
-bincode-next = { version = "3.1", features = ["serde"] }
+# The version rust_verify writes them with.
+bincode-next = { version = "=3.1.1", features = ["serde"] }
 serde_json = "1"
 
 [package.metadata.rust-analyzer]
