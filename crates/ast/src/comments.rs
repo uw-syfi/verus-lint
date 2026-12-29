@@ -102,7 +102,10 @@ impl Reader<'_> {
 
     /// Go past the next `end`, or to the file's end.
     fn skip_past(&mut self, end: &str) {
-        let n = self.rest().find(end).map_or(self.rest().len(), |i| i + end.len());
+        let n = self
+            .rest()
+            .find(end)
+            .map_or(self.rest().len(), |i| i + end.len());
         self.skip(n);
     }
 
@@ -223,7 +226,8 @@ impl Reader<'_> {
     fn shell(&mut self) {
         for (line, text) in (1..).zip(self.src.lines()) {
             let at = if text.trim_start().starts_with('#') {
-                text.find('#').filter(|_| !(line == 1 && text.starts_with("#!")))
+                text.find('#')
+                    .filter(|_| !(line == 1 && text.starts_with("#!")))
             } else {
                 let open = |t: &str| t.matches('"').count() % 2 + t.matches('\'').count() % 2 > 0;
                 let marks = text.match_indices(" #").map(|(i, _)| i + 1);
@@ -266,7 +270,9 @@ fn raw_string(rest: &str, before: Option<u8>, rust: bool) -> Option<(usize, Stri
     let b = rest.as_bytes();
     if rust {
         // `r"`, `r#"`, `br"`, `cr"`: the letter before may belong to the prefix.
-        if b.first() != Some(&b'r') || before.is_some_and(|p| in_word(p) && !matches!(p, b'b' | b'c')) {
+        if b.first() != Some(&b'r')
+            || before.is_some_and(|p| in_word(p) && !matches!(p, b'b' | b'c'))
+        {
             return None;
         }
         let marks = b[1..].iter().take_while(|&&c| c == b'#').count();
@@ -296,7 +302,13 @@ mod tests {
     fn rust() {
         let src = "//! top\nfn f<'a>(c: &'a u8) { // one\n let s = \"// no\\\" // no\"; let r = r#\"// \" no\"#;\n\
                    let q = ['\"', '\\'', '/', 'é']; /* two\n * /* deep */ three */ let b = br\"// no\\\"; /// four\n}\n";
-        let all = want(&[(1, "top"), (2, "one"), (4, "two"), (5, "deep */ three */"), (5, "four")]);
+        let all = want(&[
+            (1, "top"),
+            (2, "one"),
+            (4, "two"),
+            (5, "deep */ three */"),
+            (5, "four"),
+        ]);
         let got = read("a.rs", src);
         assert_eq!(got.len(), all.len(), "{got:?}");
         assert_eq!((&got[..3], &got[4]), (&all[..3], &all[4]));
@@ -333,7 +345,10 @@ mod tests {
     #[test]
     fn toml_and_shell() {
         let toml = "# one\na = \"# no\"  # two\nb = '''\n# no\n'''\nc = 'C:\\' # three\n";
-        assert_eq!(read("a.toml", toml), want(&[(1, "one"), (2, "two"), (6, "three")]));
+        assert_eq!(
+            read("a.toml", toml),
+            want(&[(1, "one"), (2, "two"), (6, "three")])
+        );
         let shell = "#!/bin/sh\n# it's one\nx=${y#z}; n=$# # two\necho \"a # no\" 'b # no'\n";
         assert_eq!(read("a.sh", shell), want(&[(2, "it's one"), (3, "two")]));
         assert_eq!(read("a.yml", "a: 1 # one\n"), want(&[(1, "one")]));
@@ -342,7 +357,14 @@ mod tests {
 
     #[test]
     fn an_open_string_or_comment_ends_with_the_file() {
-        for (p, s) in [("a.rs", "\"é"), ("a.rs", "/* é"), ("a.rs", "'\\"), ("a.py", "\"\"\"é"), ("a.py", "\""), ("a.c", "R\"x(é")] {
+        for (p, s) in [
+            ("a.rs", "\"é"),
+            ("a.rs", "/* é"),
+            ("a.rs", "'\\"),
+            ("a.py", "\"\"\"é"),
+            ("a.py", "\""),
+            ("a.c", "R\"x(é"),
+        ] {
             assert!(comment_lines(p, s).is_some());
         }
     }

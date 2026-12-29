@@ -42,7 +42,8 @@ use std::collections::BTreeSet;
 /// Rule id.
 pub const ID: &str = "comment_text";
 /// One-line summary.
-pub const SUMMARY: &str = "comments of source files in any language hold no text of the given forms";
+pub const SUMMARY: &str =
+    "comments of source files in any language hold no text of the given forms";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,9 +178,15 @@ impl Rule {
                         continue;
                     };
                     let spans = allowed.get_or_insert_with(|| {
-                        form.allow.iter().flat_map(|a| a.find_iter(&c.text)).collect()
+                        form.allow
+                            .iter()
+                            .flat_map(|a| a.find_iter(&c.text))
+                            .collect()
                     });
-                    if spans.iter().any(|a| a.start() <= m.start() && m.end() <= a.end()) {
+                    if spans
+                        .iter()
+                        .any(|a| a.start() <= m.start() && m.end() <= a.end())
+                    {
                         continue;
                     }
                     if said.iter().any(|s| s.start < m.end() && m.start() < s.end) {
@@ -225,10 +232,13 @@ impl AstRule for Rule {
         if read.is_empty() {
             out.push(Diagnostic::workspace("`files` names no file to read"));
         }
-        out.par_extend(read.into_par_iter().flat_map_iter(|p| match ctx.ws.source(p) {
-            Some(text) => self.check(p, &text),
-            None => vec![Diagnostic::at(p, 0, 0, "cannot read it")],
-        }));
+        out.par_extend(
+            read.into_par_iter()
+                .flat_map_iter(|p| match ctx.ws.source(p) {
+                    Some(text) => self.check(p, &text),
+                    None => vec![Diagnostic::at(p, 0, 0, "cannot read it")],
+                }),
+        );
     }
 }
 
@@ -253,7 +263,14 @@ help = "name the page"
     fn found(files: &[(&str, &str)]) -> Vec<String> {
         let d = check_snippet("comment_text", CFG, files).unwrap();
         d.iter()
-            .map(|d| format!("{}:{} {}", d.file.as_deref().unwrap_or(""), d.line, d.message))
+            .map(|d| {
+                format!(
+                    "{}:{} {}",
+                    d.file.as_deref().unwrap_or(""),
+                    d.line,
+                    d.message
+                )
+            })
             .collect()
     }
 
@@ -287,14 +304,20 @@ help = "name the page"
 
     #[test]
     fn a_form_over_two_lines_is_found_on_its_first() {
-        let got = found(&[("a.py", "x = 1\n# the page, section\n# 3 says so\n# section\n\n# 4 more\n")]);
+        let got = found(&[(
+            "a.py",
+            "x = 1\n# the page, section\n# 3 says so\n# section\n\n# 4 more\n",
+        )]);
         assert_eq!(got, ["a.py:2 a comment says `section 3`"]);
     }
 
     #[test]
     fn what_is_no_comment_or_allowed_or_not_ours_passes() {
         let got = found(&[
-            ("a/src/lib.rs", "const A: &str = \"#12345\"; // vLLM #12345, a/b#12345, #12 and #123456\n"),
+            (
+                "a/src/lib.rs",
+                "const A: &str = \"#12345\"; // vLLM #12345, a/b#12345, #12 and #123456\n",
+            ),
             ("a.py", "X = '''\n# #12345\n'''\n"),
             ("made/a.py", "# #12345\n"),
             ("v/UPSTREAM.toml", "[[file]]\npath = \"b/k.cu\"\n"),
@@ -307,7 +330,10 @@ help = "name the page"
     #[test]
     fn a_vendored_list_that_does_not_read_is_found() {
         let got = found(&[("v/UPSTREAM.toml", "[[file]]\nname = 1\n")]);
-        assert_eq!(got, ["v/UPSTREAM.toml:0 vendored files: a `[[file]]` has no `path`"]);
+        assert_eq!(
+            got,
+            ["v/UPSTREAM.toml:0 vendored files: a `[[file]]` has no `path`"]
+        );
     }
 
     #[test]
@@ -321,8 +347,15 @@ help = "name the page"
     #[test]
     fn counts_hold_a_file_of_any_language() {
         let cfg = format!("{}\n[counts]\n\"a.py\" = 1\n", CFG);
-        let run = |t: &str| check_snippet("comment_text", &cfg, &[("a.py", t)]).unwrap().len();
-        assert_eq!((run("# #12345\n"), run("# #12345 #12346\n"), run("# x\n")), (0, 2, 1));
+        let run = |t: &str| {
+            check_snippet("comment_text", &cfg, &[("a.py", t)])
+                .unwrap()
+                .len()
+        };
+        assert_eq!(
+            (run("# #12345\n"), run("# #12345 #12346\n"), run("# x\n")),
+            (0, 2, 1)
+        );
     }
 
     #[test]
