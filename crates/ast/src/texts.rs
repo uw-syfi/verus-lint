@@ -238,7 +238,7 @@ impl Known {
     }
 
     /// The entries that kept out no finding.
-    pub fn unused(&self, out: &mut Vec<Diagnostic>) {
+    fn unused(&self, out: &mut Vec<Diagnostic>) {
         for (name, _, _, used) in &self.0 {
             if !used.swap(false, Ordering::Relaxed) {
                 out.push(
@@ -357,6 +357,20 @@ impl Read {
             out.push(Diagnostic::workspace("`files` names no file to read"));
         }
         (all, judged)
+    }
+
+    /// The entries of `known` that kept out no finding. A tree without one of the `beside` directories (a copy of the workspace
+    /// alone) does not say which: the text that an entry is for may stand there.
+    pub fn unused(&self, ctx: &WorkspaceCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let whole = self
+            .beside
+            .iter()
+            .all(|d| !ctx.ws.files_beside(d).is_empty());
+        let mut found = Vec::new();
+        self.known.unused(&mut found);
+        if whole {
+            out.append(&mut found);
+        }
     }
 
     /// Of the words `asked`, those that no code has: no name in a source file's code, no string (as `strings` says), no part
