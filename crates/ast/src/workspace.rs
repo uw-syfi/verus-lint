@@ -5,6 +5,7 @@ use crate::ledger::Ledger;
 use crate::modules::Place;
 use crate::parse::ParsedFile;
 use crate::pattern::Aliases;
+use crate::texts::{Prose, prose};
 use anyhow::{Context, Result};
 use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
@@ -66,6 +67,8 @@ pub struct Workspace {
     listed: OnceLock<Vec<String>>,
     /// The files that are no parsed source and were read, by path: rules over texts read the same ones.
     texts: Mutex<HashMap<String, Option<Arc<str>>>>,
+    /// What a file says to a reader, by path ([`crate::texts::prose`]): rules over texts ask for the same files.
+    prose: Mutex<HashMap<String, Arc<Prose>>>,
     /// Per file, its [`ParseCache`] key when loaded through one (empty otherwise).
     pub(crate) parse_keys: Vec<[u8; 32]>,
     /// The `[ast] test_features` (`<crate>/<feature>` or `<feature>`): an item or `mod` gated only
@@ -297,6 +300,7 @@ impl Workspace {
             ledgers: Mutex::default(),
             listed: OnceLock::new(),
             texts: Mutex::default(),
+            prose: Mutex::default(),
             parse_keys,
             test_features: BTreeSet::new(),
             exported_aliases: Aliases::default(),
@@ -396,6 +400,7 @@ impl Workspace {
             ledgers: Mutex::default(),
             listed: OnceLock::new(),
             texts: Mutex::default(),
+            prose: Mutex::default(),
             parse_keys: Vec::new(),
             test_features: BTreeSet::new(),
             exported_aliases: Aliases::default(),
@@ -769,6 +774,22 @@ impl Workspace {
         let text = bytes.map(|b| Arc::<str>::from(String::from_utf8_lossy(&b)));
         held().insert(path.to_string(), text.clone());
         text.map(Text::Read)
+    }
+
+    /// The paragraphs that the file at `path` says to a reader, read once per run; `None` for a file of another kind and
+    /// for one that cannot be read.
+    pub(crate) fn prose(&self, path: &str) -> Option<Arc<Prose>> {
+        let held = || {
+            self.prose
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(p) = held().get(path) {
+            return Some(p.clone());
+        }
+        let p = Arc::new(prose(path, &self.source(path)?)?);
+        held().insert(path.to_string(), p.clone());
+        Some(p)
     }
 
     /// Every workspace-relative file under directory `dir` (at any depth) with extension `ext`, in-memory files first,

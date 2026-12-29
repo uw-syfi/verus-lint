@@ -14,6 +14,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Comment lines on consecutive lines, joined by blanks, with each one's offset in the text.
+#[derive(Debug)]
 pub struct Comment {
     pub text: String,
     starts: Vec<(usize, u32)>,
@@ -68,9 +69,12 @@ pub fn listed(ctx: &WorkspaceCtx<'_>, at: &str) -> Result<Vec<String>> {
         .collect()
 }
 
+/// The paragraphs of a file, each with whether it is a line of a page's code block.
+pub type Prose = Vec<(Comment, bool)>;
+
 /// The paragraphs of what `source` says to a reader: the whole of a Markdown page, else the comments; `None` for a file of
 /// another kind. In a page a line of a code block is a paragraph of its own, and `true` stands beside it.
-pub fn prose(path: &str, source: &str) -> Option<Vec<(Comment, bool)>> {
+pub fn prose(path: &str, source: &str) -> Option<Prose> {
     if !is_page(path) {
         let of = paragraphs(comment_lines(path, source)?);
         return Some(of.into_iter().map(|c| (c, false)).collect());
@@ -236,6 +240,39 @@ pub struct Read {
     data: GlobSet,
 }
 
+/// Words that are asked for. Nearly every word of the code is none of them, and its first byte and length tell most of those.
+struct Asked<'a> {
+    words: HashSet<&'a str>,
+    /// By first byte, the lengths that a word asked for has, one bit each, longer ones as 63.
+    lengths: [u64; 256],
+}
+
+impl<'a> Asked<'a> {
+    fn of(words: HashSet<&'a str>) -> Self {
+        let mut lengths = [0; 256];
+        for w in &words {
+            if let Some(b) = w.as_bytes().first() {
+                lengths[usize::from(*b)] |= 1 << w.len().min(63);
+            }
+        }
+        Self { words, lengths }
+    }
+
+    fn get(&self, w: &str) -> Option<&'a str> {
+        let b = w.as_bytes().first()?;
+        let may = self.lengths[usize::from(*b)] >> w.len().min(63) & 1 == 1;
+        may.then(|| self.words.get(w).copied()).flatten()
+    }
+
+    /// Without the words of `had`.
+    fn less(mut self, had: impl IntoIterator<Item = &'a str>) -> Self {
+        for w in had {
+            self.words.remove(w);
+        }
+        Self::of(self.words)
+    }
+}
+
 /// What of a string counts as a name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Strings {
@@ -308,13 +345,14 @@ impl Read {
         strings: Strings,
         dash: bool,
     ) -> HashSet<&'a str> {
-        let mut left = asked;
+        let left = Asked::of(asked);
         let code: Vec<&String> = all.iter().filter(|p| !self.not_code.is_match(p)).collect();
-        for p in &code {
-            for w in words(p, dash) {
-                left.remove(w);
-            }
-        }
+        let had: Vec<&str> = code
+            .iter()
+            .flat_map(|p| words(p, dash))
+            .filter_map(|w| left.get(w))
+            .collect();
+        let left = left.less(had);
         // The parsed sources first: their tokens are at hand, and what is left is little.
         let had: Vec<&str> = ctx
             .ws
@@ -333,9 +371,7 @@ impl Read {
                 had
             })
             .collect();
-        for w in had {
-            left.remove(w);
-        }
+        let left = left.less(had);
         let parsed: HashSet<&str> = ctx.ws.files.iter().map(|f| f.path.as_str()).collect();
         let had: Vec<&str> = code
             .par_iter()
@@ -349,7 +385,7 @@ impl Read {
                 let Some(text) = ctx.ws.source(p) else {
                     return had;
                 };
-                if !words(&text, dash).any(|w| left.contains(w)) {
+                if !words(&text, dash).any(|w| left.get(w).is_some()) {
                     return had;
                 }
                 if data {
@@ -363,21 +399,12 @@ impl Read {
                 had
             })
             .collect();
-        for w in had {
-            left.remove(w);
-        }
-        left
+        left.less(had).words
     }
 }
 
 /// The words of `left` that `text` has.
-fn found_in<'a>(
-    text: &str,
-    how: Strings,
-    dash: bool,
-    left: &HashSet<&'a str>,
-    out: &mut Vec<&'a str>,
-) {
+fn found_in<'a>(text: &str, how: Strings, dash: bool, left: &Asked<'a>, out: &mut Vec<&'a str>) {
     match how {
         Strings::Whole => out.extend(left.get(text)),
         Strings::Words => out.extend(words(text, dash).filter_map(|w| left.get(w))),

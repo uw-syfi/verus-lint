@@ -34,7 +34,7 @@
 
 use crate::diag::Diagnostic;
 use crate::registry::{AstRule, Scope, params};
-use crate::texts::{Places, Read, Strings, prose, quotes};
+use crate::texts::{Places, Prose, Read, Strings, prose, quotes};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -94,11 +94,11 @@ struct Said {
 }
 
 impl Rule {
-    fn said(&self, path: &str, source: &str) -> Vec<Said> {
+    fn said(&self, path: &str, prose: &Prose) -> Vec<Said> {
         let mut out = Vec::new();
-        for (c, block) in prose(path, source).unwrap_or_default() {
+        for (c, block) in prose {
             let whole = std::iter::once(0..c.text.len());
-            let spans = if self.quoted && !block {
+            let spans = if self.quoted && !*block {
                 quotes(&c.text)
             } else {
                 whole.collect()
@@ -154,8 +154,8 @@ impl AstRule for Rule {
         let mut said: Vec<Said> = judged
             .par_iter()
             .flat_map_iter(|p| {
-                let text = ctx.ws.source(p);
-                text.map(|t| self.said(p, &t)).unwrap_or_default()
+                let of = ctx.ws.prose(p);
+                of.map(|t| self.said(p, &t)).unwrap_or_default()
             })
             .collect();
         for p in judged.iter().filter(|p| prose(p, "").is_none()) {
