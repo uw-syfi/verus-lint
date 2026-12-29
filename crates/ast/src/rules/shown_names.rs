@@ -15,7 +15,8 @@
 //! An item counts when users reach it: the crate root, or a module that they reach, hands on its name by `pub use`, or its impl's type;
 //! it is in a file below a `pub mod` of the root, or in a module that is handed on by a glob; or it is a public type that the signature
 //! of such an item names, since its methods can be called. A `pub mod` further down is not asked for, so an item of a private module
-//! below a public one counts too. A function of a trait impl counts without a `pub`.
+//! below a public one counts too. A function of a trait impl counts without a `pub`, by its contract and its body: its signature is the trait's,
+//! and the types in it stand in the head of the impl or among those that it gives.
 //!
 //! `shown` is the list: `"<where> <item> <name>" = "<reason>"`, with a method as `Type::method` and the name as its own crate has it,
 //! whatever an import calls it here. What is shown and not listed is a finding at the item, and a line that shows nothing any more is
@@ -382,7 +383,10 @@ fn pieces<'a>(files: &Files<'a>, at: &str, reach: &Reach<'_>) -> Vec<Piece<'a>> 
         let item = of.map_or_else(|| func.name.clone(), |o| format!("{o}::{}", func.name));
         let [signature, contract, body] = parts(f, func);
         let line = (func.line, func.col);
-        out.push(Piece::new("signature", &item, signature, line));
+        // In a trait impl the signature is the trait's: a type there is the trait's own, an argument of it, or one the impl gives.
+        if func.impl_trait.is_none() {
+            out.push(Piece::new("signature", &item, signature, line));
+        }
         out.push(Piece::new("contract", &item, contract, line));
         if func.open {
             out.push(Piece::new("body", &item, body, line));
@@ -881,6 +885,30 @@ mod tests {
                 "pub struct Shut(u8);\nimpl Runs for Shut {\n    fn g() {}\n    type Of = Held;\n}",
                 "associated Shut::Of Held",
             ),
+        ] {
+            one(text, line);
+        }
+    }
+
+    /// `text` shows one name, which the list lacks, and nothing is left once it has the line.
+    fn one(text: &str, line: &str) {
+        let got = of("", text);
+        assert_eq!(got.len(), 1, "{text}: {got:#?}");
+        assert!(
+            got[0].ends_with(&format!("has no line `{line}`")),
+            "{text}: {got:#?}"
+        );
+        assert_eq!(
+            of(&format!("\"{line}\" = \"planted\""), text),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+
+    /// The same of whole paths, aliases, generics and `where`, the head and the functions of an impl, and a type that a function gives.
+    #[test]
+    fn each_roundabout_way_to_show_a_name_is_found() {
+        for (text, line) in [
             ("pub fn f(s: ::inner::session::Held) {}", "signature f Held"),
             (
                 "pub fn f() -> ::inner::session::Held { todo() }",
@@ -923,17 +951,7 @@ mod tests {
                 "signature Other::g Held",
             ),
         ] {
-            let got = of("", text);
-            assert_eq!(got.len(), 1, "{text}: {got:#?}");
-            assert!(
-                got[0].ends_with(&format!("has no line `{line}`")),
-                "{text}: {got:#?}"
-            );
-            assert_eq!(
-                of(&format!("\"{line}\" = \"planted\""), text),
-                Vec::<String>::new(),
-                "{text}"
-            );
+            one(text, line);
         }
     }
 
@@ -953,6 +971,8 @@ mod tests {
             "struct Closed;\nimpl Closed {\n    pub fn g(&self) -> Held { todo() }\n}",
             "pub fn f() -> &'static str { \"Held\" }",
             "pub fn f(x: u8) -> u8 { x.Held }",
+            // Behind a path of another crate's: a name of its own.
+            "pub fn f(x: std::Held) {}",
             "#[cfg(test)]\nmod t {\n    pub fn f(s: &Held) {}\n}",
         ] {
             assert_eq!(of("", text), Vec::<String>::new(), "{text}");
@@ -1005,6 +1025,13 @@ mod tests {
                 "a.rs:2 `g` shows `Held` in its signature, and the list has no line `signature g Held`"
             ]
         );
+    }
+
+    /// A trait's method has the trait's signature: the type that the impl gives is one line, not one for each method.
+    #[test]
+    fn a_trait_impl_shows_a_type_once() {
+        let text = "pub struct Shut(u8);\nimpl Runs for Shut {\n    type Of = Held;\n    fn a(&self, s: Held) {}\n    fn b(&self) -> Held { todo() }\n}";
+        one(text, "associated Shut::Of Held");
     }
 
     /// A module or a whole crate that a file imports is no name shown: what stands behind it is.
