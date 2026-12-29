@@ -7,7 +7,8 @@
 //! Every file of the workspace directory that `files` matches and `skip` does not is read, in a crate or not: the comments of
 //! a source file ([`crate::comments`]) but for the examples that rustdoc compiles, the whole of a Markdown page. `beside` adds directories beside the workspace, whose
 //! files are written `../dir/file` in globs and findings. `vendored` names the manifests that list other people's files,
-//! which are not judged but whose code counts.
+//! which are not judged but whose code counts. A text of the workspace is judged by the workspace's own code, so a copy of it
+//! alone gets the same answer; a text beside it by both.
 //!
 //! A word is code when a source file of any of these languages, judged or not, has it outside comments and strings, when it
 //! is the whole of a string there (a key, a field of a wire format), when it is part of a file's path, or when a file of
@@ -170,7 +171,7 @@ impl AstRule for Rule {
         let asked: HashSet<&str> = said.iter().map(|s| s.word.as_str()).collect();
         let missing = self.read.missing(ctx, &all, asked, Strings::Whole, false);
         for s in &said {
-            if missing.contains(s.word.as_str()) && !self.read.known.lets(&s.file, &s.word) {
+            if missing.has(&s.file, &s.word) && !self.read.known.lets(&s.file, &s.word) {
                 let message = format!("the text says `{}`, and no code has that name", s.word);
                 out.push(Diagnostic::at(&s.file, s.line, 0, message).help(self.help.clone()));
             }
@@ -266,6 +267,19 @@ names = ['[A-Z][a-z0-9]+[A-Z]\w*', 'lemma_\w+']
             ],
         );
         assert_eq!(got, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_text_of_the_workspace_asks_its_own_code_and_one_beside_it_both() {
+        let got = found_by(
+            CFG,
+            &[
+                CODE,
+                ("a.md", "CiName\n"),
+                ("../ci/a.py", "class CiName: pass  # CiName, NewName\n"),
+            ],
+        );
+        assert_eq!(got, [says("a.md:1", "CiName")]);
     }
 
     #[test]

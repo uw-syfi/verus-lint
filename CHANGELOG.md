@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.113
+
+- `names_in_text`, `package_names_in_text`: a text of the workspace is judged by the workspace's own code alone, a text beside it by the code of both. So a
+  copy of the workspace without its neighbours gets the same answer.
+
 ## 0.8.112
 
 - `names_in_text`, `package_names_in_text`: an entry of `known` that keeps out no finding is reported only where every directory of `beside` is there. A
