@@ -104,7 +104,7 @@ impl AstRule for Rule {
                 for &at in f.positions(ty) {
                     if !f.is_test_line(f.tokens[at].line) {
                         for (field, w) in literal(f, at) {
-                            all.entry((ty, field)).or_default().push(w);
+                            all.entry((ty.as_str(), field)).or_default().push(w);
                         }
                     }
                 }

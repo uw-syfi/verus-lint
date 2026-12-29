@@ -83,7 +83,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 63] = [
+    let all: [BuiltIn; 64] = [
         (
             closed_construction::ID,
             closed_construction::SUMMARY,
