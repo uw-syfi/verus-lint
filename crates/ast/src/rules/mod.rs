@@ -58,6 +58,7 @@ pub mod restrict_reveal;
 pub mod restricted_constructors;
 pub mod rule_names;
 pub mod scoped_calls;
+pub mod shown_names;
 pub mod single_home_newtype;
 pub mod spec_readability;
 mod tautology;
@@ -80,7 +81,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 61] = [
+    let all: [BuiltIn; 62] = [
         (
             closed_construction::ID,
             closed_construction::SUMMARY,
@@ -332,6 +333,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             one_impl_per_body::SUMMARY,
             one_impl_per_body::factory,
             one_impl_per_body::NAMES,
+        ),
+        (
+            shown_names::ID,
+            shown_names::SUMMARY,
+            shown_names::factory,
+            shown_names::NAMES,
         ),
         (
             paired_cfg::ID,
