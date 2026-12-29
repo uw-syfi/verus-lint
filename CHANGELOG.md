@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.107
+
+- `attributes`: `unless` lists token patterns, and `forbid` passes over an attribute in a module that also holds one of them:
+  `forbid = ["derive(PartialEq)"]` with `unless = ["PartialEq>::ne"]` refuses a derived `PartialEq` where its module never names `ne`. The
+  module is the innermost inline `mod`, or the file, and test code counts for test code alone. `unless` without `forbid` and an empty
+  pattern are config errors.
+
 ## 0.8.106
 
 - New rule `shown_names`: what the public items of one crate show of the crates in `crates` is the list `shown`, each line

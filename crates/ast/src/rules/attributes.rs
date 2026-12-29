@@ -16,6 +16,10 @@
 //!   gated with it), so `forbid = ["doc(hidden)", "cfg(feature)"]` refuses a hidden or
 //!   feature-gated public item and leaves private code alone. Test code is judged as `tests` says:
 //!   an item gated by a `[ast] test_features` feature is test code.
+//! * `unless`: token patterns ([`crate::pattern`]). `forbid` passes over an attribute in a module that also holds one of
+//!   them, so `forbid = ["derive(PartialEq)"]` with `unless = ["PartialEq>::ne"]` refuses a derived `PartialEq` where the
+//!   module never names `ne`. The module is the innermost inline `mod x { .. }` around the attribute, or the file: what a
+//!   module inside or around it holds does not count, nor does test code count for code that is none.
 //! * `help`: what to do instead.
 //!
 //! ```toml
@@ -28,6 +32,7 @@
 
 use crate::diag::Diagnostic;
 use crate::parse::{ParsedFile, Tok, TokKind};
+use crate::pattern::Pattern;
 use crate::registry::{AstRule, Scope, params};
 use crate::workspace::WorkspaceCtx;
 use anyhow::{Result, anyhow, bail};
@@ -48,6 +53,8 @@ struct Params {
     forbid: Vec<String>,
     #[serde(default)]
     public_only: bool,
+    #[serde(default)]
+    unless: Vec<String>,
     help: Option<String>,
 }
 
@@ -62,6 +69,7 @@ struct Rule {
     p: Params,
     require: Vec<Spec>,
     forbid: Vec<Spec>,
+    unless: Vec<Pattern>,
 }
 
 /// `verifier(x, ..)` reads as `verifier::x`, the form the Verus attribute macros accept both ways.
@@ -119,13 +127,26 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     if p.require_root.is_empty() && p.forbid.is_empty() {
         bail!("rule `{ID}`: set `require_root` or `forbid`");
     }
+    if !p.unless.is_empty() && p.forbid.is_empty() {
+        bail!("rule `{ID}`: `unless` frees what `forbid` refuses: set `forbid`");
+    }
     let require = p
         .require_root
         .iter()
         .map(|s| compile(s))
         .collect::<Result<_>>()?;
     let forbid = p.forbid.iter().map(|s| compile(s)).collect::<Result<_>>()?;
-    Ok(Box::new(Rule { p, require, forbid }))
+    let unless = p
+        .unless
+        .iter()
+        .map(|s| Pattern::new(s).ok_or_else(|| anyhow!("rule `{ID}`: empty pattern in `unless`")))
+        .collect::<Result<_>>()?;
+    Ok(Box::new(Rule {
+        p,
+        require,
+        forbid,
+        unless,
+    }))
 }
 
 impl Spec {
@@ -168,6 +189,28 @@ fn decorates_public(toks: &[Tok], i: usize) -> bool {
 fn on_public(f: &ParsedFile, line: u32, col: u32) -> bool {
     let i = f.tokens.partition_point(|t| (t.line, t.col) < (line, col));
     i < f.tokens.len() && decorates_public(&f.tokens, i)
+}
+
+/// For each token, the module that holds it: the token of the innermost inline `mod x {`'s brace, or `None` for the file's own.
+fn modules(toks: &[Tok]) -> Vec<Option<usize>> {
+    let mut around = vec![None];
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let here = around.last().copied().flatten();
+            match t.kind {
+                TokKind::Open => {
+                    let of_mod = t.text == "{" && i >= 2 && toks[i - 2].is_ident("mod");
+                    around.push(if of_mod { Some(i) } else { here });
+                }
+                TokKind::Close if around.len() > 1 => {
+                    around.pop();
+                }
+                _ => {}
+            }
+            here
+        })
+        .collect()
 }
 
 fn is_root(f: &ParsedFile, ctx: &WorkspaceCtx<'_>) -> bool {
@@ -214,6 +257,24 @@ impl AstRule for Rule {
                 }
             }
         }
+        // The modules that hold a pattern of `unless`: each with whether it stands in test code.
+        let of = if self.unless.is_empty() {
+            Vec::new()
+        } else {
+            modules(&f.tokens)
+        };
+        let freed: Vec<(Option<usize>, bool)> = self
+            .unless
+            .iter()
+            .flat_map(|p| p.find_in(f, ctx.ws.aliases(f)))
+            .map(|i| (of[i], f.is_test_line(f.tokens[i].line)))
+            .collect();
+        let is_free = |line: u32, col: u32| {
+            let i = f.tokens.partition_point(|t| (t.line, t.col) < (line, col));
+            let test = f.is_test_line(line);
+            of.get(i)
+                .is_some_and(|m| freed.iter().any(|(at, t)| at == m && (test || !t)))
+        };
         for a in &f.attrs {
             if self.p.public_only && (a.inner || !on_public(f, a.line, a.col)) {
                 continue;
@@ -224,7 +285,9 @@ impl AstRule for Rule {
                 .iter()
                 .map(|n| (n.path.as_str(), n.arg_idents.as_slice()));
             for (path, args) in direct.chain(nested) {
-                if let Some(s) = self.forbid.iter().find(|s| s.matches(path, args)) {
+                if let Some(s) = self.forbid.iter().find(|s| s.matches(path, args))
+                    && !is_free(a.line, a.col)
+                {
                     out.push(
                         Diagnostic::at(
                             &f.path,
@@ -312,5 +375,67 @@ mod tests {
         assert_eq!(got, [1, 3, 5, 7, 9, 15], "{d:#?}");
         assert!(check_snippet("attributes", "forbid = [\"doc = 1\"]", &[]).is_err());
         assert!(check_snippet("attributes", "", &[]).is_err());
+    }
+
+    #[test]
+    fn a_module_that_holds_what_unless_says_is_free() {
+        let inst = "forbid = [\"derive(PartialEq)\"]\nunless = [\"PartialEq>::ne\"]";
+        let lines = |src: &str| -> Vec<u32> {
+            check_snippet("attributes", inst, &[("a/src/lib.rs", src)])
+                .unwrap()
+                .iter()
+                .map(|d| d.line)
+                .collect()
+        };
+        let ne =
+            "proof fn p(a: A) requires call_ensures(<A as PartialEq>::ne, (&a, &a), true) {}\n";
+        let a = "#[derive(Debug, PartialEq, Eq)]\npub struct A(u8);\n";
+        assert_eq!(lines(&format!("verus! {{\n{a}}}\n")), [2]);
+        assert_eq!(lines(&format!("verus! {{\n{a}{ne}}}\n")), [] as [u32; 0]);
+        // One name of it is enough for all of a module, in front of them or behind, in another `verus!` too.
+        assert_eq!(
+            lines(&format!("verus! {{ {ne} }}\n{a}verus! {{ {a} }}\n")),
+            [] as [u32; 0]
+        );
+        // Each module answers for itself: neither what stands around it nor what stands inside it counts.
+        assert_eq!(
+            lines(&format!("mod m {{\n{a}}}\nverus! {{ {ne} }}\n{a}")),
+            [2]
+        );
+        assert_eq!(
+            lines(&format!("{a}mod m {{ verus! {{ {ne} }}\n{a}}}\n")),
+            [1]
+        );
+        assert_eq!(lines(&format!("mod m {{ mod n {{ {ne} }}\n{a}}}\n")), [2]);
+        // A comment, a string and another `ne` name nothing; test code counts for test code alone.
+        assert_eq!(
+            lines(&format!(
+                "// <A as PartialEq>::ne\n{a}const S: &str = \"PartialEq>::ne\"; fn f() {{ x.ne(y) }}\n"
+            )),
+            [2]
+        );
+        assert_eq!(
+            lines(&format!(
+                "{a}#[cfg(test)]\nproof fn t() {{ <A as PartialEq>::ne; }}\n"
+            )),
+            [1]
+        );
+        // No derive of it, and a `PartialEq` by hand.
+        assert_eq!(
+            lines(
+                "#[derive(Debug, Eq)]\nstruct B;\nimpl PartialEq for B { fn eq(&self, o: &B) -> bool { true } }\n"
+            ),
+            [] as [u32; 0]
+        );
+        assert!(check_snippet("attributes", "unless = [\"a\"]", &[]).is_err());
+        assert!(
+            check_snippet(
+                "attributes",
+                "require_root = [\"no_std\"]\nunless = [\"a\"]",
+                &[]
+            )
+            .is_err()
+        );
+        assert!(check_snippet("attributes", "forbid = [\"path\"]\nunless = [\"\"]", &[]).is_err());
     }
 }
