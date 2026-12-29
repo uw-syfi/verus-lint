@@ -905,14 +905,20 @@ mod tests {
         let plain = |n: usize| "fn f() {}\n".repeat(n);
         let block = |n: usize| format!("verus! {{\n{}}}\n", "proof fn f() {}\n".repeat(n - 2));
         // The word alone, in a comment and in a string, is no block.
-        let named = format!("// verus! {{ }}\nconst S: &str = \"verus! {{ }}\";\n{}", plain(9));
+        let named = format!(
+            "// verus! {{ }}\nconst S: &str = \"verus! {{ }}\";\n{}",
+            plain(9)
+        );
         let files = [
             ("a/src/plain_at.rs", plain(10)),
             ("a/src/plain_over.rs", plain(11)),
             ("a/src/named_over.rs", named),
             ("a/src/block_at.rs", block(13)),
             ("a/src/block_over.rs", block(14)),
-            ("a/src/in_module_over.rs", format!("mod m {{\n{}}}\n", block(12))),
+            (
+                "a/src/in_module_over.rs",
+                format!("mod m {{\n{}}}\n", block(12)),
+            ),
         ];
         let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let judged = |cfg: &str| {
