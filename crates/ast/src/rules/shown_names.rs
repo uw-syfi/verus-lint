@@ -12,10 +12,10 @@
 //! * `associated`: a type that a trait impl gives (`type Item = ..`);
 //! * `reexport`: a `pub use`.
 //!
-//! An item counts when users reach it: the crate root hands on its name by `pub use`, or its impl's type; it is in a file below a
-//! `pub mod` of the root, or in a module that the root hands on by a glob; or it is a public type that the signature of such an item
-//! names, since its methods can be called. A `pub mod` further down is not asked for, so an item of a private module below a public one
-//! counts too. A function of a trait impl counts without a `pub`.
+//! An item counts when users reach it: the crate root, or a module that they reach, hands on its name by `pub use`, or its impl's type;
+//! it is in a file below a `pub mod` of the root, or in a module that is handed on by a glob; or it is a public type that the signature
+//! of such an item names, since its methods can be called. A `pub mod` further down is not asked for, so an item of a private module
+//! below a public one counts too. A function of a trait impl counts without a `pub`.
 //!
 //! `shown` is the list: `"<where> <item> <name>" = "<reason>"`, with a method as `Type::method` and the name as its own crate has it,
 //! whatever an import calls it here. What is shown and not listed is a finding at the item, and a line that shows nothing any more is
@@ -161,6 +161,25 @@ fn imports<'a>(f: &'a ParsedFile) -> Vec<Import<'a>> {
     shipped.map(one).collect()
 }
 
+/// The names that `extern crate x as y;` gives, with the crate of each: known in every file when it stands in the root.
+fn externs(f: &ParsedFile) -> Vec<(&str, &str)> {
+    let ident = |k: usize| {
+        f.tokens
+            .get(k)
+            .filter(|t| t.kind == TokKind::Ident)
+            .map(|t| word(&t.text))
+    };
+    let one = |k: &usize| {
+        let named = ident(k + 1) == Some("crate") && ident(k + 3) == Some("as");
+        Some((ident(k + 4).filter(|_| named)?, ident(k + 2)?))
+    };
+    f.positions("extern").iter().filter_map(one).collect()
+}
+
+/// The words of the language that may stand before a path that starts with `::`.
+const BEFORE_A_PATH: [&str; 12] = [
+    "as", "const", "dyn", "for", "ghost", "impl", "in", "mut", "return", "tracked", "type", "where",
+];
 /// The words by which a path starts inside its own crate.
 const INSIDE: [&str; 3] = ["crate", "self", "super"];
 
@@ -431,7 +450,7 @@ fn of_type<'a>(f: &'a ParsedFile, t: &TypeDef) -> Vec<Piece<'a>> {
     out
 }
 
-/// What users see: from the root's `pub mod` and `pub use`, and each public type of the crate that something they see names, its
+/// What users see: from the root's `pub mod`, each `pub use` of the root and of a module that they reach, and each public type of the crate that something they see names, its
 /// contract aside, since they can call its methods.
 fn reached<'a>(files: &Files<'a>) -> Reach<'a> {
     let root = files["lib.rs"];
@@ -443,16 +462,6 @@ fn reached<'a>(files: &Files<'a>) -> Reach<'a> {
     reach
         .modules
         .extend(open.map(|i| word(&i.name)).chain(["lib"]));
-    for i in imports(root).into_iter().filter(|i| i.public) {
-        if i.here == "*" {
-            reach
-                .modules
-                .extend(i.path.iter().find(|s| !INSIDE.contains(s)));
-        } else {
-            // The item stands under its own name in its file, whatever the root calls it.
-            reach.names.extend([i.here, i.path[i.path.len() - 1]]);
-        }
-    }
     let types = files.values().flat_map(|f| &f.types).filter(|t| t.public);
     let own: BTreeSet<&str> = types.map(|t| word(&t.name)).collect();
     loop {
@@ -467,9 +476,25 @@ fn reached<'a>(files: &Files<'a>) -> Reach<'a> {
                 more.extend(words.filter_map(|t| own.get(word(&t.text))));
             }
         }
-        let before = reach.names.len();
+        let mut modules: BTreeSet<&str> = BTreeSet::new();
+        for (at, f) in files {
+            let open = reach.modules.contains(top(at));
+            for i in imports(f) {
+                let last = i.path[i.path.len() - 1];
+                if open && i.public && i.here == "*" {
+                    modules.extend(i.path.iter().find(|s| !INSIDE.contains(s)));
+                } else if open && i.public {
+                    // The item stands under its own name in its file, whatever this one calls it.
+                    more.extend([i.here, last]);
+                } else if i.here != "*" && reach.names.contains(i.here) {
+                    more.insert(last);
+                }
+            }
+        }
+        let before = (reach.names.len(), reach.modules.len());
         reach.names.extend(more);
-        if reach.names.len() == before {
+        reach.modules.extend(modules);
+        if (reach.names.len(), reach.modules.len()) == before {
             return reach;
         }
     }
@@ -528,7 +553,12 @@ impl Rule {
         {
             // In the middle of a path, or a field or a method. A path may start with `::`.
             let joined = k > 2 && colon(k - 1) && colon(k - 2);
-            let in_path = joined && (ident(k - 3).is_some() || toks[k - 3].is_punct(">"));
+            let in_path = joined && {
+                let arrow = k > 3 && (toks[k - 4].is_punct("-") || toks[k - 4].is_punct("="));
+                let word_before =
+                    ident(k - 3).is_some_and(|t| !BEFORE_A_PATH.contains(&t.text.as_str()));
+                word_before || toks[k - 3].is_punct(">") && !arrow
+            };
             if in_path || k > 0 && toks[k - 1].is_punct(".") {
                 continue;
             }
@@ -550,7 +580,15 @@ impl Rule {
         mods: &BTreeSet<&str>,
         reach: &Reach<'_>,
     ) -> (BTreeMap<&'a str, Names>, Names) {
-        let mut names: BTreeMap<&str, Names> = files.keys().map(|at| (*at, Names::new())).collect();
+        let mut names: BTreeMap<&str, Names> = BTreeMap::new();
+        for (at, f) in files {
+            let known = names.entry(at).or_default();
+            for (here, of) in externs(f).into_iter().chain(externs(files["lib.rs"])) {
+                if self.is_other(of) {
+                    known.insert(here.to_string(), BTreeSet::from([of.to_string()]));
+                }
+            }
+        }
         loop {
             let mut every = Names::new();
             for (name, of) in names.values().flatten() {
@@ -845,6 +883,14 @@ mod tests {
             ),
             ("pub fn f(s: ::inner::session::Held) {}", "signature f Held"),
             (
+                "pub fn f() -> ::inner::session::Held { todo() }",
+                "signature f Held",
+            ),
+            (
+                "pub fn f(s: &dyn ::inner::session::Held) {}",
+                "signature f Held",
+            ),
+            (
                 "pub type Mine = Held;\npub fn f(s: Mine) {}",
                 "signature Mine Held",
             ),
@@ -1060,6 +1106,67 @@ mod tests {
         assert_eq!(
             got,
             ["lib.rs:2 `session::*` takes in names that nobody can tell from this file"]
+        );
+    }
+
+    /// A public module that hands on an item of a private one, two renames in a row, and a crate under a name of the root's.
+    #[test]
+    fn an_item_of_a_private_module_is_found_where_it_is_handed_on() {
+        let deep = "use inner::Held;\npub struct Shut(u8);\nimpl Shut {\n    pub fn g(&self) -> Held { todo() }\n}\n";
+        for (lib, name, text) in [
+            (
+                "mod deep;\npub mod api;\n",
+                "api.rs",
+                "pub use crate::deep::Shut;\n",
+            ),
+            (
+                "mod deep;\npub mod api;\n",
+                "api.rs",
+                "pub use crate::deep::*;\n",
+            ),
+            (
+                "mod deep;\nmod a;\npub use a::Open;\n",
+                "a.rs",
+                "pub use crate::deep::Shut as Open;\n",
+            ),
+        ] {
+            let got = found("", &[("lib.rs", lib), (name, text), ("deep.rs", deep)]);
+            assert_eq!(
+                got,
+                [
+                    "deep.rs:4 `Shut::g` shows `Held` in its signature, and the list has no line `signature Shut::g Held`"
+                ],
+                "{lib}{text}"
+            );
+            let shut = found(
+                "",
+                &[
+                    ("lib.rs", "mod deep;\nmod api;\n"),
+                    (name, text),
+                    ("deep.rs", deep),
+                ],
+            );
+            assert_eq!(
+                shut,
+                Vec::<String>::new(),
+                "{text}: nobody outside reaches it"
+            );
+        }
+        let got = found(
+            "",
+            &[
+                (
+                    "lib.rs",
+                    "extern crate inner as i;\nmod a;\npub use a::f;\n",
+                ),
+                ("a.rs", "pub fn f(s: i::Held) {}\n"),
+            ],
+        );
+        assert_eq!(
+            got,
+            [
+                "a.rs:1 `f` shows `Held` in its signature, and the list has no line `signature f Held`"
+            ]
         );
     }
 
