@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.108
+
+- `forbid_item_names`: `fields` refuses a field name in the types that `of` names (`{ of = "Run", name = "steps" }`), so a word that is
+  wrong in one type stays free in the others. An entry of `fns` takes `modes` and `trait_impls = false` (the trait gives the name); an entry
+  of both takes its own `help`.
+- `forbid_type_pattern`: `repeats = N` finds a tuple with at least `N` members that match one pattern, at any depth.
+
 ## 0.8.107
 
 - New rule `comment_text`: comments hold no text of the forms in `forbid`, each a regex with what it lets pass (`allow`) and what to write
