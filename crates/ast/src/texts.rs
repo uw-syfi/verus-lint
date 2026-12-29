@@ -460,8 +460,31 @@ fn outside_comments(text: &str, of: &Parts) -> Vec<(Range<usize>, bool)> {
 
 /// The words of `text`: letters, digits and `_`, with `-` between them when `dash`.
 pub fn words(text: &str, dash: bool) -> impl Iterator<Item = &str> {
-    text.split(move |c: char| !(c.is_alphanumeric() || c == '_' || dash && c == '-'))
-        .filter(|w| !w.is_empty())
+    let b = text.as_bytes();
+    // How many bytes of a word begin at `i`; 0 for what is no part of one. Nearly all text is ASCII, so bytes are asked first.
+    let part = move |i: usize| match b[i] {
+        c if c.is_ascii() => {
+            usize::from(c.is_ascii_alphanumeric() || c == b'_' || dash && c == b'-')
+        }
+        _ => {
+            let c = text[i..].chars().next();
+            c.filter(|c| c.is_alphanumeric()).map_or(0, char::len_utf8)
+        }
+    };
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < b.len() && part(at) == 0 {
+            at += 1;
+            while !text.is_char_boundary(at) {
+                at += 1;
+            }
+        }
+        let from = at;
+        while at < b.len() && part(at) > 0 {
+            at += part(at);
+        }
+        (from < at).then(|| &text[from..at])
+    })
 }
 
 #[cfg(test)]
@@ -510,5 +533,9 @@ mod tests {
     fn a_dash_joins_only_when_asked() {
         assert_eq!(words("a-b c", false).collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(words("a-b c", true).collect::<Vec<_>>(), ["a-b", "c"]);
+        assert_eq!(
+            words("é1→Foo_2…", false).collect::<Vec<_>>(),
+            ["é1", "Foo_2"]
+        );
     }
 }

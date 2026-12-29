@@ -84,7 +84,9 @@ enum Said {
 
 /// The names that the sources of a crate have for their items; `None` when it exports by a glob.
 fn items<'a>(ctx: &WorkspaceCtx<'a>, c: &'a CrateInfo) -> Option<HashSet<&'a str>> {
-    const BEFORE: [&str; 11] = [
+    // `as` gives a name in an import; what else follows it does no harm.
+    const BEFORE: [&str; 12] = [
+        "as",
         "const",
         "enum",
         "extern",
@@ -106,19 +108,18 @@ fn items<'a>(ctx: &WorkspaceCtx<'a>, c: &'a CrateInfo) -> Option<HashSet<&'a str
         {
             return None;
         }
-        let mut in_use = false;
+        let public = f.use_paths.iter().filter(|u| u.public);
+        out.extend(public.filter_map(|u| u.path.rsplit("::").next()));
         let mut after = false;
         for t in &f.tokens {
             match t.kind {
-                TokKind::Ident if t.is_ident("use") => in_use = true,
                 TokKind::Ident => {
                     let w = t.text.strip_prefix("r#").unwrap_or(&t.text);
-                    if in_use || after {
+                    if after {
                         out.insert(w);
                     }
                     after = BEFORE.contains(&w);
                 }
-                _ if t.is_punct(";") => in_use = false,
                 // `macro_rules! name`
                 _ => after &= t.is_punct("!"),
             }
@@ -294,7 +295,7 @@ not_code = ["tests/**"]
         );
         let source = (
             "store/src/lib.rs",
-            "pub struct Shelf;\npub mod rows {}\nmacro_rules! put { () => {} }\nuse other::Taken as Took;\nfn f(count: u8) {}\n",
+            "pub struct Shelf;\npub mod rows {}\nmacro_rules! put { () => {} }\npub use other::Taken as Took;\npub use other::{Given, deep::Deep};\nuse other::hidden::Own;\nfn f(count: u8) {}\n",
         );
         let all: Vec<_> = [store, source]
             .into_iter()
@@ -338,8 +339,8 @@ not_code = ["tests/**"]
             CFG,
             &[(
                 "a.md",
-                "acme_store::Shelf acme_store::rows::x acme_store::put! acme_store::Took acme_store::{A} acme_store::lemma_* acme_store::*\n\
-                 acme_store::Gone\nacme_store::count\n",
+                "acme_store::Shelf acme_store::rows::x acme_store::put! acme_store::Took acme_store::Given acme_store::Deep acme_store::{A} acme_store::lemma_* acme_store::*\n\
+                 acme_store::Gone\nacme_store::count\nacme_store::hidden\n",
             )],
         );
         let gone = |line: u32, i: &str| {
@@ -347,7 +348,7 @@ not_code = ["tests/**"]
                 "a.md:{line} it names `acme_store::{i}`, and the package `acme-store` has no `{i}`"
             )
         };
-        assert_eq!(got, [gone(2, "Gone"), gone(3, "count")]);
+        assert_eq!(got, [gone(2, "Gone"), gone(3, "count"), gone(4, "hidden")]);
     }
 
     #[test]
