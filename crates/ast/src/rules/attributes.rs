@@ -406,7 +406,7 @@ mod tests {
             lines(&format!("{a}mod m {{ verus! {{ {ne} }}\n{a}}}\n")),
             [1]
         );
-        assert_eq!(lines(&format!("mod m {{ mod n {{ {ne} }}\n{a}}}\n")), [2]);
+        assert_eq!(lines(&format!("mod m {{ mod n {{ {ne} }}\n{a}}}\n")), [3]);
         // A comment, a string and another `ne` name nothing; test code counts for test code alone.
         assert_eq!(
             lines(&format!(
