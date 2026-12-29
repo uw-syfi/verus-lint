@@ -9,9 +9,11 @@
 //! * Values are compared by their tokens. A name whose meaning hangs on the file, a function, a local or a constant
 //!   (`plans`, `MAX_PAGES`, also in shorthand), makes the value one of its own, unlike every other: two crates may
 //!   call different things by one name. `Type::NONE`, `Some(4)`, `true` and `Duration::from_secs(9)` are compared.
-//! * Test code is not read, and neither is a pattern (`let Settings { depth, .. } = s`).
+//! * Test code is not read, and neither is a pattern before `=`, `=>` or `|` (`let Settings { depth, .. } = s`).
 //!
-//! Not seen: a literal of a renamed type or of an alias, `Self { .. }`, and one inside a macro's own syntax.
+//! Not seen: a literal of a renamed type or of an alias, `Self { .. }`, and one inside a macro's own syntax. Read as a
+//! literal though it is none: a pattern inside another one or in a list (`Some(Settings { depth: 1 }) =>`,
+//! `matches!(s, Settings { depth: 1 })`, a parameter `Settings { depth }: Settings`).
 //!
 //! A finding stands at the first literal that writes the commonest value, and begins with `<Type>.<field>: `, so a
 //! diff-scoped run matches it wherever the literals stand.
@@ -224,20 +226,22 @@ fn close(toks: &[Tok], open: usize) -> Option<usize> {
     None
 }
 
-/// The index of the comma that ends the field at `t`, or `end`. A comma between a closure's bars or in a turbofish
-/// ends nothing.
+/// The index of the comma that ends the field at `t`, or `end`. A comma between the bars of a closure that is the
+/// value, or in a turbofish, ends nothing.
 fn comma(toks: &[Tok], mut t: usize, end: usize) -> usize {
-    let mut bars = false;
+    let is = |t: usize, s: &str| t < end && toks[t].text == s;
+    if is(t + 1, ":") {
+        t = behind_bars(toks, t + 2, end);
+    }
     let mut angle = 0usize;
     while t < end {
         match toks[t].kind {
             TokKind::Open => t = close(toks, t).unwrap_or(end),
             TokKind::Punct { .. } => match toks[t].text.as_str() {
-                "|" => bars = !bars && !toks.get(t + 1).is_some_and(|n| n.text == "|"),
                 "<" if t > 0 && toks[t - 1].text == ":" => angle += 1,
                 "<" if angle > 0 => angle += 1,
                 ">" if angle > 0 && toks[t - 1].text != "-" => angle -= 1,
-                "," if !bars && angle == 0 => return t,
+                "," if angle == 0 => return t,
                 _ => {}
             },
             _ => {}
@@ -245,6 +249,22 @@ fn comma(toks: &[Tok], mut t: usize, end: usize) -> usize {
         t += 1;
     }
     end
+}
+
+/// The index behind the parameters of the closures that the value at `t` begins with (`|a, b| ..`, `move || ..`,
+/// `|a| |b| ..`), or `t`. Any other bar is an operator.
+fn behind_bars(toks: &[Tok], mut t: usize, end: usize) -> usize {
+    let bar = |t: usize| t < end && toks[t].text == "|";
+    loop {
+        let open = t + usize::from(t < end && toks[t].is_ident("move"));
+        if !bar(open) {
+            return t;
+        }
+        let Some(shut) = (open + 1..end).find(|&t| bar(t)) else {
+            return t;
+        };
+        t = shut + 1;
+    }
 }
 
 /// The tokens of a value, joined; `None` where one of them is a name that only its file explains.
@@ -368,6 +388,25 @@ mod tests {
         ] {
             let src = format!("const A: Set = Set {{ {value}, z }};");
             assert_eq!(keys(ALL, &[&src, &src, &src]), ["Set.plans"], "{value}");
+        }
+    }
+
+    #[test]
+    fn no_field_is_lost_behind_a_bar() {
+        for value in [
+            "on: || None",
+            "on: move || None",
+            "on: |_, _| Ok(None)",
+            "on: |_| |_, _| 4",
+            "on: Flag::A | Flag::B",
+            "on: true || false",
+            "on: Vec::<(u8, u8)>::new()",
+            "on",
+        ] {
+            let src = format!("const A: Set = Set {{ {value}, depth: 1 }};");
+            let got = keys(ALL, &[&src, &src, &src]);
+            assert!(got.contains(&"Set.depth".to_string()), "{value}: {got:?}");
+            assert!(got.len() <= 2, "{value}: {got:?}");
         }
     }
 
