@@ -75,7 +75,7 @@ const fn in_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     fn rest(&self) -> &'a str {
         &self.src[self.at..]
     }
