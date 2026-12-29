@@ -28,6 +28,10 @@
 //! * `accept`: types that match a pattern but are accepted wherever they are written, each one
 //!   exact type (`Seq<Seq<Tensor>>`, an interface's own type); a type with an accepted one nested
 //!   inside a refused shape (`Seq<Seq<Seq<Tensor>>>`) is still found (default none).
+//! * `repeats`: with `N`, a pattern matches only a tuple that has at least `N` members of its type: positions of one
+//!   type have no names, and two that change places are no type error. `patterns = ["u64"]`, `repeats = 4` finds
+//!   `(u64, u64, bool, u64, u64)` at any depth and passes `(u64, u64)`, `Vec<u64>` and `(u64, u32, u64, u32)`.
+//!   `accept` then names whole tuples (default: no count, a pattern matches a type).
 //! * `help`: what to use instead.
 //!
 //! ```toml
@@ -50,6 +54,14 @@
 //! positions = ["alias"]
 //! nested = false
 //! help = "declare a newtype, not an alias"
+//!
+//! [ast.rules.long-tuple]
+//! kind = "forbid_type_pattern"
+//! patterns = ["u32", "u64", "usize"]
+//! positions = ["field", "alias"]
+//! public_only = false
+//! repeats = 4
+//! help = "declare a struct whose fields say what each number is"
 //! ```
 
 use crate::diag::Diagnostic;
@@ -98,6 +110,7 @@ struct Params {
     nested: bool,
     #[serde(default)]
     trait_signatures: bool,
+    repeats: Option<usize>,
     help: Option<String>,
 }
 
@@ -130,6 +143,9 @@ pub fn factory(t: &toml::Table) -> Result<Box<dyn AstRule>> {
     let p: Params = params(ID, t)?;
     if p.patterns.is_empty() {
         bail!("rule `{ID}`: `patterns` is empty");
+    }
+    if p.repeats.is_some_and(|n| n < 2) {
+        bail!("rule `{ID}`: `repeats` counts the members of a tuple and is at least 2");
     }
     let pats = p
         .patterns
@@ -189,6 +205,31 @@ pub fn type_matches(ty: &str, pat: &str) -> bool {
     match_at(ty.as_bytes(), 0, pat.as_bytes()) == Some(ty.len())
 }
 
+/// The members of the compact type text `ty` when it is a tuple, none otherwise.
+fn tuple_members(ty: &str) -> Vec<&str> {
+    let Some(inner) = ty.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return Vec::new();
+    };
+    let (mut depth, mut start, mut out) = (0i32, 0, Vec::new());
+    let mut before = ' ';
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' if before == '-' => {} // the arrow of a function type closes nothing
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    out.push(&inner[start..]);
+    out.retain(|m| !m.is_empty());
+    out
+}
+
 const fn match_at(t: &[u8], mut i: usize, p: &[u8]) -> Option<usize> {
     let mut j = 0;
     while j < p.len() {
@@ -232,6 +273,21 @@ impl Rule {
         }
     }
 
+    /// Does the type `node` match the compact pattern `pat`: itself, or with `repeats` as a tuple with that many
+    /// members that do?
+    fn hits(&self, node: &str, pat: &str) -> bool {
+        self.p.repeats.map_or_else(
+            || type_matches(node, pat),
+            |n| {
+                tuple_members(node)
+                    .iter()
+                    .filter(|m| type_matches(m, pat))
+                    .count()
+                    >= n
+            },
+        )
+    }
+
     /// With `trait_signatures`: `site` writes pattern `k` as part of a trait method's contract.
     fn trait_contract(&self, site: &TypeSite, k: usize, ctx: &WorkspaceCtx<'_>) -> bool {
         let Some(tr) = &site.of_trait else {
@@ -250,7 +306,7 @@ impl Rule {
                     self.pats
                         .iter()
                         .enumerate()
-                        .filter(|(_, pat)| self.nodes(d).iter().any(|n| type_matches(n, pat)))
+                        .filter(|(_, pat)| self.nodes(d).iter().any(|n| self.hits(n, pat)))
                         .map(|(j, _)| {
                             (
                                 d.of_trait.clone().unwrap_or_default(),
@@ -300,11 +356,20 @@ impl AstRule for Rule {
             }
             let nodes = self.nodes(site);
             for (k, (pat, shown)) in self.pats.iter().zip(&self.p.patterns).enumerate() {
-                if nodes.iter().any(|n| {
-                    type_matches(n, pat) && !self.accepts.iter().any(|a| type_matches(n, a))
-                }) && !(self.p.trait_signatures && self.trait_contract(site, k, ctx))
+                if nodes
+                    .iter()
+                    .any(|n| self.hits(n, pat) && !self.accepts.iter().any(|a| type_matches(n, a)))
+                    && !(self.p.trait_signatures && self.trait_contract(site, k, ctx))
                 {
-                    let msg = format!("`{shown}` in {}", what(site));
+                    let msg = self.p.repeats.map_or_else(
+                        || format!("`{shown}` in {}", what(site)),
+                        |n| {
+                            format!(
+                                "a tuple with {n} or more members `{shown}` in {}",
+                                what(site)
+                            )
+                        },
+                    );
                     out.push(Diagnostic::at(&f.path, site.line, site.col, msg).help(help));
                 }
             }
@@ -410,6 +475,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.len(), 2, "{d:#?}");
+    }
+
+    #[test]
+    fn repeats_counts_the_members_of_one_type_in_one_tuple() {
+        let inst = "patterns = [\"u64\", \"int\", \"Option<_>\"]\npublic_only = false\nrepeats = 4";
+        let src = "type Use = (u64, u64, Option<u64>, u64, u64);\n\
+                   verus! { spec fn at(w: Seq<(int, int, int, int)>) -> bool { true } }\n\
+                   struct S { inner: (bool, (u64, u64, u64, u64)) }\n\
+                   fn four() -> (Option<u8>, Option<u16>, Option<u8>, Option<u8>) { todo!() }\n\
+                   type Three = (u64, u64, u64);\n\
+                   type Mixed = (u64, u32, u64, u32, u64);\n\
+                   type Apart = ((u64, u64), (u64, u64));\n\
+                   type Call = (fn(u64, u64) -> u64, u64, u64, u64);\n\
+                   type After = (fn(u8) -> u64, u64, u64, u64, u64);\n\
+                   type Listed = Vec<u64>;\n\
+                   fn many(a: u64, b: u64, c: u64, d: u64) {}\n";
+        let files = [("a/src/lib.rs", src)];
+        let d = check_snippet("forbid_type_pattern", inst, &files).unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 2, 3, 4, 9], "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("4 or more members `u64` in type alias `Use`"),
+            "{d:#?}"
+        );
+        let accepted = format!("{inst}\naccept = [\"(int,int,int,int)\"]");
+        let d = check_snippet("forbid_type_pattern", &accepted, &files).unwrap();
+        let got: Vec<_> = d.iter().map(|d| d.line).collect();
+        assert_eq!(got, [1, 3, 4, 9], "an accepted tuple passes: {d:#?}");
+        let one = inst.replace("repeats = 4", "repeats = 1");
+        assert!(check_snippet("forbid_type_pattern", &one, &files).is_err());
     }
 
     /// Ported from coral's `no-scalar-id-alias` check: a `pub type` alias whose name says it is

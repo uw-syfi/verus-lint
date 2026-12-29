@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.108
+
+- `forbid_item_names`: `fields` refuses a field name in the types that `of` names (`{ of = "Run", name = "steps" }`), so a word that is
+  wrong in one type stays free in the others. An entry of `fns` takes `modes` and `trait_impls = false` (the trait gives the name); an entry
+  of both takes its own `help`.
+- `forbid_type_pattern`: `repeats = N` finds a tuple with at least `N` members that match one pattern, at any depth.
+
 ## 0.8.106
 
 - New rule `shown_names`: what the public items of one crate show of the crates in `crates` is the list `shown`, each line
