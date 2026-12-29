@@ -301,7 +301,8 @@ not_code = ["tests/**"]
                 ("t.sh", "# acme_old::Shelf\n"),
             ],
         );
-        let want: Vec<String> = ["../ci/t.py:1", "a.md:2", "a.md:2", "t.sh:1"]
+        // One line that says it twice is one finding.
+        let want: Vec<String> = ["../ci/t.py:1", "a.md:2", "t.sh:1"]
             .iter()
             .map(|at| format!("{at} {gone}"))
             .collect();

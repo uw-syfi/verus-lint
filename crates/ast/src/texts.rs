@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Comment lines on consecutive lines, joined by blanks, with each one's offset in the text.
-pub(crate) struct Comment {
+pub struct Comment {
     pub text: String,
     starts: Vec<(usize, u32)>,
 }
@@ -27,7 +27,7 @@ impl Comment {
 }
 
 /// The comments of a file; an empty line of a comment ends a paragraph, and nothing is joined over it.
-pub(crate) fn paragraphs(lines: Vec<CommentLine>) -> Vec<Comment> {
+pub fn paragraphs(lines: Vec<CommentLine>) -> Vec<Comment> {
     let mut out: Vec<Comment> = Vec::new();
     let mut last = 0;
     for l in lines.into_iter().filter(|l| !l.text.is_empty()) {
@@ -48,7 +48,7 @@ pub(crate) fn paragraphs(lines: Vec<CommentLine>) -> Vec<Comment> {
 }
 
 /// The files that the manifest at `at` lists as other people's, workspace-relative.
-pub(crate) fn listed(ctx: &WorkspaceCtx<'_>, at: &str) -> Result<Vec<String>> {
+pub fn listed(ctx: &WorkspaceCtx<'_>, at: &str) -> Result<Vec<String>> {
     let text = ctx.read(at).context("cannot be read")?;
     let doc: toml::Table = toml::from_str(&text)?;
     let dir = at.rsplit_once('/').map_or("", |(d, _)| d);
@@ -70,7 +70,7 @@ pub(crate) fn listed(ctx: &WorkspaceCtx<'_>, at: &str) -> Result<Vec<String>> {
 
 /// The paragraphs of what `source` says to a reader: the whole of a Markdown page, else the comments; `None` for a file of
 /// another kind. In a page a line of a code block is a paragraph of its own, and `true` stands beside it.
-pub(crate) fn prose(path: &str, source: &str) -> Option<Vec<(Comment, bool)>> {
+pub fn prose(path: &str, source: &str) -> Option<Vec<(Comment, bool)>> {
     if !is_page(path) {
         let of = paragraphs(comment_lines(path, source)?);
         return Some(of.into_iter().map(|c| (c, false)).collect());
@@ -94,14 +94,14 @@ pub(crate) fn prose(path: &str, source: &str) -> Option<Vec<(Comment, bool)>> {
     Some(out)
 }
 
-pub(crate) fn is_page(path: &str) -> bool {
+pub fn is_page(path: &str) -> bool {
     path.rsplit('.')
         .next()
         .is_some_and(|x| x.eq_ignore_ascii_case("md"))
 }
 
 /// Where `text` stands between backticks: a run of them up to the next run of the same length.
-pub(crate) fn quotes(text: &str) -> Vec<Range<usize>> {
+pub fn quotes(text: &str) -> Vec<Range<usize>> {
     let b = text.as_bytes();
     let run = |from: usize| b[from..].iter().take_while(|c| **c == b'`').count();
     let (mut out, mut i) = (Vec::new(), 0);
@@ -129,7 +129,7 @@ pub(crate) fn quotes(text: &str) -> Vec<Range<usize>> {
 /// The files that a rule over comments and pages reads, and where it looks for code.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Places {
+pub struct Places {
     /// The files it judges.
     files: Vec<String>,
     /// Of them, the ones that it does not.
@@ -176,7 +176,7 @@ struct KnownCfg {
 
 /// The names that a text may say though no code has them, each of which has to keep out a finding.
 #[derive(Debug)]
-pub(crate) struct Known(Vec<(String, GlobSet, Option<GlobSet>, AtomicBool)>);
+pub struct Known(Vec<(String, GlobSet, Option<GlobSet>, AtomicBool)>);
 
 impl Known {
     fn of(rule: &str, entries: &[KnownCfg]) -> Result<Self> {
@@ -226,7 +226,7 @@ impl Known {
 
 /// [`Places`], compiled.
 #[derive(Debug)]
-pub(crate) struct Read {
+pub struct Read {
     pub known: Known,
     files: GlobSet,
     skip: GlobSet,
@@ -238,7 +238,7 @@ pub(crate) struct Read {
 
 /// What of a string counts as a name.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Strings {
+pub enum Strings {
     /// A string that is one word and nothing else.
     Whole,
     /// Every word in it.
@@ -408,7 +408,7 @@ fn outside_comments(text: &str, of: &Parts) -> Vec<(Range<usize>, bool)> {
 }
 
 /// The words of `text`: letters, digits and `_`, with `-` between them when `dash`.
-pub(crate) fn words(text: &str, dash: bool) -> impl Iterator<Item = &str> {
+pub fn words(text: &str, dash: bool) -> impl Iterator<Item = &str> {
     text.split(move |c: char| !(c.is_alphanumeric() || c == '_' || dash && c == '-'))
         .filter(|w| !w.is_empty())
 }

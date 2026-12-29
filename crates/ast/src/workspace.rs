@@ -8,10 +8,9 @@ use crate::pattern::Aliases;
 use anyhow::{Context, Result};
 use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// One crate of the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +23,26 @@ pub struct CrateInfo {
     pub files: Vec<usize>,
     /// Its manifest sets `[package.metadata.verus] verify = true`: `cargo verus` verifies it.
     pub verified: bool,
+}
+
+/// The text of a file: held by the workspace, or read from the disk for whoever asks.
+#[derive(Debug, Clone)]
+pub enum Text<'a> {
+    /// The workspace holds it.
+    Here(&'a str),
+    /// It was read.
+    Read(Arc<str>),
+}
+
+impl std::ops::Deref for Text<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Text::Here(t) => t,
+            Text::Read(t) => t,
+        }
+    }
 }
 
 /// Every crate and parsed file, plus the non-Rust files rules read (ledgers).
@@ -43,6 +62,10 @@ pub struct Workspace {
     pub skip_dirs: Vec<String>,
     /// Ledgers read so far, by configured path (each is read once per run).
     ledgers: Mutex<BTreeMap<String, Option<Arc<Ledger>>>>,
+    /// The files of the workspace directory, listed once per run.
+    listed: OnceLock<Vec<String>>,
+    /// The files that are no parsed source and were read, by path: rules over texts read the same ones.
+    texts: Mutex<HashMap<String, Option<Arc<str>>>>,
     /// Per file, its [`ParseCache`] key when loaded through one (empty otherwise).
     pub(crate) parse_keys: Vec<[u8; 32]>,
     /// The `[ast] test_features` (`<crate>/<feature>` or `<feature>`): an item or `mod` gated only
@@ -272,6 +295,8 @@ impl Workspace {
             test_files: tests,
             skip_dirs: skip_dirs.to_vec(),
             ledgers: Mutex::default(),
+            listed: OnceLock::new(),
+            texts: Mutex::default(),
             parse_keys,
             test_features: BTreeSet::new(),
             exported_aliases: Aliases::default(),
@@ -369,6 +394,8 @@ impl Workspace {
             test_files: tests,
             skip_dirs: Vec::new(),
             ledgers: Mutex::default(),
+            listed: OnceLock::new(),
+            texts: Mutex::default(),
             parse_keys: Vec::new(),
             test_features: BTreeSet::new(),
             exported_aliases: Aliases::default(),
@@ -658,6 +685,10 @@ impl Workspace {
     /// search for source files does not enter are left out here too, and so are symbolic links.
     #[must_use]
     pub fn all_files(&self) -> Vec<String> {
+        self.listed.get_or_init(|| self.list_files()).clone()
+    }
+
+    fn list_files(&self) -> Vec<String> {
         fn walk(root: &Path, dir: &Path, skip: &[String], out: &mut Vec<String>) {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let Ok(kind) = e.file_type() else { continue };
@@ -715,18 +746,29 @@ impl Workspace {
     /// The text of the file at workspace-relative `path`: a source file as it was read, any other from
     /// memory or the disk. Bytes that are no UTF-8 are replaced.
     #[must_use]
-    pub fn source(&self, path: &str) -> Option<Cow<'_, str>> {
+    pub fn source(&self, path: &str) -> Option<Text<'_>> {
         if let Ok(i) = self.files.binary_search_by(|f| f.path.as_str().cmp(path)) {
-            return Some(Cow::Borrowed(&self.files[i].source));
+            return Some(Text::Here(&self.files[i].source));
         }
         if let Some(t) = self.virtual_files.get(path) {
-            return Some(Cow::Borrowed(t));
+            return Some(Text::Here(t));
         }
         if self.root.as_os_str().is_empty() {
             return None;
         }
-        let bytes = std::fs::read(self.root.join(path)).ok()?;
-        Some(Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()))
+        let held = || {
+            self.texts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(t) = held().get(path) {
+            return t.clone().map(Text::Read);
+        }
+        // Read outside the lock: many files are read at once.
+        let bytes = std::fs::read(self.root.join(path)).ok();
+        let text = bytes.map(|b| Arc::<str>::from(String::from_utf8_lossy(&b)));
+        held().insert(path.to_string(), text.clone());
+        text.map(Text::Read)
     }
 
     /// Every workspace-relative file under directory `dir` (at any depth) with extension `ext`, in-memory files first,
