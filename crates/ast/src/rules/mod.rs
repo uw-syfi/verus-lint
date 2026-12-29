@@ -9,6 +9,7 @@ pub mod attributes;
 pub mod capability_hygiene;
 pub mod closed_construction;
 pub mod closed_surface;
+pub mod comment_text;
 pub mod crate_classes;
 pub mod crate_hygiene;
 pub mod data_only_crates;
@@ -81,7 +82,7 @@ type BuiltIn = (
 /// Register every built-in rule.
 #[allow(clippy::too_many_lines, reason = "one table entry per built-in rule")]
 pub fn register_builtins(r: &mut RuleRegistry) {
-    let all: [BuiltIn; 62] = [
+    let all: [BuiltIn; 63] = [
         (
             closed_construction::ID,
             closed_construction::SUMMARY,
@@ -393,6 +394,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             forbid_member_or_str::SUMMARY,
             forbid_member_or_str::factory,
             forbid_member_or_str::NAMES,
+        ),
+        (
+            comment_text::ID,
+            comment_text::SUMMARY,
+            comment_text::factory,
+            &[],
         ),
         (
             allow_reason_items::ID,
