@@ -577,17 +577,28 @@ impl Workspace {
             .into_iter()
             .map(|(p, _, _)| p)
             .collect();
-        let also: BTreeSet<String> = self
+        // Every file that a declaration without the cfgs reaches, from the files that are open anyway.
+        let mut open: BTreeSet<(&str, Place)> = BTreeSet::new();
+        let mut todo: Vec<(&ParsedFile, Place)> = self
             .files
             .iter()
             .filter(|f| !gated.contains(f.path.as_str()))
-            .flat_map(|f| {
-                let open = f.mods.iter().filter(|m| m.external && !needs(f, m));
-                open.flat_map(|m| Place::by_name(&f.path).candidates(m).unwrap_or_default())
-            })
-            .map(|c| c.path)
+            .map(|f| (f, Place::by_name(&f.path)))
             .collect();
-        gated.into_iter().filter(|p| !also.contains(*p)).collect()
+        while let Some((f, place)) = todo.pop() {
+            if !open.insert((f.path.as_str(), place.clone())) {
+                continue;
+            }
+            for m in f.mods.iter().filter(|m| m.external && !needs(f, m)) {
+                for c in place.candidates(m).unwrap_or_default() {
+                    if let Some(g) = self.file_opened(&c.opened, &c.path) {
+                        todo.push((g, c.place));
+                    }
+                }
+            }
+        }
+        let also: BTreeSet<&str> = open.into_iter().map(|(p, _)| p).collect();
+        gated.difference(&also).copied().collect()
     }
 
     /// The file at workspace-relative `path` (`..` resolved), if it was read. `opened`: the same path as

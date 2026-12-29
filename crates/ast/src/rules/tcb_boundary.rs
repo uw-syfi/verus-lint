@@ -1730,6 +1730,19 @@ mod tests {
             ("5".into(), "5".into())
         );
         let twice = "#[cfg(fake)]\nmod fake;\n#[path = \"fake.rs\"]\nmod served;\n";
-        assert_eq!(said(twice), ("7".into(), "5".into()));
+        // Of `served` the compiler looks for `below` beside lib.rs, so fake/below.rs is still the fake's alone.
+        assert_eq!(said(twice), ("7".into(), "4".into()));
+        let below = |at| {
+            let files = [
+                ("a/src/lib.rs", twice),
+                ("a/src/fake.rs", "#[path = \"fake/x.rs\"]\nmod x;\n"),
+                ("a/src/fake/x.rs", "mod y;\n"),
+                (at, "fn g() {}\n"),
+            ];
+            counted(LISTED, &files)
+        };
+        // What the second declaration reaches in its turn, file by file.
+        assert_eq!(below("a/src/fake/y.rs"), ("8".into(), "6".into()));
+        assert_eq!(below("a/src/fake/z.rs"), ("8".into(), "5".into()));
     }
 }
