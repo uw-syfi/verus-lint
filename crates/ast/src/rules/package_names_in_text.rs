@@ -260,7 +260,7 @@ impl AstRule for Rule {
                     p.clone(),
                     format!("it asks cargo for `{p}`, which is no package of the workspace"),
                 ),
-                Said::Quote(q) if missing.contains(q.as_str()) => (
+                Said::Quote(q) if missing.has(file, q) => (
                     q.clone(),
                     format!("the text says `{q}`, which is no package, and no code has that name"),
                 ),

@@ -297,6 +297,26 @@ impl<'a> Asked<'a> {
     }
 }
 
+/// The words that no code has ([`Read::missing`]).
+pub struct Missing<'a> {
+    /// None of the workspace's own files.
+    own: HashSet<&'a str>,
+    /// None of them and none beside the workspace.
+    both: HashSet<&'a str>,
+}
+
+impl Missing<'_> {
+    /// Whether the text of `file` says `word` without any code for it.
+    pub fn has(&self, file: &str, word: &str) -> bool {
+        let of = if file.starts_with("../") {
+            &self.both
+        } else {
+            &self.own
+        };
+        of.contains(word)
+    }
+}
+
 /// What of a string counts as a name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Strings {
@@ -373,8 +393,8 @@ impl Read {
         }
     }
 
-    /// Of the words `asked`, those that no code has: no name in a source file's code, no string (as `strings` says), no part
-    /// of a file's path and no word of a `data` file. `in_word`: the characters of a word beside letters, digits and `_`.
+    /// Which of the words `asked` no code has. A text of the workspace asks the workspace's own code, so that a copy of it alone
+    /// is judged alike; a text beside it asks both.
     pub fn missing<'a>(
         &self,
         ctx: &WorkspaceCtx<'_>,
@@ -382,9 +402,30 @@ impl Read {
         asked: HashSet<&'a str>,
         strings: Strings,
         dash: bool,
+    ) -> Missing<'a> {
+        let (beside, own): (Vec<&String>, Vec<&String>) =
+            all.iter().partition(|p| p.starts_with("../"));
+        let own = self.without(ctx, &own, asked, strings, dash);
+        let both = self.without(ctx, &beside, own.clone(), strings, dash);
+        Missing { own, both }
+    }
+
+    /// Of the words `asked`, those that none of the files `all` has: no name in a source file's code, no string (as `strings` says), no part
+    /// of a file's path and no word of a `data` file. `in_word`: the characters of a word beside letters, digits and `_`.
+    fn without<'a>(
+        &self,
+        ctx: &WorkspaceCtx<'_>,
+        all: &[&String],
+        asked: HashSet<&'a str>,
+        strings: Strings,
+        dash: bool,
     ) -> HashSet<&'a str> {
         let left = Asked::of(asked);
-        let code: Vec<&String> = all.iter().filter(|p| !self.not_code.is_match(p)).collect();
+        let code: Vec<&String> = all
+            .iter()
+            .copied()
+            .filter(|p| !self.not_code.is_match(p))
+            .collect();
         let had: Vec<&str> = code
             .iter()
             .flat_map(|p| words(p, dash))
@@ -392,11 +433,12 @@ impl Read {
             .collect();
         let left = left.less(had);
         // The parsed sources first: their tokens are at hand, and what is left is little.
+        let own: HashSet<&str> = code.iter().map(|p| p.as_str()).collect();
         let had: Vec<&str> = ctx
             .ws
             .files
             .par_iter()
-            .filter(|f| !self.not_code.is_match(&f.path))
+            .filter(|f| own.contains(f.path.as_str()) && !self.not_code.is_match(&f.path))
             .flat_map_iter(|f| {
                 let mut had: Vec<&str> = Vec::new();
                 for t in &f.tokens {
