@@ -9,7 +9,8 @@
 //! read. Lines of one comment are joined by a blank before a pattern is tried, so a form broken over two lines is found.
 //!
 //! * `forbid`: tables `{ pattern, allow, help }`. A finding is a match of the regex `pattern` (its first group, when it has
-//!   one) that lies in no match of an `allow` regex over the same comment;
+//!   one) that lies in no match of an `allow` regex over the same comment; text that two entries match is one finding, of the
+//!   first;
 //! * `counts`, as for every rule, holds a file at so many findings, a number that only falls.
 //!
 //! The instance's `include` and `exclude` choose Rust files of crates and say nothing here. Test code of a crate is judged
@@ -168,6 +169,7 @@ impl Rule {
         };
         let mut out = Vec::new();
         for c in paragraphs(lines) {
+            let mut said: Vec<std::ops::Range<usize>> = Vec::new();
             for form in &self.forbid {
                 let mut allowed: Option<Vec<regex::Match<'_>>> = None;
                 for m in form.pattern.captures_iter(&c.text) {
@@ -180,6 +182,10 @@ impl Rule {
                     if spans.iter().any(|a| a.start() <= m.start() && m.end() <= a.end()) {
                         continue;
                     }
+                    if said.iter().any(|s| s.start < m.end() && m.start() < s.end) {
+                        continue;
+                    }
+                    said.push(m.range());
                     let message = format!("a comment says `{}`", m.as_str());
                     out.push(
                         Diagnostic::at(path, c.line_at(m.start()), 0, message)
@@ -269,6 +275,14 @@ help = "name the page"
             "tools/t.py:1 a comment says `#12345`",
         ];
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn text_that_two_forms_match_is_one_finding() {
+        let cfg = "files = [\"*.py\"]\nforbid = [{ pattern = \"a b\", help = \"1\" }, { pattern = \"b\", help = \"2\" }]";
+        let d = check_snippet("comment_text", cfg, &[("a.py", "# a b, b\n")]).unwrap();
+        let helps: Vec<_> = d.iter().filter_map(|d| d.help.as_deref()).collect();
+        assert_eq!(helps, ["1", "2"]);
     }
 
     #[test]
