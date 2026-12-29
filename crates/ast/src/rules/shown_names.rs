@@ -125,7 +125,7 @@ fn word(name: &str) -> &str {
 /// The name that a path gives: its first type, or its last word when it has none (`session::Held::new` gives `Held`).
 fn given<'s>(path: &[&'s str]) -> &'s str {
     let typed = path.iter().find(|w| w.starts_with(char::is_uppercase));
-    typed.or(path.last()).copied().unwrap_or("")
+    typed.or_else(|| path.last()).copied().unwrap_or("")
 }
 
 /// One import: the path, the name it has here (`*` for a glob), whether it is `pub`, and its place.
