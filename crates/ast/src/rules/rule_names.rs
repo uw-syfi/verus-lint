@@ -34,6 +34,7 @@
 use crate::diag::Diagnostic;
 use crate::names::{InstanceNames, NameKind, NameUse};
 use crate::parse::{ItemKind, ParsedFile, SiteKind, TokKind};
+use crate::pattern::after_placeholder;
 use crate::registry::{AstRule, Scope};
 use crate::runner::{config_path_shown, entry_line};
 use crate::workspace::WorkspaceCtx;
@@ -68,7 +69,15 @@ const LANGUAGE: &str = "Self _ as async auto axiom bool box break broadcast char
 
 /// The identifiers of `text` that are not the language's.
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+    // A pattern's own placeholders (`$NONZERO`) name nothing of the code.
+    text.split('$')
+        .enumerate()
+        .map(
+            |(n, part)| {
+                if n > 0 { after_placeholder(part) } else { part }
+            },
+        )
+        .flat_map(|part| part.split(|c: char| !(c.is_alphanumeric() || c == '_')))
         .filter(|w| is_ident(w) && !LANGUAGE.split_ascii_whitespace().any(|l| l == *w))
 }
 
@@ -595,6 +604,14 @@ mod tests {
         format!(
             "[ast.rules.trusted-ensures]\nkind = \"forbid_path_in_external_body_ensures\"\nforbid = {forbid}\n{more}\n"
         )
+    }
+
+    #[test]
+    fn a_placeholder_of_a_pattern_is_no_name_of_the_code() {
+        let of = |text| super::words(text).collect::<Vec<_>>();
+        assert_eq!(of("gpus == $NONZERO"), ["gpus"]);
+        assert_eq!(of("f($CONST, SIZE)"), ["f", "SIZE"]);
+        assert_eq!(of("$t::assume_new"), ["t", "assume_new"]);
     }
 
     #[test]

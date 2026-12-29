@@ -26,6 +26,11 @@
 //! In a macro body a metavariable stands for any path segment but the last (`$t::assume_new`
 //! and `<$t>::assume_new` match `Tracked::assume_new`; `$crate` is not a metavariable), so a
 //! macro that builds a call to a forbidden name from its argument is itself a match.
+//!
+//! `$` and a word in capitals in a pattern is a placeholder ([`Placeholder`]): `$NONZERO` stands for
+//! one whole-number literal other than 0, `$CONST` for one name in capitals, with the path before
+//! it. So `gpus == $NONZERO` finds `gpus == 4` and passes `gpus == 0` and `gpus == n`. Any other
+//! word in capitals after a `$` is an error; `$x` is a `$` and an identifier, as in a macro.
 
 use crate::parse::{ParsedFile, Tok, TokKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,21 +186,90 @@ pub struct Pattern {
 enum Part {
     Ident(String),
     Punct(char),
+    Placeholder(Placeholder),
 }
 
 impl Part {
     const fn ident(&self) -> Option<&String> {
         match self {
             Self::Ident(s) => Some(s),
-            Self::Punct(_) => None,
+            Self::Punct(_) | Self::Placeholder(_) => None,
         }
     }
 }
 
+/// What a `$NAME` of a pattern stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placeholder {
+    /// `$NONZERO`: a whole-number literal other than 0, in any base, with or without a width.
+    NonZero,
+    /// `$CONST`: an identifier in capitals (`MAX_GPUS`, `N`), or a path that ends in one.
+    Const,
+}
+
+impl Placeholder {
+    const ALL: [(&'static str, Self); 2] = [("NONZERO", Self::NonZero), ("CONST", Self::Const)];
+
+    fn named(word: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find_map(|(name, p)| (name == word).then_some(p))
+    }
+
+    fn matches(self, t: &Tok) -> bool {
+        match self {
+            Self::NonZero => t.kind == TokKind::Literal && nonzero_int(&t.text),
+            Self::Const => t.kind == TokKind::Ident && in_capitals(&t.text),
+        }
+    }
+}
+
+/// Whether `s` is written as constants are: an upper-case letter, and no lower-case one.
+fn in_capitals(s: &str) -> bool {
+    s.chars().any(char::is_uppercase) && !s.chars().any(char::is_lowercase)
+}
+
+/// Whether the literal `s` is a whole number other than 0: `4`, `4usize`, `1_024`, `0x10u8`.
+fn nonzero_int(s: &str) -> bool {
+    // `int` and `nat` are Verus's own.
+    const SUFFIXES: [&str; 15] = [
+        "", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "int", "nat",
+    ];
+    let (radix, rest) = match s.get(..2) {
+        Some("0x") => (16, &s[2..]),
+        Some("0o") => (8, &s[2..]),
+        Some("0b") => (2, &s[2..]),
+        _ => (10, s),
+    };
+    let end = rest
+        .find(|c: char| !(c == '_' || c.is_digit(radix)))
+        .unwrap_or(rest.len());
+    let (digits, suffix) = rest.split_at(end);
+    SUFFIXES.contains(&suffix) && digits.chars().any(|c| c.is_digit(radix) && c != '0')
+}
+
+/// `text`, which stands behind a `$` of a pattern, without the placeholder that it begins with:
+/// whoever reads the names in a pattern skips the ones that are the pattern's own.
+#[must_use]
+pub fn after_placeholder(text: &str) -> &str {
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    let (word, rest) = text.split_at(end);
+    if Placeholder::named(word).is_some() {
+        rest
+    } else {
+        text
+    }
+}
+
 impl Pattern {
-    /// Compile a pattern; `None` if it holds no token.
-    #[must_use]
-    pub fn new(text: &str) -> Option<Self> {
+    /// Compile a pattern.
+    ///
+    /// # Errors
+    /// It holds no token, or a placeholder that does not exist.
+    pub fn new(text: &str) -> Result<Self, String> {
         let mut parts = Vec::new();
         let mut chars = text.chars().peekable();
         while let Some(&c) = chars.peek() {
@@ -211,13 +285,28 @@ impl Pattern {
                         break;
                     }
                 }
-                parts.push(Part::Ident(s));
+                if parts.last() == Some(&Part::Punct('$')) && in_capitals(&s) {
+                    let p = Placeholder::named(&s).ok_or_else(|| {
+                        let known = Placeholder::ALL.map(|(name, _)| format!("`${name}`"));
+                        format!(
+                            "pattern `{text}`: no placeholder `${s}` (there are {})",
+                            known.join(" and ")
+                        )
+                    })?;
+                    parts.pop();
+                    parts.push(Part::Placeholder(p));
+                } else {
+                    parts.push(Part::Ident(s));
+                }
             } else {
                 parts.push(Part::Punct(c));
                 chars.next();
             }
         }
-        (!parts.is_empty()).then(|| Self {
+        if parts.is_empty() {
+            return Err("empty pattern".to_string());
+        }
+        Ok(Self {
             text: text.to_string(),
             parts,
         })
@@ -232,6 +321,7 @@ impl Pattern {
                     TokKind::Punct { .. } | TokKind::Open | TokKind::Close
                 ) && t.text.starts_with(*c)
             }
+            Part::Placeholder(p) => p.matches(t),
         }
     }
 
@@ -396,6 +486,9 @@ impl Pattern {
                 // A call's turbofish: `assume_new::<T>(` is the call `assume_new(`.
                 t = skip_generics(toks, t);
             }
+            if self.parts[p] == Part::Placeholder(Placeholder::Const) {
+                t = last_segment(toks, t);
+            }
             if matches!(self.parts[p], Part::Ident(_)) {
                 if self.path_sep(p + 1) && is_metavariable(toks, t) {
                     // `$t` in a macro body: any segment but the last.
@@ -486,6 +579,19 @@ fn is_metavariable(toks: &[Tok], t: usize) -> bool {
         && toks
             .get(t + 1)
             .is_some_and(|n| n.kind == TokKind::Ident && n.text != "crate")
+}
+
+/// The index of the last segment of the path at `t` (`a::b::C`, `::a::C`), or `t` itself.
+fn last_segment(toks: &[Tok], mut t: usize) -> usize {
+    let sep = |t: usize| is_punct(toks.get(t), ':') && is_punct(toks.get(t + 1), ':');
+    let ident = |t: usize| toks.get(t).is_some_and(|t| t.kind == TokKind::Ident);
+    if sep(t) && ident(t + 2) {
+        t += 2;
+    }
+    while ident(t) && sep(t + 1) && ident(t + 3) {
+        t += 3;
+    }
+    t
 }
 
 fn is_punct(t: Option<&Tok>, c: char) -> bool {
@@ -648,6 +754,69 @@ mod tests {
         assert_eq!(hits("a::b::c", "a::<X>::b::<Y<Z>>::c()"), 1);
         assert_eq!(hits("Seq::empty", "type S = Seq<u8>::empty;"), 1);
         assert_eq!(hits("assume(", "assume::<T>(x);"), 1);
+    }
+
+    #[test]
+    fn a_number_other_than_zero() {
+        let p = "gpus == $NONZERO";
+        for n in ["4", "4usize", "1_024", "0x10", "0b1u8", "10", "4int"] {
+            assert_eq!(hits(p, &format!("if gpus == {n} {{}}")), 1, "{n}");
+        }
+        for n in [
+            "0",
+            "0u32",
+            "0x0",
+            "0_0",
+            "1.5",
+            "2f32",
+            "\"4\"",
+            "n",
+            "FOUR",
+            "c.world()",
+        ] {
+            assert_eq!(hits(p, &format!("if gpus == {n} {{}}")), 0, "{n}");
+        }
+        assert_eq!(hits("f($NONZERO, x)", "f(3, x); f(0, x); f(3, y);"), 1);
+        assert_eq!(hits("$NONZERO == gpus", "a(4 == gpus, 0 == gpus)"), 1);
+    }
+
+    #[test]
+    fn a_name_in_capitals() {
+        let p = "world == $CONST";
+        for n in [
+            "SUMS_OF",
+            "N",
+            "limits::SUMS_OF",
+            "::a::b::MAX_4",
+            "Self::CARDS",
+        ] {
+            assert_eq!(hits(p, &format!("if world == {n} {{}}")), 1, "{n}");
+        }
+        for n in [
+            "4",
+            "n",
+            "c.world()",
+            "limits::sums_of()",
+            "Limits",
+            "Some(N)",
+        ] {
+            assert_eq!(hits(p, &format!("if world == {n} {{}}")), 0, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_dollar_before_another_word() {
+        assert_eq!(hits("$x", "macro_rules! m { ($x:expr) => { $x } }"), 2);
+        for bad in ["gpus == $CHOICE", "$NON_ZERO"] {
+            let why = Pattern::new(bad).unwrap_err();
+            assert!(
+                why.contains("no placeholder") && why.contains("`$NONZERO` and `$CONST`"),
+                "{why}"
+            );
+        }
+        assert_eq!(Pattern::new("  ").unwrap_err(), "empty pattern");
+        assert_eq!(after_placeholder("CONST + X"), " + X");
+        assert_eq!(after_placeholder("t::f"), "t::f");
     }
 
     #[test]

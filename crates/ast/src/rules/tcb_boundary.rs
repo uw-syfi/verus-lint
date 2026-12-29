@@ -315,7 +315,7 @@ struct Rule {
 
 fn compile(list: &[String]) -> Result<Vec<Pattern>> {
     list.iter()
-        .map(|s| Pattern::new(s).ok_or_else(|| anyhow!("rule `{ID}`: empty pattern `{s}`")))
+        .map(|s| Pattern::new(s).map_err(|e| anyhow!("rule `{ID}`: {e}")))
         .collect()
 }
 

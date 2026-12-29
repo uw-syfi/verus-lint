@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.109
+
+- Token patterns take two placeholders: `$NONZERO`, one whole-number literal other than 0 (`4`, `4usize`, `0x10`), and `$CONST`, one name in capitals
+  with the path before it (`SUMS_OF`, `limits::SUMS_OF`). So `gpus == $NONZERO` finds a choice by one number and passes `gpus == 0`. Another word in
+  capitals behind a `$` is an error of the config; `$x` stays what it was.
+
 ## 0.8.108
 
 - `forbid_item_names`: `fields` refuses a field name in the types that `of` names (`{ of = "Run", name = "steps" }`), so a word that is

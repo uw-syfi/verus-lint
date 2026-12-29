@@ -393,7 +393,7 @@ impl<'a> Run<'a> {
     fn items(&mut self, c: &CrateInfo, tier: Tier) {
         for f in self.ctx.crate_files_all(c) {
             for word in TRUSTED_WORDS {
-                let Some(p) = Pattern::new(word) else {
+                let Ok(p) = Pattern::new(word) else {
                     continue;
                 };
                 for i in p.find_in(f, self.ctx.ws.aliases(f)) {
