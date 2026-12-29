@@ -76,7 +76,7 @@ const fn in_word(b: u8) -> bool {
 }
 
 impl Reader<'_> {
-    fn rest(&self) -> &str {
+    fn rest(&self) -> &'a str {
         &self.src[self.at..]
     }
 
@@ -144,21 +144,21 @@ impl Reader<'_> {
         self.rest().find('\n').unwrap_or_else(|| self.rest().len())
     }
 
-    fn slashes(&mut self, rust: bool) {
+    fn slashes(&mut self, is_rust: bool) {
         while let Some(b) = self.byte() {
             let rest = self.rest();
             if rest.starts_with("//") {
                 let n = self.to_line_end();
                 self.take(n, &['/', '!']);
             } else if rest.starts_with("/*") {
-                let n = block_len(rest, rust);
+                let n = block_len(rest, is_rust);
                 self.take(n, &['/', '*', '!']);
-            } else if let Some((open, close)) = raw_string(rest, self.before(), rust) {
+            } else if let Some((open, close)) = raw_string(rest, self.before(), is_rust) {
                 self.skip(open);
                 self.skip_past(&close);
             } else if b == b'"' {
                 self.skip(1);
-                self.skip_string("\"", true, rust);
+                self.skip_string("\"", true, is_rust);
             } else if b == b'\'' {
                 // A character, else a lifetime or a digit separator.
                 let mut next = rest[1..].chars();
@@ -266,9 +266,9 @@ fn block_len(rest: &str, nested: bool) -> usize {
 }
 
 /// Whether a raw string begins at `rest`: the length of its opening and what closes it.
-fn raw_string(rest: &str, before: Option<u8>, rust: bool) -> Option<(usize, String)> {
+fn raw_string(rest: &str, before: Option<u8>, is_rust: bool) -> Option<(usize, String)> {
     let b = rest.as_bytes();
-    if rust {
+    if is_rust {
         // `r"`, `r#"`, `br"`, `cr"`: the letter before may belong to the prefix.
         if b.first() != Some(&b'r')
             || before.is_some_and(|p| in_word(p) && !matches!(p, b'b' | b'c'))
