@@ -7,37 +7,27 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use vir::ast::{CrateId, FunctionKind, Krate, PathX};
+use vir::ast::{CrateId, FunctionKind, Krate, PathX, Segment};
 
-/// A name as Verus writes it: the crate and the path segments. An impl is `impl&%N`, N being rustc's own number of it. Not unique:
-/// Verus drops the number of every other segment, so `mod f` and `fn f` give one name to the first impl inside each.
+/// A name as Verus writes it: the crate and the path segments, each with its namespace and rustc's own number.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Name {
     pub krate: String,
-    pub path: Vec<String>,
+    /// Err: a segment Verus has no name for. It equals nothing that Verus writes.
+    pub path: Vec<Result<Segment, String>>,
 }
 
 impl Name {
     fn of(p: &PathX) -> Self {
         Self {
             krate: crate_text(&p.krate),
-            path: p.segments.iter().map(ToString::to_string).collect(),
+            path: p.segments.iter().cloned().map(Ok).collect(),
         }
     }
 }
 
-/// The text of a crate's identity, as `mk_crate_id` of `rust_verify` gives it: `core`, `alloc` and `vstd` by name, others by name and
-/// rustc's stable crate id.
-pub fn crate_name(name: &str, stable_id: u64) -> String {
-    match name {
-        "core" => crate_text(&CrateId::Core),
-        "alloc" => crate_text(&CrateId::Alloc),
-        "vstd" => crate_text(&CrateId::Vstd),
-        _ => format!("{name}#{stable_id:x}"),
-    }
-}
-
-fn crate_text(id: &CrateId) -> String {
+/// The text of a crate's identity.
+pub fn crate_text(id: &CrateId) -> String {
     match id {
         CrateId::Id(name, stable_id) => format!("{name}#{stable_id:x}"),
         other => format!("{other:?}"),
@@ -49,7 +39,8 @@ fn crate_text(id: &CrateId) -> String {
 pub struct Listed {
     pub judged: usize,
     pub skipped: usize,
-    /// A method of it has its contract from `assume_specification`.
+    /// Its contract comes from `assume_specification`: Verus says the impl is external though it did not take it over, or a
+    /// method of it has a proxy.
     pub assumed: bool,
     pub traits: HashSet<Name>,
 }
@@ -64,9 +55,10 @@ pub struct Trait {
     /// (`default_ensures` speaks of the default body only). In any other crate's: always, since the file leaves out the methods of a
     /// private specification, so that one without a promise cannot be told from one whose promise it does not show.
     pub promises: bool,
-    /// The trait whose impl for a type switches the promises on (`external_trait_extension(.. via ..)`): for `PartialEq` it is vstd's
-    /// `PartialEqSpecImpl`, and `eq` promises nothing for a type without an impl of it.
-    pub switch: Option<Name>,
+    /// The traits whose impl for a type switches the promises on (`external_trait_extension(.. via ..)`): for `PartialEq` it is vstd's
+    /// `PartialEqSpecImpl`, and `eq` promises nothing for a type without an impl of it. One trait may have several, from several
+    /// specifications of it: any of them switches on.
+    pub switches: HashSet<Name>,
 }
 
 /// One crate's `.vir` file.
@@ -81,17 +73,21 @@ pub struct Judged {
 /// The file's second part, `CrateMetadata` of rust_verify: the crate's id, then each source file's hash with its name and place.
 type Metadata = (u64, HashMap<Vec<u8>, (Option<PathBuf>, u32, u32)>);
 
-/// Reads the file of a crate, which is vstd or not. Anything else than the pinned release's format is an error.
+/// Reads the file of a crate, which is Verus' vstd or not. Anything else than the pinned release's format is an error.
 pub fn read(file: &Path, vstd: bool) -> Result<Judged, String> {
     let open = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let (krate, (crate_id, files)): (Krate, Metadata) =
-        bincode::deserialize_from(std::io::BufReader::new(open)).map_err(|e| {
-            format!(
-                "{}: not a .vir file of Verus {}: {e}",
-                file.display(),
-                crate::VERUS
-            )
-        })?;
+    // The encoding rust_verify writes (`export_crate`).
+    let (krate, (crate_id, files)): (Krate, Metadata) = bincode_next::serde::decode_from_std_read(
+        &mut std::io::BufReader::new(open),
+        bincode_next::config::legacy(),
+    )
+    .map_err(|e| {
+        format!(
+            "{}: not a .vir file of Verus {}: {e}",
+            file.display(),
+            crate::VERUS
+        )
+    })?;
     let mut impls: HashMap<Name, Listed> = HashMap::new();
     for i in &krate.trait_impls {
         let at = impls.entry(Name::of(&i.x.impl_path)).or_default();
@@ -100,22 +96,21 @@ pub fn read(file: &Path, vstd: bool) -> Result<Judged, String> {
         } else {
             at.judged += 1;
         }
+        // `is_external` without `auto_imported`: written for the functions of an `assume_specification`.
+        at.assumed |= i.x.is_external && !i.x.auto_imported;
         at.traits.insert(Name::of(&i.x.trait_path));
     }
     let mut traits: HashMap<Name, Trait> = HashMap::new();
     for t in &krate.traits {
-        let switch =
+        let switches =
             t.x.external_trait_extension
-                .as_ref()
+                .iter()
                 .map(|(_, by_impl)| Name::of(by_impl));
-        traits.insert(
-            Name::of(&t.x.name),
-            Trait {
-                own: t.x.proxy.is_none(),
-                promises: !vstd,
-                switch,
-            },
-        );
+        // A file may hold a trait more than once: what any of them says counts.
+        let all: &mut Trait = traits.entry(Name::of(&t.x.name)).or_default();
+        all.own |= t.x.proxy.is_none();
+        all.promises |= !vstd;
+        all.switches.extend(switches);
     }
     for f in &krate.functions {
         if let FunctionKind::TraitMethodDecl { trait_path, .. } = &f.x.kind

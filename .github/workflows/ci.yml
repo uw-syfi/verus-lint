@@ -35,10 +35,10 @@ jobs:
         working-directory: crates/impls
     env:
       RUSTC_BOOTSTRAP: 1
-      RUSTUP_TOOLCHAIN: 1.96.0
+      RUSTUP_TOOLCHAIN: 1.100.1
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.96.0 --profile minimal -c rustfmt -c clippy -c rustc-dev -c llvm-tools
+      - run: rustup toolchain install 1.100.1 --profile minimal -c rustfmt -c clippy -c rustc-dev -c llvm-tools
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/impls

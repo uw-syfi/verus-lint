@@ -62,6 +62,6 @@ At run time it needs the `lib` directory of the toolchain on `LD_LIBRARY_PATH`.
 
 ## Build
 
-It links rustc's own libraries, so it needs the toolchain Verus 0.2026.07.18.3a4d30b was built with (1.96.0) and that
-toolchain's `rustc-dev` component: `RUSTC_BOOTSTRAP=1 cargo +1.96.0 build --release`. Without the component, unpack the
+It links rustc's own libraries, so it needs the toolchain Verus 0.2026.12.27.fb52791 was built with (1.100.1) and that
+toolchain's `rustc-dev` component: `RUSTC_BOOTSTRAP=1 cargo +1.100.1 build --release`. Without the component, unpack the
 `rustc-dev` archive of static.rust-lang.org and give its `lib/rustlib/<host>/lib` in `RUSTFLAGS=-L ..`.
