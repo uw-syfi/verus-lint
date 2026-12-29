@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.115
+
+- `tcb_boundary`: `loc.test_cfgs`, the compiler cfgs that no shipped build sets (say the one of a fake driver). A line that compiles only under them is
+  counted as test code, so it stays in the total. What `not(x)`, a cfg that is not listed or an `any` with another alternative gates still counts as
+  trusted code, and so does a file that a build without them also declares. No other rule reads the list.
+
 ## 0.8.114
 
 - `crate_hygiene`: `max_file_lines_verus`, the cap of a file that holds a `verus!` block, in place of `max_file_lines`. verusfmt lays the text of such a

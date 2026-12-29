@@ -564,6 +564,32 @@ impl Workspace {
             .collect()
     }
 
+    /// Files that compile only when one of the cfgs `names` is set: an out-of-line `mod name;` that needs
+    /// one ([`crate::parse::ModDecl::cfg_names`]) declares them, or a file under such a module's directory
+    /// is one. A file that another declaration compiles without them is not one.
+    #[must_use]
+    pub fn cfg_module_files(&self, names: &BTreeSet<String>) -> BTreeSet<&str> {
+        let needs = |_: &ParsedFile, m: &crate::parse::ModDecl| {
+            !m.cfg_names.is_empty() && m.cfg_names.iter().all(|n| names.contains(n))
+        };
+        let gated: BTreeSet<&str> = self
+            .gated_module_files(&needs)
+            .into_iter()
+            .map(|(p, _, _)| p)
+            .collect();
+        let also: BTreeSet<String> = self
+            .files
+            .iter()
+            .filter(|f| !gated.contains(f.path.as_str()))
+            .flat_map(|f| {
+                let open = f.mods.iter().filter(|m| m.external && !needs(f, m));
+                open.flat_map(|m| Place::by_name(&f.path).candidates(m).unwrap_or_default())
+            })
+            .map(|c| c.path)
+            .collect();
+        gated.into_iter().filter(|p| !also.contains(*p)).collect()
+    }
+
     /// The file at workspace-relative `path` (`..` resolved), if it was read. `opened`: the same path as
     /// the compiler opens it, which a symlink before a `..` leads elsewhere.
     #[must_use]

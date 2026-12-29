@@ -811,6 +811,8 @@ pub struct ModDecl {
     /// The features of a `#[cfg(feature = "x")]` or `#[cfg(any(test, feature = "x", ..))]` it carries
     /// (empty for any other cfg): test code when every one is in `[ast] test_features`.
     pub cfg_features: Vec<String>,
+    /// The compiler cfgs one of which has to be set for it to compile ([`ParsedFile::cfg_spans`]).
+    pub cfg_names: Vec<String>,
     /// The value of `#[path = ".."]`, if any.
     pub path_attr: Option<String>,
     /// The values of `#[cfg_attr(.., path = "..")]`: its file in some configurations.
@@ -1130,6 +1132,11 @@ pub struct ParsedFile {
     /// `#[cfg(any(test, feature = "x", ..))]`: test code when every feature is in `[ast] test_features`
     /// ([`crate::Workspace::apply_test_features`] moves them into `test_spans`).
     pub feature_spans: Vec<(u32, u32, Vec<String>)>,
+    /// Line spans `(first, last, names)` of items, statements, fields, field values and match arms that
+    /// compile only when one of the plain cfgs `names` is set: `#[cfg(x)]`, `#[cfg(any(x, y))]` with
+    /// nothing but such alternatives, `#[cfg(all(x, ..))]`. `test` is a name like any other here, and
+    /// `not(..)`, a feature or any `key = "value"` gives none.
+    pub cfg_spans: Vec<(u32, u32, Vec<String>)>,
     /// Lines in the file.
     pub lines: u32,
     /// Lines outside test code: 0 for a test file, else `lines` minus the lines of `test_spans`.
@@ -2199,6 +2206,64 @@ fn cfg_test_features(attrs: &[verus_syn::Attribute]) -> Option<Vec<String>> {
     })
 }
 
+/// The plain cfgs one of which has to be set for what `attrs` stand on to compile (none known: `None`).
+fn cfg_names(attrs: &[verus_syn::Attribute]) -> Option<Vec<String>> {
+    fn needs(ts: &[TokenTree]) -> Option<Vec<String>> {
+        match ts {
+            [TokenTree::Ident(i)] => Some(vec![i.to_string()]),
+            [TokenTree::Ident(op), TokenTree::Group(g)] => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                let mut parts = inner
+                    .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+                    .filter(|p| !p.is_empty());
+                if op == "all" {
+                    parts.find_map(needs)
+                } else if op == "any" {
+                    let all: Option<Vec<Vec<String>>> = parts.map(needs).collect();
+                    all.map(|v| v.concat()).filter(|v| !v.is_empty())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    attrs.iter().find_map(|a| match &a.meta {
+        verus_syn::Meta::List(l) if a.path().is_ident("cfg") => {
+            needs(&l.tokens.clone().into_iter().collect::<Vec<_>>())
+        }
+        _ => None,
+    })
+}
+
+/// The attributes of an expression that stands as a statement (the parser puts them on its leftmost part).
+fn statement_attrs(e: &verus_syn::Expr) -> &[verus_syn::Attribute] {
+    use verus_syn::Expr;
+    match e {
+        Expr::Assign(x) => statement_attrs(&x.left),
+        Expr::Binary(x) => statement_attrs(&x.left),
+        Expr::Cast(x) => statement_attrs(&x.expr),
+        Expr::Block(x) => &x.attrs,
+        Expr::Call(x) => &x.attrs,
+        Expr::Field(x) => &x.attrs,
+        Expr::ForLoop(x) => &x.attrs,
+        Expr::If(x) => &x.attrs,
+        Expr::Index(x) => &x.attrs,
+        Expr::Loop(x) => &x.attrs,
+        Expr::Macro(x) => &x.attrs,
+        Expr::Match(x) => &x.attrs,
+        Expr::MethodCall(x) => &x.attrs,
+        Expr::Path(x) => &x.attrs,
+        Expr::Return(x) => &x.attrs,
+        Expr::Struct(x) => &x.attrs,
+        Expr::Try(x) => &x.attrs,
+        Expr::Unary(x) => &x.attrs,
+        Expr::Unsafe(x) => &x.attrs,
+        Expr::While(x) => &x.attrs,
+        _ => &[],
+    }
+}
+
 fn is_cfg_test(attrs: &[verus_syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("cfg")
@@ -3010,14 +3075,30 @@ impl Collector {
     /// Record a `#[cfg(test)]` item from its first attribute to `end` (its last token).
     fn test_item(&mut self, attrs: &[verus_syn::Attribute], end: impl FnOnce() -> Span) {
         let Some(first) = attrs.first() else { return };
+        let from = pos(first.pound_token.span).0;
         if is_cfg_test(attrs) {
-            self.out
-                .test_spans
-                .push((pos(first.pound_token.span).0, end_line(end())));
+            self.out.test_spans.push((from, end_line(end())));
         } else if let Some(features) = cfg_test_features(attrs) {
             self.out
                 .feature_spans
-                .push((pos(first.pound_token.span).0, end_line(end()), features));
+                .push((from, end_line(end()), features));
+        } else if let Some(names) = cfg_names(attrs) {
+            self.out.cfg_spans.push((from, end_line(end()), names));
+        }
+    }
+
+    /// Record `whole`, a part of an item with attributes `attrs`, when plain cfgs gate it.
+    fn cfg_part<T: quote::ToTokens>(&mut self, attrs: &[verus_syn::Attribute], whole: &T) {
+        if let (Some(first), Some(names)) = (attrs.first(), cfg_names(attrs)) {
+            let last = quote_tokens(whole).into_iter().last();
+            let end = last.map_or_else(Span::call_site, |t| match t {
+                TokenTree::Group(g) => g.span_close(),
+                t => t.span(),
+            });
+            let from = pos(first.pound_token.span).0;
+            self.out
+                .cfg_spans
+                .push((from, end_line(end).max(from), names));
         }
     }
 }
@@ -3278,6 +3359,7 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_arm(&mut self, a: &'ast verus_syn::Arm) {
+        self.cfg_part(&a.attrs, a);
         let mut rf = RestFinder(Vec::new());
         rf.visit_pat(&a.pat);
         let wildcard = matches!(a.pat, verus_syn::Pat::Wild(_));
@@ -3412,6 +3494,7 @@ impl<'ast> Visit<'ast> for Collector {
             external: i.content.is_none(),
             cfg_test: is_cfg_test(&i.attrs),
             cfg_features: cfg_test_features(&i.attrs).unwrap_or_default(),
+            cfg_names: cfg_names(&i.attrs).unwrap_or_default(),
             path_attr: path_attr(&i.attrs),
             cfg_paths,
             path_unclear: unclear || self.inline_unclear,
@@ -3724,6 +3807,27 @@ impl<'ast> Visit<'ast> for Collector {
             ));
         }
         visit::visit_expr_path(self, e);
+    }
+
+    fn visit_stmt(&mut self, s: &'ast verus_syn::Stmt) {
+        let attrs = match s {
+            verus_syn::Stmt::Local(l) => &l.attrs,
+            verus_syn::Stmt::Expr(e, _) => statement_attrs(e),
+            verus_syn::Stmt::Macro(m) => &m.attrs,
+            verus_syn::Stmt::Item(_) => &[][..],
+        };
+        self.cfg_part(attrs, s);
+        visit::visit_stmt(self, s);
+    }
+
+    fn visit_field(&mut self, f: &'ast verus_syn::Field) {
+        self.cfg_part(&f.attrs, f);
+        visit::visit_field(self, f);
+    }
+
+    fn visit_field_value(&mut self, f: &'ast verus_syn::FieldValue) {
+        self.cfg_part(&f.attrs, f);
+        visit::visit_field_value(self, f);
     }
 
     fn visit_expr_struct(&mut self, e: &'ast verus_syn::ExprStruct) {
@@ -4067,6 +4171,7 @@ impl ParsedFile {
         out.tokens = tokens;
         out.test_spans.sort_unstable();
         out.feature_spans.sort_unstable();
+        out.cfg_spans.sort_unstable();
         out.fns.sort_by_key(|f| f.line);
         out.mods.sort_by_key(|m| m.line);
         out.attrs.sort_by_key(|a| a.line);
