@@ -73,10 +73,14 @@ pub fn listed(ctx: &WorkspaceCtx<'_>, at: &str) -> Result<Vec<String>> {
 pub type Prose = Vec<(Comment, bool)>;
 
 /// The paragraphs of what `source` says to a reader: the whole of a Markdown page, else the comments; `None` for a file of
-/// another kind. In a page a line of a code block is a paragraph of its own, and `true` stands beside it.
+/// another kind. The code blocks in Rust's comments are examples, which rustdoc compiles, and are left out. In a page a line of a code block is a paragraph of its own, and `true` stands beside it.
 pub fn prose(path: &str, source: &str) -> Option<Prose> {
     if !is_page(path) {
-        let of = paragraphs(comment_lines(path, source)?);
+        let mut lines = comment_lines(path, source)?;
+        if has_examples(path) {
+            without_examples(&mut lines);
+        }
+        let of = paragraphs(lines);
         return Some(of.into_iter().map(|c| (c, false)).collect());
     }
     let (mut out, mut text) = (Vec::new(), Vec::new());
@@ -96,6 +100,26 @@ pub fn prose(path: &str, source: &str) -> Option<Prose> {
     }
     out.extend(paragraphs(text).into_iter().map(|c| (c, false)));
     Some(out)
+}
+
+/// Whether the code blocks in comments of the file are compiled, as rustdoc does it.
+fn has_examples(path: &str) -> bool {
+    path.rsplit('.').next().is_some_and(|x| x == "rs")
+}
+
+/// Empty the lines of the code blocks: the compiler reads those names. A block ends with its comment.
+fn without_examples(lines: &mut [CommentLine]) {
+    let (mut block, mut last) = (false, 0);
+    for l in lines {
+        block &= l.line <= last + 1;
+        last = l.line;
+        if l.text.starts_with("```") {
+            block = !block;
+            l.text.clear();
+        } else if block {
+            l.text.clear();
+        }
+    }
 }
 
 pub fn is_page(path: &str) -> bool {
@@ -471,6 +495,15 @@ mod tests {
         assert_eq!(got[2..], want[2..]);
         assert_eq!(got.len(), want.len());
         assert!(got[0].1 && got[0].0.ends_with("fn f()"));
+    }
+
+    #[test]
+    fn an_example_in_a_rust_comment_is_code() {
+        let src = "/// One\n/// ```\n/// struct Two;\n/// ```\n/// three\nfn f() {}\n// ```\n// four\nfn g() {}\n// five\n";
+        let got = prose("a.rs", src).unwrap();
+        let got: Vec<&str> = got.iter().map(|(c, _)| c.text.as_str()).collect();
+        assert_eq!(got, ["One", "three", "five"]);
+        assert_eq!(prose("a.py", "# ```\n# one\n").unwrap().len(), 1);
     }
 
     #[test]

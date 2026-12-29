@@ -5,7 +5,7 @@
 //! names there. It keeps no list of old names, so a rename adds nothing to it.
 //!
 //! Every file of the workspace directory that `files` matches and `skip` does not is read, in a crate or not: the comments of
-//! a source file ([`crate::comments`]), the whole of a Markdown page. `beside` adds directories beside the workspace, whose
+//! a source file ([`crate::comments`]) but for the examples that rustdoc compiles, the whole of a Markdown page. `beside` adds directories beside the workspace, whose
 //! files are written `../dir/file` in globs and findings. `vendored` names the manifests that list other people's files,
 //! which are not judged but whose code counts.
 //!
