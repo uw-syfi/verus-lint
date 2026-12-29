@@ -27,7 +27,7 @@
 //! and `<$t>::assume_new` match `Tracked::assume_new`; `$crate` is not a metavariable), so a
 //! macro that builds a call to a forbidden name from its argument is itself a match.
 //!
-//! `$` and a word in capitals in a pattern is a placeholder ([`Placeholder`]): `$NONZERO` stands for
+//! `$` and a word in capitals in a pattern is a placeholder: `$NONZERO` stands for
 //! one whole-number literal other than 0, `$CONST` for one name in capitals, with the path before
 //! it. So `gpus == $NONZERO` finds `gpus == 4` and passes `gpus == 0` and `gpus == n`. Any other
 //! word in capitals after a `$` is an error; `$x` is a `$` and an identifier, as in a macro.
