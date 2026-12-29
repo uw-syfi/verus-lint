@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.110
+
+- New rule `same_field_values`: a field of a struct of `types` that all of its literals write alike, but `others` of them, is no choice of the one who
+  fills the table, and the shared code can hold the value once. A field that a literal leaves to its base is not counted. A value with a name that only
+  its file explains, such as a function or a constant, equals no other.
+
 ## 0.8.109
 
 - Token patterns take two placeholders: `$NONZERO`, one whole-number literal other than 0 (`4`, `4usize`, `0x10`), and `$CONST`, one name in capitals
