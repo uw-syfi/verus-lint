@@ -344,8 +344,44 @@ fn parts<'a>(f: &'a ParsedFile, func: &FnInfo) -> [&'a [Tok]; 3] {
     [signature, contract, body]
 }
 
-/// One thing shown: the line of the list, and where the item stands.
+/// The lines of the list that the crate needs, and where each item stands.
 type Shown<'a> = BTreeMap<String, (&'a ParsedFile, u32, u32)>;
+
+/// What of a crate its users see: the names that the root hands on, and the modules whose public items they reach.
+struct Reach<'a> {
+    handed: BTreeSet<&'a str>,
+    modules: BTreeSet<&'a str>,
+}
+
+/// One file with what its names mean, and which of its items users see.
+struct Page<'a, 'c> {
+    file: &'a ParsedFile,
+    names: &'c Names,
+    reach: &'c Reach<'a>,
+    /// Every public item of the file is seen.
+    all: bool,
+}
+
+impl Page<'_, '_> {
+    /// Whether users see the public item `name` of `line`.
+    fn sees(&self, name: &str, line: u32) -> bool {
+        (self.all || self.reach.handed.contains(word(name))) && !self.file.is_test_line(line)
+    }
+}
+
+/// Add a line for each name in `said`.
+fn add<'a>(
+    out: &mut Shown<'a>,
+    f: &'a ParsedFile,
+    item: (&str, &str),
+    said: BTreeSet<String>,
+    at: (u32, u32),
+) {
+    for name in said {
+        out.entry(format!("{} {} {name}", item.0, item.1))
+            .or_insert((f, at.0, at.1));
+    }
+}
 
 impl Rule {
     /// Everything that the crate shows of the others.
@@ -354,140 +390,164 @@ impl Rule {
         let Some(root) = c.files.get("lib.rs") else {
             return out;
         };
-        let mut modules: BTreeSet<&str> = BTreeSet::from(["lib"]);
-        modules.extend(
-            root.surface
-                .iter()
-                .filter(|i| i.public && i.keyword == "mod")
-                .map(|i| word(&i.name)),
-        );
-        let mut handed: BTreeSet<&str> = BTreeSet::new();
+        let reach = self.root(root, &mut out);
+        for (at, f) in &c.files {
+            let page = Page {
+                file: f,
+                names: &c.names[at],
+                reach: &reach,
+                all: reach.modules.contains(top(at)),
+            };
+            self.functions(&page, &mut out);
+            self.types(&page, &mut out);
+            self.others(&page, &mut out);
+            self.associated(&page, &mut out);
+        }
+        out
+    }
+
+    /// What the crate root hands on.
+    fn root<'a>(&self, root: &'a ParsedFile, out: &mut Shown<'a>) -> Reach<'a> {
+        let open = root
+            .surface
+            .iter()
+            .filter(|i| i.public && i.keyword == "mod");
+        let mut reach = Reach {
+            handed: BTreeSet::new(),
+            modules: open.map(|i| word(&i.name)).chain(["lib"]).collect(),
+        };
         for (path, here, _) in imports(root).filter(|(_, _, public)| *public) {
+            let last = path[path.len() - 1];
             if self.other(&path) {
                 let u = root
                     .use_paths
                     .iter()
-                    .find(|u| u.public && u.path.ends_with(path[path.len() - 1]));
-                let (line, col) = u.map_or((1, 1), |u| (u.line, u.col));
-                out.insert(
-                    format!("reexport {here} {}", path[path.len() - 1]),
-                    (root, line, col),
+                    .find(|u| u.public && u.path.split("::").map(word).eq(path.iter().copied()));
+                let at = u.map_or((1, 1), |u| (u.line, u.col));
+                add(
+                    out,
+                    root,
+                    ("reexport", here),
+                    BTreeSet::from([last.to_string()]),
+                    at,
                 );
-            }
-            if here == "*" {
+            } else if here == "*" {
                 let own = path
                     .iter()
                     .find(|s| !["crate", "self", "super"].contains(s));
-                modules.extend(own);
+                reach.modules.extend(own);
             }
-            handed.insert(here);
+            reach.handed.insert(here);
         }
-        for (at, f) in &c.files {
-            let (names, all) = (&c.names[at], modules.contains(top(at)));
-            let seen = |name: &str| all || handed.contains(word(name));
-            let mut add = |place: &str, item: &str, said: BTreeSet<String>, line: u32, col: u32| {
-                for name in said {
-                    out.entry(format!("{place} {item} {name}"))
-                        .or_insert((f, line, col));
-                }
-            };
-            for func in &f.fns {
-                let of = func.impl_self.as_deref();
-                if !func.declared_pub
-                    || func.in_trait
-                    || f.is_test_line(func.line)
-                    || !seen(of.unwrap_or(&func.name))
-                {
-                    continue;
-                }
-                let item = of.map_or_else(|| func.name.clone(), |o| format!("{o}::{}", func.name));
-                let [signature, contract, body] = parts(f, func);
-                add(
-                    "signature",
-                    &item,
-                    self.said(signature, names),
-                    func.line,
-                    func.col,
-                );
-                add(
-                    "contract",
-                    &item,
-                    self.said(contract, names),
-                    func.line,
-                    func.col,
-                );
-                if func.open {
-                    add("body", &item, self.said(body, names), func.line, func.col);
-                }
+        reach
+    }
+
+    fn functions<'a>(&self, page: &Page<'a, '_>, out: &mut Shown<'a>) {
+        let (f, names) = (page.file, page.names);
+        for func in f.fns.iter().filter(|x| x.declared_pub && !x.in_trait) {
+            let of = func.impl_self.as_deref();
+            if !page.sees(of.unwrap_or(&func.name), func.line) {
+                continue;
             }
-            for t in f
-                .types
-                .iter()
-                .filter(|t| t.public && !f.is_test_line(t.line) && seen(&t.name))
-            {
-                let whole = statement(f, (t.line, t.col));
-                let (head, rest) = match t.kind {
-                    TypeKind::Alias => (whole, &[][..]),
-                    TypeKind::Struct | TypeKind::Enum => {
-                        cut(whole, |x| x.text == "{" || x.text == "(")
-                    }
-                };
-                add("signature", &t.name, self.said(head, names), t.line, t.col);
-                for field in t.fields.iter().filter(|x| x.public) {
+            let item = of.map_or_else(|| func.name.clone(), |o| format!("{o}::{}", func.name));
+            let [signature, contract, body] = parts(f, func);
+            let at = (func.line, func.col);
+            add(
+                out,
+                f,
+                ("signature", &item),
+                self.said(signature, names),
+                at,
+            );
+            add(out, f, ("contract", &item), self.said(contract, names), at);
+            if func.open {
+                add(out, f, ("body", &item), self.said(body, names), at);
+            }
+        }
+    }
+
+    fn types<'a>(&self, page: &Page<'a, '_>, out: &mut Shown<'a>) {
+        let (f, names) = (page.file, page.names);
+        for t in f
+            .types
+            .iter()
+            .filter(|t| t.public && page.sees(&t.name, t.line))
+        {
+            let at = (t.line, t.col);
+            let whole = statement(f, at);
+            let (head, rest) = match t.kind {
+                TypeKind::Alias => (whole, &[][..]),
+                TypeKind::Struct | TypeKind::Enum => cut(whole, |x| x.text == "{" || x.text == "("),
+            };
+            add(out, f, ("signature", &t.name), self.said(head, names), at);
+            for field in t.fields.iter().filter(|x| x.public) {
+                add(
+                    out,
+                    f,
+                    ("signature", &t.name),
+                    self.in_type(&field.tree, names),
+                    at,
+                );
+            }
+            if t.kind == TypeKind::Enum {
+                add(out, f, ("body", &t.name), self.said(rest, names), at);
+            }
+        }
+    }
+
+    /// Constants, statics and traits.
+    fn others<'a>(&self, page: &Page<'a, '_>, out: &mut Shown<'a>) {
+        let (f, names) = (page.file, page.names);
+        for i in f
+            .items
+            .iter()
+            .filter(|i| i.public && page.sees(&i.name, i.line))
+        {
+            let at = (i.line, i.col);
+            match i.kind {
+                ItemKind::Const | ItemKind::Static => {
                     add(
-                        "signature",
-                        &t.name,
-                        self.in_type(&field.tree, names),
-                        t.line,
-                        t.col,
+                        out,
+                        f,
+                        ("signature", &i.name),
+                        self.said(statement(f, at), names),
+                        at,
                     );
                 }
-                if t.kind == TypeKind::Enum {
-                    add("body", &t.name, self.said(rest, names), t.line, t.col);
+                ItemKind::Trait => {
+                    let (head, body) = cut(statement(f, at), |x| x.text == "{");
+                    add(out, f, ("signature", &i.name), self.said(head, names), at);
+                    add(out, f, ("body", &i.name), self.said(body, names), at);
                 }
-            }
-            for i in f
-                .items
-                .iter()
-                .filter(|i| i.public && !f.is_test_line(i.line) && seen(&i.name))
-            {
-                let whole = statement(f, (i.line, i.col));
-                match i.kind {
-                    ItemKind::Const | ItemKind::Static => {
-                        add("signature", &i.name, self.said(whole, names), i.line, i.col);
-                    }
-                    ItemKind::Trait => {
-                        let (head, body) = cut(whole, |x| x.text == "{");
-                        add("signature", &i.name, self.said(head, names), i.line, i.col);
-                        add("body", &i.name, self.said(body, names), i.line, i.col);
-                    }
-                    _ => {}
-                }
-            }
-            for im in f.trait_impls.iter().filter(|i| !f.is_test_line(i.line)) {
-                let Some(of) = im.self_type.as_deref().filter(|n| seen(n)) else {
-                    continue;
-                };
-                let body = cut(statement(f, (im.line, im.col)), |x| x.text == "{").1;
-                let mut rest = body.get(1..).unwrap_or(&[]);
-                while !rest.is_empty() {
-                    let (before, from) = cut(rest, |x| x.is_ident("type"));
-                    // The brace that closes the impl ends the group count: nothing stands behind it.
-                    let (given, after) = cut(from, |x| x.is_punct(";"));
-                    if let Some(name) = given.get(1).filter(|_| before.len() < rest.len()) {
-                        add(
-                            "associated",
-                            &format!("{of}::{}", name.text),
-                            self.said(&given[1..], names),
-                            name.line,
-                            name.col,
-                        );
-                    }
-                    rest = after;
-                }
+                _ => {}
             }
         }
-        out
+    }
+
+    /// The types that a trait impl of a type which users see gives.
+    fn associated<'a>(&self, page: &Page<'a, '_>, out: &mut Shown<'a>) {
+        let f = page.file;
+        for im in &f.trait_impls {
+            let Some(of) = im.self_type.as_deref().filter(|n| page.sees(n, im.line)) else {
+                continue;
+            };
+            let body = cut(statement(f, (im.line, im.col)), |x| x.text == "{").1;
+            let mut rest = body.get(1..).unwrap_or(&[]);
+            while !rest.is_empty() {
+                let (given, after) = cut(cut(rest, |x| x.is_ident("type")).1, |x| x.is_punct(";"));
+                if let Some(name) = given.get(1) {
+                    let said = self.said(&given[1..], page.names);
+                    add(
+                        out,
+                        f,
+                        ("associated", &format!("{of}::{}", name.text)),
+                        said,
+                        (name.line, name.col),
+                    );
+                }
+                rest = after;
+            }
+        }
     }
 }
 
