@@ -232,13 +232,12 @@ impl AstRule for Rule {
         if read.is_empty() {
             out.push(Diagnostic::workspace("`files` names no file to read"));
         }
-        out.par_extend(
-            read.into_par_iter()
-                .flat_map_iter(|p| match ctx.ws.source(p) {
-                    Some(text) => self.check(p, &text),
-                    None => vec![Diagnostic::at(p, 0, 0, "cannot read it")],
-                }),
-        );
+        out.par_extend(read.into_par_iter().flat_map_iter(|p| {
+            ctx.ws.source(p).map_or_else(
+                || vec![Diagnostic::at(p, 0, 0, "cannot read it")],
+                |text| self.check(p, &text),
+            )
+        }));
     }
 }
 
@@ -346,7 +345,7 @@ help = "name the page"
 
     #[test]
     fn counts_hold_a_file_of_any_language() {
-        let cfg = format!("{}\n[counts]\n\"a.py\" = 1\n", CFG);
+        let cfg = format!("{CFG}\n[counts]\n\"a.py\" = 1\n");
         let run = |t: &str| {
             check_snippet("comment_text", &cfg, &[("a.py", t)])
                 .unwrap()

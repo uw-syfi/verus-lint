@@ -105,7 +105,7 @@ impl<'a> Reader<'a> {
         let n = self
             .rest()
             .find(end)
-            .map_or(self.rest().len(), |i| i + end.len());
+            .map_or_else(|| self.rest().len(), |i| i + end.len());
         self.skip(n);
     }
 
