@@ -8,6 +8,7 @@ use crate::pattern::Aliases;
 use anyhow::{Context, Result};
 use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -651,6 +652,48 @@ impl Workspace {
             return None;
         }
         std::fs::read_to_string(self.root.join(rel)).ok()
+    }
+
+    /// Every file of the workspace directory, in a crate or not, workspace-relative and sorted. The directories that the
+    /// search for source files does not enter are left out here too, and so are symbolic links.
+    #[must_use]
+    pub fn all_files(&self) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, skip: &[String], out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let Ok(kind) = e.file_type() else { continue };
+                if kind.is_file() {
+                    out.push(rel(root, &e.path()));
+                } else if kind.is_dir() && !not_walked(&e.file_name().to_string_lossy(), skip) {
+                    walk(root, &e.path(), skip, out);
+                }
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        if self.root.as_os_str().is_empty() {
+            out.extend(self.virtual_files.keys().cloned());
+            out.extend(self.files.iter().map(|f| f.path.clone()));
+        } else {
+            walk(&self.root, &self.root, &self.skip_dirs, &mut out);
+        }
+        out.sort();
+        out
+    }
+
+    /// The text of the file at workspace-relative `path`: a source file as it was read, any other from
+    /// memory or the disk. Bytes that are no UTF-8 are replaced.
+    #[must_use]
+    pub fn source(&self, path: &str) -> Option<Cow<'_, str>> {
+        if let Ok(i) = self.files.binary_search_by(|f| f.path.as_str().cmp(path)) {
+            return Some(Cow::Borrowed(&self.files[i].source));
+        }
+        if let Some(t) = self.virtual_files.get(path) {
+            return Some(Cow::Borrowed(t));
+        }
+        if self.root.as_os_str().is_empty() {
+            return None;
+        }
+        let bytes = std::fs::read(self.root.join(path)).ok()?;
+        Some(Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     /// Every workspace-relative file under directory `dir` (at any depth) with extension `ext`, in-memory files first,

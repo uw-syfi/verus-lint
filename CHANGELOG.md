@@ -7,6 +7,13 @@
   of both takes its own `help`.
 - `forbid_type_pattern`: `repeats = N` finds a tuple with at least `N` members that match one pattern, at any depth.
 
+## 0.8.107
+
+- New rule `comment_text`: comments hold no text of the forms in `forbid`, each a regex with what it lets pass (`allow`) and what to write
+  instead (`help`). It reads every file of the workspace directory that `files` names, in a crate or not, by the comment syntax of its
+  language: Rust, C, C++ and kernel sources, Python with docstrings, TOML, shell and YAML. A form broken over two lines is found. Files that a
+  manifest named `vendored` lists are other people's and are not read.
+
 ## 0.8.106
 
 - New rule `shown_names`: what the public items of one crate show of the crates in `crates` is the list `shown`, each line

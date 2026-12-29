@@ -13,6 +13,7 @@
 
 pub mod cache;
 pub mod cli;
+pub mod comments;
 pub mod config;
 pub mod diag;
 pub mod ledger;
