@@ -6,6 +6,8 @@
 //! with `#` is a comment even in a here-document; a Python string that stands alone as a statement is a comment, for that is
 //! what a docstring is.
 
+use std::ops::Range;
+
 /// A line of comment text without its marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommentLine {
@@ -13,6 +15,17 @@ pub struct CommentLine {
     pub line: u32,
     /// What the comment says there, trimmed.
     pub text: String,
+}
+
+/// A source file taken apart: its comments, and the byte ranges of what is not code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parts {
+    /// The comment lines, top to bottom.
+    pub comments: Vec<CommentLine>,
+    /// Where the comments stand in the text.
+    pub comment_spans: Vec<Range<usize>>,
+    /// Where the strings stand, without their quotes. In shell and YAML a string is not told from code.
+    pub strings: Vec<Range<usize>>,
 }
 
 /// How a language writes comments.
@@ -47,11 +60,17 @@ fn syntax(path: &str) -> Option<Syntax> {
 /// The comment lines of `source`, top to bottom, by the extension of `path`; `None` for a file of another kind.
 #[must_use]
 pub fn comment_lines(path: &str, source: &str) -> Option<Vec<CommentLine>> {
+    Some(parts(path, source)?.comments)
+}
+
+/// The comments and the strings of `source`, by the extension of `path`; `None` for a file of another kind.
+#[must_use]
+pub fn parts(path: &str, source: &str) -> Option<Parts> {
     let mut r = Reader {
         src: source,
         at: 0,
         line: 1,
-        out: Vec::new(),
+        out: Parts::default(),
     };
     match syntax(path)? {
         Syntax::Rust => r.slashes(true),
@@ -68,7 +87,7 @@ struct Reader<'a> {
     /// Byte offset, always at a character's start.
     at: usize,
     line: u32,
-    out: Vec<CommentLine>,
+    out: Parts,
 }
 
 const fn in_word(b: u8) -> bool {
@@ -102,16 +121,23 @@ impl<'a> Reader<'a> {
 
     /// Go past the next `end`, or to the file's end.
     fn skip_past(&mut self, end: &str) {
-        let n = self
-            .rest()
-            .find(end)
-            .map_or_else(|| self.rest().len(), |i| i + end.len());
-        self.skip(n);
+        let n = self.rest().find(end).unwrap_or_else(|| self.rest().len());
+        self.out.strings.push(self.at..self.at + n);
+        self.skip(n + end.len());
     }
 
     /// Go past a string that began before `at` and ends at `end`; `escapes`: a backslash hides the next character;
     /// `lines`: it may hold a line end.
     fn skip_string(&mut self, end: &str, escapes: bool, lines: bool) {
+        let from = self.at;
+        self.find_end(end, escapes, lines);
+        let closed = self.src[from..self.at].ends_with(end);
+        let to = self.at - if closed { end.len() } else { 0 };
+        self.out.strings.push(from..to);
+    }
+
+    /// Go past the `end` of a string or character, as [`Self::skip_string`] says.
+    fn find_end(&mut self, end: &str, escapes: bool, lines: bool) {
         while let Some(b) = self.byte() {
             if self.rest().starts_with(end) {
                 self.skip(end.len());
@@ -132,11 +158,12 @@ impl<'a> Reader<'a> {
         let start = self.at;
         for (i, text) in (0..).zip(self.src[start..start + n].split('\n')) {
             let text = text.trim_start().trim_start_matches(marks).trim();
-            self.out.push(CommentLine {
+            self.out.comments.push(CommentLine {
                 line: self.line + i,
                 text: text.to_string(),
             });
         }
+        self.out.comment_spans.push(start..start + n);
         self.skip(n);
     }
 
@@ -165,7 +192,7 @@ impl<'a> Reader<'a> {
                 match next.next() {
                     Some('\\') => {
                         self.skip(3);
-                        self.skip_string("'", false, false);
+                        self.find_end("'", false, false);
                     }
                     Some(c) if next.next() == Some('\'') => self.skip(c.len_utf8() + 2),
                     _ => self.skip(1),
@@ -197,6 +224,7 @@ impl<'a> Reader<'a> {
                     if python && starts && open == 0 {
                         let end = self.at.saturating_sub(quote.len()).max(from.0);
                         (self.at, self.line) = from;
+                        self.out.strings.pop();
                         self.take(end - from.0, &[]);
                         self.skip(quote.len());
                     }
@@ -224,7 +252,10 @@ impl<'a> Reader<'a> {
     }
 
     fn shell(&mut self) {
-        for (line, text) in (1..).zip(self.src.lines()) {
+        let mut next = 0;
+        for (line, text) in (1..).zip(self.src.split('\n')) {
+            let start = next;
+            next += text.len() + 1;
             let at = if text.trim_start().starts_with('#') {
                 text.find('#')
                     .filter(|_| !(line == 1 && text.starts_with("#!")))
@@ -234,7 +265,8 @@ impl<'a> Reader<'a> {
                 marks.into_iter().find(|&i| !open(&text[..i]))
             };
             if let Some(i) = at {
-                self.out.push(CommentLine {
+                self.out.comment_spans.push(start + i..start + text.len());
+                self.out.comments.push(CommentLine {
                     line,
                     text: text[i..].trim_start_matches('#').trim().to_string(),
                 });
@@ -287,7 +319,40 @@ fn raw_string(rest: &str, before: Option<u8>, is_rust: bool) -> Option<(usize, S
 
 #[cfg(test)]
 mod tests {
-    use super::comment_lines;
+    use super::{comment_lines, parts};
+
+    /// The comments and the strings of `src`, each list as one text.
+    fn no_code(path: &str, src: &str) -> (String, String) {
+        let got = parts(path, src).unwrap();
+        let cut = |v: &[std::ops::Range<usize>]| {
+            let all: Vec<&str> = v.iter().map(|r| &src[r.clone()]).collect();
+            all.join("|")
+        };
+        (cut(&got.comment_spans), cut(&got.strings))
+    }
+
+    #[test]
+    fn what_is_no_code_has_its_place() {
+        for (path, src, comments, strings) in [
+            (
+                "a.rs",
+                "f(\"a\\\"b\", r#\"c\"#, '\\n'); // d\n/* e */ g(\"\")",
+                "// d|/* e */",
+                "a\\\"b|c|",
+            ),
+            (
+                "a.py",
+                "\"\"\"doc\"\"\"\nx = 'a'  # b\ny = '''c\nd'''\n",
+                "doc|# b",
+                "a|c\nd",
+            ),
+            ("a.sh", "#!/bin/sh\nx=1 # é\n  # b", "# é|# b", ""),
+            ("a.py", "x = 'open", "", "open"),
+        ] {
+            let want = (comments.to_string(), strings.to_string());
+            assert_eq!(no_code(path, src), want, "{path}");
+        }
+    }
 
     fn read(path: &str, src: &str) -> Vec<(u32, String)> {
         let lines = comment_lines(path, src).unwrap();

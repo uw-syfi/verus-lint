@@ -679,6 +679,39 @@ impl Workspace {
         out
     }
 
+    /// Every file below `dir`, a directory beside the workspace (`../docs`), written from the workspace (`../docs/a.md`); none
+    /// when it is not there. What [`Workspace::all_files`] leaves out is left out here.
+    #[must_use]
+    pub fn files_beside(&self, dir: &str) -> Vec<String> {
+        fn walk(at: &Path, shown: &str, skip: &[String], out: &mut Vec<String>) {
+            for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let shown = format!("{shown}/{name}");
+                let Ok(kind) = e.file_type() else { continue };
+                if kind.is_file() {
+                    out.push(shown);
+                } else if kind.is_dir() && !not_walked(&name, skip) {
+                    walk(&e.path(), &shown, skip, out);
+                }
+            }
+        }
+        let dir = dir.trim_end_matches('/');
+        let mut out = Vec::new();
+        if self.root.as_os_str().is_empty() {
+            let below = format!("{dir}/");
+            out.extend(
+                self.virtual_files
+                    .keys()
+                    .filter(|p| p.starts_with(&below))
+                    .cloned(),
+            );
+        } else {
+            walk(&self.root.join(dir), dir, &self.skip_dirs, &mut out);
+        }
+        out.sort();
+        out
+    }
+
     /// The text of the file at workspace-relative `path`: a source file as it was read, any other from
     /// memory or the disk. Bytes that are no UTF-8 are replaced.
     #[must_use]

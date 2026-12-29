@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.111
+
+- New rule `names_in_text`: a name that a comment or a Markdown page writes is a name that the code has. A rename leaves the old name in texts, and the
+  compiler does not read those. The rule takes the forms of names that it judges (`names`) and asks the code, in every language that `comment_text`
+  reads, so it needs no list of old names. `beside` reads directories beside the workspace, such as `../ci`.
+- New rule `package_names_in_text`: a package that a script, a page, a comment or a string names, by `<prefix>_x::Item`, by `-p <prefix>-x` or in
+  backticks, is a package of the workspace, and the item is one that it has.
+
 ## 0.8.110
 
 - New rule `same_field_values`: a field of a struct of `types` that all of its literals write alike, but `others` of them, is no choice of the one who
