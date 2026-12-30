@@ -10,9 +10,11 @@
 //!   row: a backticked span of one of those columns names it, so a tag alone
 //!   cannot trust a new function; the row's reviewed text must name it. A type specification
 //!   (`#[verifier::external_type_specification] struct ExT(T);`) is also listed by `T`. With
-//!   `unique_in` (a column naming files, `"File"`), the item must be listed in exactly one row:
-//!   no other row whose `unique_in` cell names the match's file may list it too, so each trusted
-//!   item rests on one premise.
+//!   `unique_in` (a column naming files, `"File"`), a row lists only items of the files that this
+//!   cell of it names, and each item is listed in exactly one row, so each trusted item rests on
+//!   one premise: the cited row's cell names the match's file, and no other row lists the item
+//!   that names the file too, or that names files of this instance and none that has an item of
+//!   that name.
 //! * `loc`: caps on the lines of all included files together (non-test and total). By default
 //!   every line counts. With `count = "code"`, a line counts only if it holds something besides
 //!   whitespace and comments (`//`, `///`, `//!` and `/* */`, nested or not), so documenting
@@ -101,8 +103,8 @@ struct TagCfg {
     /// belongs to must be listed in one of them.
     #[serde(default)]
     items: Vec<String>,
-    /// A column whose backticked spans name files (`"File"`). When set (with `items`), no row but
-    /// the cited one whose cell in this column names the match's file may list its item.
+    /// A column whose backticked spans name files (`"File"`). When set (with `items`), a row lists
+    /// only items of the files it names there, and one row alone lists an item (module docs).
     #[serde(default)]
     unique_in: Option<String>,
 }
@@ -456,6 +458,18 @@ fn unsafe_impl_trait(toks: &[Tok], i: usize) -> Option<String> {
 }
 
 impl Rule {
+    /// Whether the file at `path` has a tagged construct whose item is `is` (its name, its owners and
+    /// the type it specifies); `None` when this instance does not judge the file.
+    fn holds(&self, ctx: &WorkspaceCtx<'_>, path: &str, is: &TrustedItem) -> Option<bool> {
+        let g = ctx.files().find(|g| g.path == path)?;
+        let aliases = ctx.ws.aliases(g);
+        Some(self.tagged.iter().any(|pat| {
+            pat.find_in(g, aliases)
+                .into_iter()
+                .any(|i| trusted_item(g, &g.tokens[i]).is_some_and(|it| it.same_name(is)))
+        }))
+    }
+
     /// `unsafe` at token `i` of `f` is an accepted `unsafe trait` declaration or an accepted
     /// `unsafe impl` of one (module docs).
     fn accepted_unsafe(&self, f: &ParsedFile, i: usize, ctx: &WorkspaceCtx<'_>) -> bool {
@@ -570,7 +584,10 @@ impl AstRule for Rule {
                     Some(n) => {
                         if !cfg.items.is_empty()
                             && let Some(l) = ctx.ledger(&cfg.ledger)
-                            && let Some(d) = unlisted(f, t, &pat.text, &n, &l, cfg)
+                            && let Some(d) =
+                                unlisted(f, t, &pat.text, &n, &l, cfg, &|path, is| {
+                                    self.holds(ctx, path, is)
+                                })
                         {
                             out.push(d);
                         }
@@ -853,7 +870,112 @@ fn row_cells<'a>(l: &'a Ledger, row: &str, columns: &[String]) -> Option<Vec<&'a
     any.then_some(out)
 }
 
-/// The finding for a match at `t`, tagged with row `row`, whose item that row does not list.
+/// The item that a trusted construct belongs to.
+struct TrustedItem {
+    name: String,
+    /// The impl's type and trait, for a method.
+    owners: Vec<String>,
+    /// The type that a type specification is about.
+    specified: Option<String>,
+}
+
+impl TrustedItem {
+    /// Whether a ledger cell that lists the one lists the other.
+    fn same_name(&self, o: &Self) -> bool {
+        (self.name == o.name && self.owners == o.owners)
+            || (self.specified.is_some() && self.specified == o.specified)
+    }
+}
+
+/// The item that the construct at `t` belongs to.
+fn trusted_item(f: &ParsedFile, t: &Tok) -> Option<TrustedItem> {
+    let (name, self_ty, trait_) = owner(f, t)?;
+    let owners: Vec<String> = [self_ty, trait_].into_iter().flatten().collect();
+    let specified = owners.is_empty().then(|| specified(f, t, &name)).flatten();
+    Some(TrustedItem {
+        name,
+        owners,
+        specified,
+    })
+}
+
+/// The finding for an item that its cited row lists (`item`, found in a cell by `lists`), where the row
+/// does not name the item's file, or where another row lists it that may not (`unique_in`, module docs).
+/// `holds` says whether a file has such an item.
+#[allow(clippy::too_many_arguments, reason = "the parts of one finding")]
+fn not_its_own(
+    f: &ParsedFile,
+    t: &Tok,
+    what: &str,
+    row: &str,
+    l: &Ledger,
+    cfg: &TagCfg,
+    item: &str,
+    lists: &dyn Fn(&str) -> bool,
+    holds: &dyn Fn(&str) -> Option<bool>,
+) -> Option<Diagnostic> {
+    let col = cfg.unique_in.as_deref()?;
+    let (cited, others): (Vec<_>, Vec<_>) = l
+        .rows_with(&[col])
+        .into_iter()
+        .filter(|r| cfg.items.iter().any(|c| lists(r.cell(c))))
+        .partition(|r| {
+            let name = if l.dir {
+                r.file.row.clone()
+            } else {
+                r.cells
+                    .first()
+                    .and_then(|c| backticked(c).into_iter().next())
+            };
+            name.as_deref() == Some(row)
+        });
+    let files = |cell: &str| -> Vec<String> {
+        backticked(cell)
+            .iter()
+            .map(|p| span_path(p).to_string())
+            .collect()
+    };
+    if !cited.is_empty() && !cited.iter().any(|r| files(r.cell(col)).contains(&f.path)) {
+        return Some(
+            Diagnostic::at(
+                &f.path,
+                t.line,
+                t.col,
+                format!("`{what}` of `{item}` tagged with row `{row}`, which lists `{item}` but does not name {} in its `{col}` column", f.path),
+            )
+            .help("a row lists only items of the files it names: name the file there (a reviewed trust change) or fix the tag"),
+        );
+    }
+    // Another row may list an item of this name that stands in a file of its own.
+    let others: Vec<String> = others
+        .into_iter()
+        .filter(|r| {
+            let named = files(r.cell(col));
+            let found: Vec<bool> = named.iter().filter_map(|p| holds(p)).collect();
+            named.contains(&f.path) || (!found.is_empty() && !found.contains(&true))
+        })
+        .map(|r| r.at())
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(
+        Diagnostic::at(
+            &f.path,
+            t.line,
+            t.col,
+            format!(
+                "`{what}` of `{item}` tagged with row `{row}`, but {} also list(s) `{item}` for {}",
+                others.join(", "),
+                f.path
+            ),
+        )
+        .help("each trusted item rests on one row: drop it from all rows but one (a reviewed trust change)"),
+    )
+}
+
+/// The finding for a match at `t`, tagged with row `row`, whose item that row does not list, or
+/// that another row lists too. `holds` says whether a file has such an item (`Rule::holds`).
 fn unlisted(
     f: &ParsedFile,
     t: &Tok,
@@ -861,6 +983,7 @@ fn unlisted(
     row: &str,
     l: &Ledger,
     cfg: &TagCfg,
+    holds: &dyn Fn(&str, &TrustedItem) -> Option<bool>,
 ) -> Option<Diagnostic> {
     let cols = cfg
         .items
@@ -873,7 +996,7 @@ fn unlisted(
     } else {
         cfg.ledger.clone()
     };
-    let Some((name, self_ty, trait_)) = owner(f, t) else {
+    let Some(is) = trusted_item(f, t) else {
         return Some(
             Diagnostic::at(
                 &f.path,
@@ -884,10 +1007,8 @@ fn unlisted(
             .help("move it into a function the row lists"),
         );
     };
-    let owners: Vec<&str> = [self_ty.as_deref(), trait_.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let name = &is.name;
+    let owners: Vec<&str> = is.owners.iter().map(String::as_str).collect();
     let item = owners
         .first()
         .map_or_else(|| name.clone(), |o| format!("{o}::{name}"));
@@ -902,47 +1023,15 @@ fn unlisted(
             .help("cite a row that lists the items it trusts, or add the column (a reviewed trust change)"),
         );
     };
-    let alt = owners.is_empty().then(|| specified(f, t, &name)).flatten();
     let lists = |c: &str| {
-        listed(c, &name, &owners) || alt.as_deref().is_some_and(|a| listed(c, a, &owners))
+        listed(c, name, &owners)
+            || is
+                .specified
+                .as_deref()
+                .is_some_and(|a| listed(c, a, &owners))
     };
     if cells.iter().any(|c| lists(c)) {
-        let col = cfg.unique_in.as_deref()?;
-        let others: Vec<String> = l
-            .rows_with(&[col])
-            .into_iter()
-            .filter(|r| {
-                let name = if l.dir {
-                    r.file.row.clone()
-                } else {
-                    r.cells
-                        .first()
-                        .and_then(|c| backticked(c).into_iter().next())
-                };
-                name.as_deref() != Some(row)
-                    && backticked(r.cell(col))
-                        .iter()
-                        .any(|p| span_path(p) == f.path)
-                    && cfg.items.iter().any(|c| lists(r.cell(c)))
-            })
-            .map(|r| r.at())
-            .collect();
-        if others.is_empty() {
-            return None;
-        }
-        return Some(
-            Diagnostic::at(
-                &f.path,
-                t.line,
-                t.col,
-                format!(
-                    "`{what}` of `{item}` tagged with row `{row}`, but {} also list(s) `{item}` for {}",
-                    others.join(", "),
-                    f.path
-                ),
-            )
-            .help("each trusted item rests on one row: drop it from all rows but one (a reviewed trust change)"),
-        );
+        return not_its_own(f, t, what, row, l, cfg, &item, &lists, &|p| holds(p, &is));
     }
     let spell = owners
         .iter()
@@ -1590,6 +1679,40 @@ mod tests {
         )
         .unwrap();
         assert!(d.is_empty(), "{d:#?}");
+        // Planted negative control: row `free` names another file of the instance, which has no `mint`.
+        let far = both.replace("a/src/lib.rs", "a/src/free.rs");
+        let files = |free_src: &str, alloc: &str| {
+            check_snippet(
+                "tcb_boundary",
+                UNIQUE_CFG,
+                &[
+                    ("T.d/alloc.md", alloc),
+                    ("T.d/free.md", &far),
+                    ("a/src/lib.rs", &tagged_fn("alloc", "", "mint", "")),
+                    ("a/src/free.rs", free_src),
+                ],
+            )
+            .unwrap()
+        };
+        let drop_it = tagged_fn("free", "", "drop_it", "");
+        let d = files(&drop_it, alloc);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("`mint` tagged with row `alloc`, but T.d/free.md:3 also list(s) `mint`"),
+            "{d:#?}"
+        );
+        // That file has a `mint` of its own: each row lists its own file's.
+        let own = format!("{drop_it}{}", tagged_fn("free", "", "mint", ""));
+        assert!(files(&own, alloc).is_empty(), "{:#?}", files(&own, alloc));
+        // Planted negative control: the cited row lists the item and names another file.
+        let d = files(&own, &alloc.replace("a/src/lib.rs", "a/src/gone.rs"));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(
+            d[0].message
+                .contains("which lists `mint` but does not name a/src/lib.rs in its `File` column"),
+            "{d:#?}"
+        );
         // Without `unique_in`, two rows may list it.
         let plain = UNIQUE_CFG.replace(", unique_in = \"File\"", "");
         let d = check_snippet(

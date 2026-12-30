@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.116
+
+- `tcb_boundary` `require_tag`: with `unique_in = "File"`, a row lists only items of the files it names. Refused now as well: a tag that cites a row which
+  lists the item and does not name its file; and another row that lists the item, names files of the instance, and none of them has an item of that name.
+  A ledger that is split so that each row names fewer files keeps its check that one row alone lists an item.
+
 ## 0.8.115
 
 - `tcb_boundary`: `loc.test_cfgs`, the compiler cfgs that no shipped build sets (say the one of a fake driver). A line that compiles only under them is
