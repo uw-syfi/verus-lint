@@ -899,6 +899,81 @@ fn trusted_item(f: &ParsedFile, t: &Tok) -> Option<TrustedItem> {
     })
 }
 
+/// The finding for an item that its cited row lists (`item`, found in a cell by `lists`), where the row
+/// does not name the item's file, or where another row lists it that may not (`unique_in`, module docs).
+/// `holds` says whether a file has such an item.
+#[allow(clippy::too_many_arguments, reason = "the parts of one finding")]
+fn not_its_own(
+    f: &ParsedFile,
+    t: &Tok,
+    what: &str,
+    row: &str,
+    l: &Ledger,
+    cfg: &TagCfg,
+    item: &str,
+    lists: &dyn Fn(&str) -> bool,
+    holds: &dyn Fn(&str) -> Option<bool>,
+) -> Option<Diagnostic> {
+    let col = cfg.unique_in.as_deref()?;
+    let (cited, others): (Vec<_>, Vec<_>) = l
+        .rows_with(&[col])
+        .into_iter()
+        .filter(|r| cfg.items.iter().any(|c| lists(r.cell(c))))
+        .partition(|r| {
+            let name = if l.dir {
+                r.file.row.clone()
+            } else {
+                r.cells
+                    .first()
+                    .and_then(|c| backticked(c).into_iter().next())
+            };
+            name.as_deref() == Some(row)
+        });
+    let files = |cell: &str| -> Vec<String> {
+        backticked(cell)
+            .iter()
+            .map(|p| span_path(p).to_string())
+            .collect()
+    };
+    if !cited.is_empty() && !cited.iter().any(|r| files(r.cell(col)).contains(&f.path)) {
+        return Some(
+            Diagnostic::at(
+                &f.path,
+                t.line,
+                t.col,
+                format!("`{what}` of `{item}` tagged with row `{row}`, which lists `{item}` but does not name {} in its `{col}` column", f.path),
+            )
+            .help("a row lists only items of the files it names: name the file there (a reviewed trust change) or fix the tag"),
+        );
+    }
+    // Another row may list an item of this name that stands in a file of its own.
+    let others: Vec<String> = others
+        .into_iter()
+        .filter(|r| {
+            let named = files(r.cell(col));
+            let found: Vec<bool> = named.iter().filter_map(|p| holds(p)).collect();
+            named.contains(&f.path) || (!found.is_empty() && !found.contains(&true))
+        })
+        .map(|r| r.at())
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(
+        Diagnostic::at(
+            &f.path,
+            t.line,
+            t.col,
+            format!(
+                "`{what}` of `{item}` tagged with row `{row}`, but {} also list(s) `{item}` for {}",
+                others.join(", "),
+                f.path
+            ),
+        )
+        .help("each trusted item rests on one row: drop it from all rows but one (a reviewed trust change)"),
+    )
+}
+
 /// The finding for a match at `t`, tagged with row `row`, whose item that row does not list, or
 /// that another row lists too. `holds` says whether a file has such an item (`Rule::holds`).
 fn unlisted(
@@ -956,64 +1031,7 @@ fn unlisted(
                 .is_some_and(|a| listed(c, a, &owners))
     };
     if cells.iter().any(|c| lists(c)) {
-        let col = cfg.unique_in.as_deref()?;
-        let (cited, others): (Vec<_>, Vec<_>) = l
-            .rows_with(&[col])
-            .into_iter()
-            .filter(|r| cfg.items.iter().any(|c| lists(r.cell(c))))
-            .partition(|r| {
-                let name = if l.dir {
-                    r.file.row.clone()
-                } else {
-                    r.cells
-                        .first()
-                        .and_then(|c| backticked(c).into_iter().next())
-                };
-                name.as_deref() == Some(row)
-            });
-        let files = |cell: &str| -> Vec<String> {
-            backticked(cell)
-                .iter()
-                .map(|p| span_path(p).to_string())
-                .collect()
-        };
-        if !cited.is_empty() && !cited.iter().any(|r| files(r.cell(col)).contains(&f.path)) {
-            return Some(
-                Diagnostic::at(
-                    &f.path,
-                    t.line,
-                    t.col,
-                    format!("`{what}` of `{item}` tagged with row `{row}`, which lists `{item}` but does not name {} in its `{col}` column", f.path),
-                )
-                .help("a row lists only items of the files it names: name the file there (a reviewed trust change) or fix the tag"),
-            );
-        }
-        // Another row may list an item of this name that stands in a file of its own.
-        let others: Vec<String> = others
-            .into_iter()
-            .filter(|r| {
-                let named = files(r.cell(col));
-                let found: Vec<bool> = named.iter().filter_map(|p| holds(p, &is)).collect();
-                named.contains(&f.path) || (!found.is_empty() && !found.contains(&true))
-            })
-            .map(|r| r.at())
-            .collect();
-        if others.is_empty() {
-            return None;
-        }
-        return Some(
-            Diagnostic::at(
-                &f.path,
-                t.line,
-                t.col,
-                format!(
-                    "`{what}` of `{item}` tagged with row `{row}`, but {} also list(s) `{item}` for {}",
-                    others.join(", "),
-                    f.path
-                ),
-            )
-            .help("each trusted item rests on one row: drop it from all rows but one (a reviewed trust change)"),
-        );
+        return not_its_own(f, t, what, row, l, cfg, &item, &lists, &|p| holds(p, &is));
     }
     let spell = owners
         .iter()
