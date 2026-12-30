@@ -954,11 +954,7 @@ impl AstRule for Rule {
         for f in &ctx.ws.files {
             defs.add(f, &gate);
         }
-        let crates: BTreeSet<String> = ctx
-            .crates()
-            .iter()
-            .map(|c| c.name.replace('-', "_"))
-            .collect();
+        let crates: BTreeSet<String> = ctx.crates().iter().map(|c| c.library.clone()).collect();
         let by_path: BTreeMap<&str, &ParsedFile> =
             ctx.ws.files.iter().map(|f| (f.path.as_str(), f)).collect();
         let mut reexports: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.119
+
+- A crate goes by the name of its library (`[lib] name`), not of its package, wherever a rule follows a path into another crate: `restrict_reveal`,
+  `unchecked_requires`, `closed_surface`, `crate_hygiene`, `doc_link_targets`, `planted_controls_reached`, `data_only_crates`. A dependency that is renamed
+  (`x = { package = ".." }`) goes by its key, as before. `restrict_reveal` refused `reveal(face::f)` of a package `face-sdk` whose library is `face`; and a
+  path that starts with the package's name, which the compiler refuses, no longer counts as one into that crate.
+
 ## 0.8.118
 
 - `public_fns_promise`: a public executable function that is a method of one of `types`, or takes or gives one, has an `ensures`, stands inside `verus!`,

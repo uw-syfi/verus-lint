@@ -394,8 +394,8 @@ impl Rule {
         if f.crate_index == Some(home) {
             return !f.fns.iter().any(|x| x.name == name);
         }
-        let lib = ctx.ws.crates[home].name.replace('-', "_");
-        let from_home = |p: &str| p == lib || p.starts_with(&format!("{lib}::"));
+        let lib = &ctx.ws.crates[home].library;
+        let from_home = |p: &str| p == lib.as_str() || p.starts_with(&format!("{lib}::"));
         f.use_paths.iter().any(|u| {
             from_home(&u.path)
                 && (u.path.ends_with(&format!("::{name}")) || u.path.ends_with("::*"))

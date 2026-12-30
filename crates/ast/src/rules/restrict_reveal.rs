@@ -26,7 +26,7 @@
 //! * a `reveal` or `reveal_with_fuel` of a protected function, wherever it stands: in a `by` block, a broadcast proof, the
 //!   arguments or the body of a macro;
 //! * a path that no function of the workspace, the standard library or vstd answers to, whatever its name: an import a macro
-//!   writes, a function a macro defines, a module under another name (`#[path]`, `extern crate .. as`, a `[lib] name`).
+//!   writes, a function a macro defines, a module under another name (`#[path]`, `extern crate .. as`).
 //!   Name the function by its path from its crate;
 //! * a `reveal` whose path holds a macro's variable (`reveal($f)`): the macro opens whatever it is given.
 //!
@@ -547,6 +547,60 @@ mod tests {
             ("user/tests/it.rs", "", "eng::path::groups::state"),
         ] {
             refused(at, uses, &format!("reveal({name});"), STATE);
+        }
+    }
+
+    /// A crate whose library has another name than its package goes by that name in code, unless the one that depends on it renames it.
+    #[test]
+    fn a_crate_goes_by_the_name_of_its_library() {
+        let found = |dep: &str, path: &str| {
+            let user = format!("[package]\nname = \"user\"\n[dependencies]\n{dep}\n");
+            let shared = "[workspace]\nmembers = [\"*\"]\n[workspace.dependencies]\nface-sdk = { path = \"face\" }\nf = { package = \"face-sdk\", path = \"face\" }\n";
+            let text = proof("", &format!("reveal({path});"));
+            let files = [
+                ("Cargo.toml", shared),
+                ("eng/Cargo.toml", "[package]\nname = \"eng\"\n"),
+                ("eng/src/lib.rs", "pub mod path;\npub mod other;"),
+                ("eng/src/path.rs", "pub mod groups;"),
+                ("eng/src/path/groups.rs", GROUPS),
+                (
+                    "eng/src/other.rs",
+                    "verus! {\n#[verifier::opaque]\npub open spec fn free(x: int) -> bool { true }\n}",
+                ),
+                (
+                    "face/Cargo.toml",
+                    "[package]\nname = \"face-sdk\"\n[lib]\nname = \"face\"\n[dependencies]\neng = { path = \"../eng\" }\n",
+                ),
+                (
+                    "face/src/lib.rs",
+                    "pub mod proof { pub use eng::other::free; pub use eng::path::groups::state; }",
+                ),
+                ("user/Cargo.toml", user.as_str()),
+                (USER, text.as_str()),
+            ];
+            let d = check_snippet("restrict_reveal", INST, &files).unwrap();
+            d.iter().map(crate::Diagnostic::render).collect::<Vec<_>>()
+        };
+        let plain = "face-sdk = { path = \"../face\" }";
+        let renamed = "f = { package = \"face-sdk\", path = \"../face\" }";
+        for (dep, name) in [
+            (plain, "face"),
+            ("face-sdk.workspace = true", "face"),
+            (renamed, "f"),
+            ("f.workspace = true", "f"),
+        ] {
+            let free = found(dep, &format!("{name}::proof::free"));
+            assert_eq!(free, Vec::<String>::new(), "{dep}");
+            let held = found(dep, &format!("{name}::proof::state"));
+            assert!(
+                held.len() == 1 && held[0].contains(STATE),
+                "{dep}: {held:#?}"
+            );
+        }
+        // Names that no crate has there: the package's, the library's of a crate that was renamed, and one of nothing.
+        for (dep, name) in [(plain, "face_sdk"), (renamed, "face"), (plain, "gone")] {
+            let d = found(dep, &format!("{name}::proof::free"));
+            assert_eq!(d.len(), 1, "{dep} {name}: {d:#?}");
         }
     }
 

@@ -356,7 +356,8 @@ fn visibility(f: &ParsedFile, info: &FnInfo, module: &str) -> Vis {
     Vis::In(module.to_string())
 }
 
-/// Dependencies of each crate by the name code uses; with `tests`, those of its tests too.
+/// Dependencies of each crate by the name code uses: the key of one that is renamed (`package = ".."`), else the name of its library, as cargo gives it. With
+/// `tests`, those of its tests too.
 fn dep_names(ctx: &WorkspaceCtx<'_>, tests: bool) -> Vec<HashMap<String, usize>> {
     let crates = ctx.crates();
     let by_name: HashMap<&str, usize> = crates
@@ -396,13 +397,17 @@ fn dep_names(ctx: &WorkspaceCtx<'_>, tests: bool) -> Vec<HashMap<String, usize>>
             }
         }
         // The crate itself: a binary names its own library.
-        let mut m = HashMap::from([(c.name.replace('-', "_"), i)]);
+        let mut m = HashMap::from([(c.library.clone(), i)]);
         for (key, v) in tables.into_iter().flatten() {
             let own = v.get("package").and_then(toml::Value::as_str);
             let shared = || ws?.get(key)?.get("package")?.as_str();
-            let package = own.or_else(shared).unwrap_or(key);
-            if let Some(&j) = by_name.get(package) {
-                m.insert(key.replace('-', "_"), j);
+            let renamed = own.or_else(shared);
+            if let Some(&j) = by_name.get(renamed.unwrap_or(key)) {
+                let name = match renamed {
+                    Some(_) => key.replace('-', "_"),
+                    None => crates[j].library.clone(),
+                };
+                m.insert(name, j);
             }
         }
         out.push(m);

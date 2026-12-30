@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub struct CrateInfo {
     /// Package name.
     pub name: String,
+    /// The name its library has in code: `[lib] name`, else the package's with `_` for `-`.
+    pub library: String,
     /// Directory relative to the workspace root, `/`-separated (`""` for the root package).
     pub dir: String,
     /// Indices into [`Workspace::files`] of the crate's `.rs` files.
@@ -117,14 +119,23 @@ fn rel(root: &Path, p: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// A manifest's package name, and whether it sets `[package.metadata.verus] verify = true`.
-fn package(manifest: &Path) -> Option<(String, bool)> {
+/// A manifest's package name, the name of its library in code, and whether it sets `[package.metadata.verus] verify = true`.
+fn package(manifest: &Path) -> Option<(String, String, bool)> {
     let text = std::fs::read_to_string(manifest).ok()?;
     let doc: toml::Table = toml::from_str(&text).ok()?;
-    Some((
-        doc.get("package")?.get("name")?.as_str()?.to_string(),
-        verified(&doc),
-    ))
+    let name = doc.get("package")?.get("name")?.as_str()?.to_string();
+    let library = lib_name(&doc).unwrap_or_else(|| in_code(&name));
+    Some((name, library, verified(&doc)))
+}
+
+/// `name` as code writes it.
+fn in_code(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// The `[lib] name` of a manifest.
+fn lib_name(doc: &toml::Table) -> Option<String> {
+    Some(in_code(doc.get("lib")?.get("name")?.as_str()?))
 }
 
 /// `[package.metadata.verus] verify = true` in a parsed manifest.
@@ -236,12 +247,13 @@ impl Workspace {
         let mut crates: Vec<(CrateInfo, Vec<PathBuf>)> = dirs
             .iter()
             .filter_map(|d| {
-                let (name, verified) = package(&d.join("Cargo.toml"))?;
+                let (name, library, verified) = package(&d.join("Cargo.toml"))?;
                 let mut files = Vec::new();
                 walk_rs(d, d, skip_dirs, &mut files);
                 Some((
                     CrateInfo {
                         name,
+                        library,
                         dir: rel(&root, d),
                         files: Vec::new(),
                         verified,
@@ -322,11 +334,15 @@ impl Workspace {
         let tests = globset(test_files)?;
         let mut named: BTreeMap<String, String> = BTreeMap::new();
         let mut verified_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut libraries: BTreeMap<String, String> = BTreeMap::new();
         let mut virtual_files = BTreeMap::new();
         for (p, text) in files {
             if let Some(dir) = p.strip_suffix("Cargo.toml") {
                 let dir = dir.trim_end_matches('/').to_string();
                 let doc = toml::from_str::<toml::Table>(text).ok();
+                if let Some(l) = doc.as_ref().and_then(lib_name) {
+                    libraries.insert(dir.clone(), l);
+                }
                 if doc.as_ref().is_some_and(verified) {
                     verified_dirs.insert(dir.clone());
                 }
@@ -372,6 +388,7 @@ impl Workspace {
         let mut crates: Vec<CrateInfo> = crate_dirs
             .into_iter()
             .map(|(dir, name)| CrateInfo {
+                library: libraries.remove(&dir).unwrap_or_else(|| in_code(&name)),
                 name,
                 verified: verified_dirs.contains(&dir),
                 dir,
