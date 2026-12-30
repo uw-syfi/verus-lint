@@ -39,6 +39,10 @@
 //!   `closed_globs` (rustdoc resolves a bare name only in scope: a definition or import, which is
 //!   an identifier token, or the preludes).
 //!
+//! * **private**: the doc is of a public item and the target resolves to one that is not `pub` (rustdoc's
+//!   `private_intra_doc_links`). In a module that is not public this alone is asked, of the items and the methods of the types
+//!   that a `pub use` of one of the crate's public modules names.
+//!
 //! Every other link passes, including a qualified path whose name the workspace never defines (a
 //! standard or external item). Definitions are read from every file of the workspace; links from
 //! the instance's files.
@@ -957,11 +961,19 @@ impl AstRule for Rule {
             .collect();
         let by_path: BTreeMap<&str, &ParsedFile> =
             ctx.ws.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut reexports: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for f in ctx.files() {
             let Some(c) = ctx.crate_of(f) else { continue };
-            if gate.off_files.contains_key(f.path.as_str())
-                || !file_public(&c.dir, &f.path, &by_path)
-            {
+            if gate.off_files.contains_key(f.path.as_str()) {
+                continue;
+            }
+            // In a module that is not public only what a `pub use` of its crate names is judged, and only by **private**.
+            let shown_by_use = (!file_public(&c.dir, &f.path, &by_path)).then(|| {
+                reexports
+                    .entry(c.dir.as_str())
+                    .or_insert_with(|| reexported(&c.dir, &by_path))
+            });
+            if shown_by_use.as_ref().is_some_and(|n| n.is_empty()) {
                 continue;
             }
             let lines: Vec<&str> = f.source.lines().collect();
@@ -969,6 +981,12 @@ impl AstRule for Rule {
             let open_glob = self.open_glob(f, &crates);
             let inline_mods = inline_mod_spans(&f.tokens);
             for link in doc_links(&f.source) {
+                if shown_by_use
+                    .as_ref()
+                    .is_some_and(|names| !named(f, &lines, link.line, names))
+                {
+                    continue;
+                }
                 if f.is_test_line(link.line) || in_string.contains(&link.line) {
                     continue;
                 }
@@ -979,7 +997,11 @@ impl AstRule for Rule {
                     continue;
                 };
                 let k = f.crate_index;
-                let fault = self.fault(&segs, &defs, &crates, open_glob, k).or_else(|| {
+                let first = match shown_by_use {
+                    None => self.fault(&segs, &defs, &crates, open_glob, k),
+                    Some(_) => None,
+                };
+                let fault = first.or_else(|| {
                     let private = Private {
                         file: f,
                         dir: &c.dir,
@@ -1281,6 +1303,70 @@ fn file_public(dir: &str, path: &str, files: &BTreeMap<&str, &ParsedFile>) -> bo
         }
     }
     true
+}
+
+/// The names that the `pub use` lines of the crate's public modules give, each of a path that begins in the crate itself (`crate`, `self`, `super` or a module that the file declares) and under
+/// its own name. A glob gives none, and neither does a path into another crate.
+fn reexported(dir: &str, files: &BTreeMap<&str, &ParsedFile>) -> BTreeSet<String> {
+    let src = if dir.is_empty() {
+        "src/".to_string()
+    } else {
+        format!("{dir}/src/")
+    };
+    let mut out = BTreeSet::new();
+    for (path, f) in files.range(src.as_str()..) {
+        if !path.starts_with(&src) {
+            break;
+        }
+        if !file_public(dir, path, files) {
+            continue;
+        }
+        for s in f.surface.iter().filter(|s| s.keyword == "use" && s.public) {
+            let mut path = s.name.split("::").collect::<Vec<_>>().into_iter();
+            let first = path.next().unwrap_or_default();
+            let own = matches!(first, "crate" | "self" | "super")
+                || f.mods.iter().any(|m| m.name == first && !m.cfg_test);
+            let Some(name) = path.next_back().filter(|n| own && *n != "*") else {
+                continue;
+            };
+            if s.rename.as_deref().is_none_or(|r| r == name) && !f.is_test_line(s.line) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Is the outer doc that holds `line` one of a top-level item of `names`, or of a method of an inherent impl of a type of `names`.
+fn named(f: &ParsedFile, lines: &[&str], line: u32, names: &BTreeSet<String>) -> bool {
+    let at = |n: u32| lines.get(n as usize - 1).copied().unwrap_or("");
+    if at(line).trim_start().starts_with("//!") {
+        return false;
+    }
+    let mut end = line;
+    while (end as usize) < lines.len() && doc_body(at(end + 1)).is_some() {
+        end += 1;
+    }
+    // The first item behind the doc.
+    let Some(item) = f
+        .items
+        .iter()
+        .filter(|i| i.line > end)
+        .min_by_key(|i| i.line)
+    else {
+        return false;
+    };
+    if item.kind == ItemKind::Fn
+        && let Some(func) = f
+            .fns
+            .iter()
+            .find(|g| g.line == item.line && g.name == item.name)
+    {
+        // A method is shown with its type, a function by its own name.
+        let owner = func.impl_self.as_ref().unwrap_or(&item.name);
+        return func.impl_trait.is_none() && !func.in_trait && names.contains(owner);
+    }
+    names.contains(&item.name)
 }
 
 /// Does a `macro_rules!` of the file declare module `name` as `pub`: some macro body emits
@@ -1855,5 +1941,33 @@ mod tests {
                 target: "a::b".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn a_doc_in_a_private_module_is_judged_when_a_pub_use_shows_its_item() {
+        let lib = "mod server;\nmod passes;\nmod hidden;\npub use server::{Server, PINS};\npub use other::Far;\n";
+        let server = "pub struct Server;\nconst FORM: u8 = 1;\n/// As [`FORM`] says.\npub const PINS: u8 = FORM;\n\
+                      /// As [`FORM`] says.\npub const ALONE: u8 = FORM;\n/// [`Gone`] and [`FORM`].\npub struct Far;\n";
+        let passes = "use crate::server::Server;\nimpl Server {\n    /// As [`crate::hidden`] does.\n    pub fn go(&self) {}\n    \
+                      /// As [`crate::hidden`] does.\n    fn own(&self) {}\n    /// As [`crate::hidden::shown`] does.\n    pub fn on(&self) {}\n}\n\
+                      pub struct Inner;\nimpl Inner {\n    /// As [`crate::hidden`] does.\n    pub fn go(&self) {}\n}\n";
+        let files = [
+            ("a/src/lib.rs", lib),
+            ("a/src/server.rs", server),
+            ("a/src/passes.rs", passes),
+            ("a/src/hidden.rs", "pub fn shown() {}\n"),
+        ];
+        // `PINS` and `Server::go`; not `ALONE`, which no `pub use` names, nor `Far`, which names another crate's.
+        assert_eq!(
+            found(&files),
+            [
+                ("a/src/passes.rs".to_string(), 3),
+                ("a/src/server.rs".to_string(), 3)
+            ]
+        );
+        // The same without the `pub use`: nothing is public, nothing is judged.
+        let mut none = files;
+        none[0].1 = "mod server;\nmod passes;\nmod hidden;\n";
+        assert_eq!(found(&none), []);
     }
 }
