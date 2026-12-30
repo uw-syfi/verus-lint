@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.118
+
+- `public_fns_promise`: a public executable function that is a method of one of `types`, or takes or gives one, has an `ensures`, stands inside `verus!`,
+  and names in its `ensures` whatever listed value it is given as `&mut`. Verus passes a function without an `ensures` and tells its caller nothing, so a
+  value built by such calls carries no promise and no proof fails.
+
 ## 0.8.117
 
 - `doc_link_targets`: a doc in a module that is not public is judged for links to private items when a `pub use` of one of the crate's public modules names

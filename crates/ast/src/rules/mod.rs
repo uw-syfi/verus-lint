@@ -51,6 +51,7 @@ pub mod planted_controls_reached;
 pub mod premise_hygiene;
 pub(crate) mod premise_intro;
 pub mod proof_reachable;
+pub mod public_fns_promise;
 pub mod public_surface;
 pub mod quarantined_syntax;
 pub mod repr_c_mirror;
@@ -331,6 +332,12 @@ pub fn register_builtins(r: &mut RuleRegistry) {
             ghost_cfg_allowlist::SUMMARY,
             ghost_cfg_allowlist::factory,
             ghost_cfg_allowlist::NAMES,
+        ),
+        (
+            public_fns_promise::ID,
+            public_fns_promise::SUMMARY,
+            public_fns_promise::factory,
+            public_fns_promise::NAMES,
         ),
         (
             one_impl_per_body::ID,
