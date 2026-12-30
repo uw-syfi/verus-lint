@@ -202,7 +202,11 @@ fn other_crates(f: &ParsedFile, ctx: &WorkspaceCtx<'_>) -> BTreeSet<String> {
         && let Ok(doc) = manifest::read(ctx, &manifest::under(&c.dir, "Cargo.toml"))
     {
         let deps = manifest::dependencies(c, &doc, &root).into_iter();
-        out.extend(deps.filter(|d| !d.dev).map(|d| d.name.replace('-', "_")));
+        out.extend(deps.filter(|d| !d.dev).map(|d| {
+            let of = |c: &&CrateInfo| d.name == d.package && c.name == d.package;
+            let member = ctx.crates().iter().find(of);
+            member.map_or_else(|| d.name.replace('-', "_"), |c| c.library.clone())
+        }));
     }
     out
 }

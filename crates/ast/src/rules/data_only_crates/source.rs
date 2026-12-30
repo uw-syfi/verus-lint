@@ -112,7 +112,7 @@ pub(super) fn check(
     let mut shipped: BTreeMap<String, File> = BTreeMap::new();
     let mut names = Names::default();
     for c in judged {
-        names.mods.insert(c.name.replace('-', "_"));
+        names.mods.insert(c.library.clone());
         shipped.extend(shipped_files(ctx, c, out));
     }
     for f in shipped.values() {

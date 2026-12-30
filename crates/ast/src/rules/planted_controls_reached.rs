@@ -2690,7 +2690,7 @@ impl Rule {
             let names = modules.entry(f.path.as_str()).or_default();
             match file_module(rel) {
                 Some(m) => names.push(m),
-                None => names.extend(krate.map(|c| c.name.replace('-', "_"))),
+                None => names.extend(krate.map(|c| c.library.clone())),
             }
         }
         // `#[path = ".."] mod name;`: the file is also module `name`.
