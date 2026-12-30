@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.117
+
+- `doc_link_targets`: a doc in a module that is not public is judged for links to private items when a `pub use` of one of the crate's public modules names
+  its item, or the type whose method it is on. Rustdoc renders those docs with the item and refuses such a link; the rule passed them all.
+
 ## 0.8.116
 
 - `tcb_boundary` `require_tag`: with `unique_in = "File"`, a row lists only items of the files it names. Refused now as well: a tag that cites a row which
