@@ -4,11 +4,16 @@
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
+extern crate rustc_lexer;
+extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_span;
+extern crate rustc_type_ir;
 
 mod artifacts;
 mod program;
+mod promise;
+mod source;
 mod verus;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,6 +22,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use artifacts::{Built, Library};
+use promise::Promises;
 use rustc_hir::definitions::DefPathData;
 use rustc_middle::ty::print::PrintTraitRefExt;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -173,6 +179,8 @@ struct Counts {
     judged: usize,
     refused: usize,
     unread: Vec<String>,
+    /// Not judged, of a checked trait that says nothing.
+    let_by: usize,
     outside: BTreeMap<String, usize>,
     unknown: usize,
 }
@@ -207,14 +215,17 @@ impl Check {
                 all.own |= t.own;
                 all.promises |= t.promises;
                 all.switches.extend(t.switches.iter().cloned());
+                all.says.extend(t.says.iter().map(|(n, s)| (n.clone(), *s)));
             }
         }
         let mut ids: HashMap<Name, DefId> = HashMap::new();
         for c in judged.keys() {
             ids.extend(tcx.traits(*c).iter().map(|t| (name(tcx, *t), *t)));
         }
+        let mut promises = Promises::new(tcx, &traits, &judged);
         let mut refused = 0;
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut asked: Vec<(&str, CrateNum)> = vec![];
         for library in &self.args.crates {
             let (n, file) = (&library.name, &library.rmeta);
             let c = *tcx
@@ -222,11 +233,14 @@ impl Check {
                 .iter()
                 .find(|c| loaded_from(tcx, **c, file))
                 .ok_or_else(|| format!("{n}: rustc did not load {}", file.display()))?;
-            let j = judged.get(&c);
-            if let Some(j) = j {
-                one_run(tcx, c, library, j).map_err(|e| format!("{n}: {e}"))?;
+            if let Some(j) = judged.get(&c) {
+                let moved = one_run(tcx, c, library, j).map_err(|e| format!("{n}: {e}"))?;
+                promises.moved.push(moved);
             }
-            refused += self.one(tcx, n, c, j, &traits, &ids)?;
+            asked.push((n, c));
+        }
+        for (n, c) in asked {
+            refused += self.one(n, c, &promises, &ids)?;
             seen.insert(tcx.crate_name(c).to_string());
         }
         if let Some((program, plain)) = &self.args.program {
@@ -234,7 +248,7 @@ impl Check {
             for &c in tcx.crates(()) {
                 let n = tcx.crate_name(c).to_string();
                 if plain.contains(&n) && !judged.contains_key(&c) && seen.insert(n.clone()) {
-                    refused += self.one(tcx, &n, c, None, &traits, &ids)?;
+                    refused += self.one(&n, c, &promises, &ids)?;
                 }
             }
             let left: Vec<&str> = plain
@@ -255,13 +269,13 @@ impl Check {
 
     fn one(
         &self,
-        tcx: TyCtxt<'_>,
         crate_name: &str,
         c: CrateNum,
-        j: Option<&Judged>,
-        traits: &HashMap<&Name, Trait>,
+        promises: &Promises<'_, '_>,
         ids: &HashMap<Name, DefId>,
     ) -> Result<usize, String> {
+        let (tcx, traits) = (promises.tcx, promises.traits);
+        let j = promises.judged.get(&c);
         let impls: Vec<(DefId, Name)> = tcx
             .trait_impls_in_crate(c)
             .iter()
@@ -329,11 +343,30 @@ impl Check {
                     "judged"
                 }
                 Some(why) if t.own || promised(tcx, t, head.self_ty(), ids) => {
-                    k.refused += 1;
-                    println!(
-                        "refused: crate {crate_name}: {who}: {why}, so the trait's contract is believed of it, not proved"
-                    );
-                    "refused"
+                    // Only what Verus left out by itself: an impl that says `external`, or whose contract is assumed, is asked for.
+                    let says = if [SKIPPED, UNLISTED].contains(&why) {
+                        promises.nothing(*id)
+                    } else {
+                        Err(String::new())
+                    };
+                    if let Err(says) = says {
+                        k.refused += 1;
+                        let says = if says.is_empty() {
+                            says
+                        } else {
+                            format!("; it is not let by: {says}")
+                        };
+                        println!(
+                            "refused: crate {crate_name}: {who}: {why}, so the trait's contract is believed of it, not proved{says}"
+                        );
+                        "refused"
+                    } else {
+                        k.let_by += 1;
+                        println!(
+                            "let by: crate {crate_name}: {who}: {why}, and its trait promises nothing"
+                        );
+                        "let by"
+                    }
                 }
                 Some(_) => {
                     *k.outside.entry(tcx.def_path_str(head.def_id)).or_default() += 1;
@@ -352,7 +385,7 @@ impl Check {
         }
         let outside: Vec<String> = k.outside.iter().map(|(t, n)| format!("{t} {n}")).collect();
         println!(
-            "impls of {crate_name}{}: {} compared, {} judged, {} refused, {} methods with external_body; not judged, of traits specified from outside: {}; of traits unknown to Verus: {}",
+            "impls of {crate_name}{}: {} compared, {} judged, {} refused, {} methods with external_body; not judged, of traits specified from outside: {}; of traits unknown to Verus: {}; let by, of traits that promise nothing: {}",
             if j.is_none() {
                 " (no .vir file: not compiled by Verus)"
             } else {
@@ -367,11 +400,16 @@ impl Check {
             } else {
                 outside.join(", ")
             },
-            k.unknown
+            k.unknown,
+            k.let_by
         );
         Ok(k.refused)
     }
 }
+
+/// The reasons that are Verus' own doing, and no mark of whoever wrote the impl.
+const SKIPPED: &str = "Verus skipped it";
+const UNLISTED: &str = "Verus does not list it";
 
 /// Why an impl of the trait `of` does not count as judged; None when it does. `same`: how many impls of the crate have its name.
 fn why(
@@ -384,7 +422,7 @@ fn why(
 ) -> Option<&'static str> {
     let Some(l) = l else {
         return Some(if compiled {
-            "Verus does not list it"
+            UNLISTED
         } else {
             "Verus did not compile this crate"
         });
@@ -395,7 +433,7 @@ fn why(
     } else if l.assumed {
         Some("its contract is only assumed (assume_specification)")
     } else if l.judged == 0 {
-        Some("Verus skipped it")
+        Some(SKIPPED)
     } else if l.skipped > 0 || l.judged != same {
         Some("Verus judged only some of the impls that have its name")
     } else if !l.traits.contains(of) {
@@ -450,8 +488,13 @@ fn moved<'a>(sources: impl Iterator<Item = &'a Path>, root: &Path) -> Option<(Pa
 /// An error unless the crate's `.rmeta` and `.vir` file are of one run: one crate id, every source file rustc names with the hash that
 /// Verus read, and the `.vir` file not the older one. Cargo sets an `.rmeta` file's time to the start of the run that wrote it, so an older `.vir`
 /// is of an earlier run, though every source file of the crate itself is as it was (a macro of a crate below may not be). And the sources
-/// stand in this checkout as Verus read them.
-fn one_run(tcx: TyCtxt<'_>, c: CrateNum, library: &Library, j: &Judged) -> Result<(), String> {
+/// stand in this checkout as Verus read them. Gives where Verus saw the checkout, and where it stands.
+fn one_run(
+    tcx: TyCtxt<'_>,
+    c: CrateNum,
+    library: &Library,
+    j: &Judged,
+) -> Result<(PathBuf, PathBuf), String> {
     if j.crate_id != tcx.stable_crate_id(c).as_u64() {
         return Err("its .vir file is of another crate".to_owned());
     }
@@ -504,7 +547,7 @@ fn one_run(tcx: TyCtxt<'_>, c: CrateNum, library: &Library, j: &Judged) -> Resul
             ));
         }
     }
-    Ok(())
+    Ok((there, here))
 }
 
 /// Whether checked code gets an `ensures` of this trait, which stands outside checked code, for the type `of`: always when the trait's
