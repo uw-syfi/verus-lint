@@ -102,7 +102,9 @@ impl<'a, 'tcx> Promises<'a, 'tcx> {
             .instantiate_identity()
             .skip_normalization();
         if let Some(c) = self.unread.get_or_init(|| self.unread()) {
-            return Err(format!("Verus compiled the crate {c}, and its .vir file is gone"));
+            return Err(format!(
+                "Verus compiled the crate {c}, and its .vir file is gone"
+            ));
         }
         let mut met = Met::default();
         self.of_trait(head.def_id, &mut met)?;
@@ -414,9 +416,10 @@ fn rusts_own(tcx: TyCtxt<'_>, c: CrateNum) -> bool {
 fn macros_only(tcx: TyCtxt<'_>, c: CrateNum) -> bool {
     let source = tcx.used_crate_source(c);
     source.paths().count() > 0
-        && source
-            .paths()
-            .all(|p| p.extension().is_some_and(|e| e == std::env::consts::DLL_EXTENSION))
+        && source.paths().all(|p| {
+            p.extension()
+                .is_some_and(|e| e == std::env::consts::DLL_EXTENSION)
+        })
 }
 
 /// The functions, types, traits and impls of a loaded crate.
