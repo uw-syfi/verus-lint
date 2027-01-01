@@ -1,5 +1,12 @@
 # Changelog of verus-lint-impls
 
+## 0.1.5
+
+- An impl that Verus skipped is no more let by when something believed speaks of every type with a trait that an impl gives to a type because of
+  the skipped one: `impl<T: Q> R for T`, with an axiom over every `T: R`.
+- None is let by when a loaded crate that Verus compiled has no `.vir` file. Before, a type with an invariant from such a crate was taken for one
+  that Verus does not know.
+
 ## 0.1.4
 
 - An impl that Verus skipped is let by when its trait promises nothing: no contract on a method of it or of a trait it stands on, no ghost item,

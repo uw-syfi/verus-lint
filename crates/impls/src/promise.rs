@@ -36,7 +36,10 @@ pub struct Promises<'a, 'tcx> {
     /// Where Verus saw this checkout, and where it stands.
     pub moved: Vec<(PathBuf, PathBuf)>,
     speakers: HashMap<DefId, Vec<Speaker>>,
+    /// The impls with a type parameter: the trait that each gives, and the traits that its types are bound by.
+    given: Vec<(DefId, HashSet<DefId>)>,
     texts: OnceCell<Result<HashMap<CrateNum, Text>, String>>,
+    unread: OnceCell<Option<String>>,
 }
 
 type Said = Result<(), String>;
@@ -72,8 +75,21 @@ impl<'a, 'tcx> Promises<'a, 'tcx> {
             judged,
             moved: vec![],
             speakers,
+            given: given_by_impls(tcx),
             texts: OnceCell::new(),
+            unread: OnceCell::new(),
         }
+    }
+
+    /// A loaded crate that Verus compiled and whose `.vir` file is gone: nobody can read its axioms, nor which of its types say something.
+    fn unread(&self) -> Option<String> {
+        let tcx = self.tcx;
+        let plain = |c: &&CrateNum| !self.judged.contains_key(c) && !rusts_own(tcx, **c);
+        let found = tcx.crates(()).iter().filter(plain).find(|c| {
+            !tcx.crate_name(**c).as_str().starts_with("verus_")
+                && ids(tcx, **c).any(|d| of_verus(tcx, d))
+        });
+        found.map(|c| tcx.crate_name(*c).to_string())
     }
 
     /// Ok: checked code learns nothing from this impl.
@@ -83,17 +99,43 @@ impl<'a, 'tcx> Promises<'a, 'tcx> {
             .impl_trait_ref(id)
             .instantiate_identity()
             .skip_normalization();
+        if let Some(c) = self.unread.get_or_init(|| self.unread()) {
+            return Err(format!("Verus compiled the crate {c}, and its .vir file is gone"));
+        }
         let mut met = Met::default();
         self.of_trait(head.def_id, &mut met)?;
-        let mut supers: Vec<DefId> = supertrait_def_ids(tcx, head.def_id).collect();
-        supers.retain(|t| !compilers_own(tcx, *t));
-        for t in supers {
+        for t in self.reached(head.def_id) {
             self.spoken_of(t)?;
         }
         for a in head.args.types() {
             self.of_type(a, id, &mut met)?;
         }
         self.signatures(head.def_id, head.args, id, &mut met)
+    }
+
+    /// The traits that a type with `t` has by it: those that `t` stands on, and each that an impl gives to a type because one of its types
+    /// has one of these, `impl<T: Q> R for T` or `impl<T: Q> R for Row<T>`. What is believed of every type with R is believed of such a type too.
+    fn reached(&self, t: DefId) -> Vec<DefId> {
+        let tcx = self.tcx;
+        let with_supers = |t| supertrait_def_ids(tcx, t).filter(|s| !compilers_own(tcx, *s));
+        let mut all: Vec<DefId> = with_supers(t).collect();
+        let mut met: HashSet<DefId> = all.iter().copied().collect();
+        loop {
+            let more: Vec<DefId> = self
+                .given
+                .iter()
+                .filter(|(r, of)| !met.contains(r) && !of.is_disjoint(&met))
+                .flat_map(|(r, _)| with_supers(*r))
+                .collect();
+            if more.is_empty() {
+                return all;
+            }
+            for r in more {
+                if met.insert(r) {
+                    all.push(r);
+                }
+            }
+        }
     }
 
     /// The trait, all that it stands on, and the bounds of its associated types.
@@ -364,6 +406,55 @@ fn rusts_own(tcx: TyCtxt<'_>, c: CrateNum) -> bool {
         || tcx
             .get_diagnostic_item(sym::HashMap)
             .is_some_and(|d| d.krate == c)
+}
+
+/// The functions, types, traits and impls of a loaded crate.
+fn ids(tcx: TyCtxt<'_>, c: CrateNum) -> impl Iterator<Item = DefId> {
+    let count = rustc_metadata::creader::CStore::from_tcx(tcx).num_def_ids_untracked(c);
+    let all = (0..count).map(move |i| DefId {
+        krate: c,
+        index: DefIndex::from_usize(i),
+    });
+    all.filter(move |d| {
+        matches!(
+            tcx.def_kind(*d),
+            DefKind::Fn
+                | DefKind::AssocFn
+                | DefKind::AssocConst { .. }
+                | DefKind::Struct
+                | DefKind::Enum
+                | DefKind::Union
+                | DefKind::Trait
+                | DefKind::Impl { .. }
+        )
+    })
+}
+
+/// Whether the item stands in `verus!` or has a mark for Verus.
+fn of_verus(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.get_all_attrs(id).iter().any(|a| {
+        let first = a.path().first().map(ToString::to_string);
+        first.is_some_and(|t| t == "verus" || t == "verifier")
+    })
+}
+
+/// Every impl of a loaded crate whose types are bound by a trait, with the trait that it gives.
+fn given_by_impls(tcx: TyCtxt<'_>) -> Vec<(DefId, HashSet<DefId>)> {
+    let impls = tcx
+        .crates(())
+        .iter()
+        .filter(|c| !rusts_own(tcx, **c))
+        .flat_map(|c| tcx.trait_impls_in_crate(*c));
+    impls
+        .filter(|i| matches!(tcx.def_kind(**i), DefKind::Impl { of_trait: true }))
+        .map(|i| {
+            (
+                tcx.impl_trait_ref(*i).skip_binder().def_id,
+                traits_of(tcx, *i),
+            )
+        })
+        .filter(|(r, of)| !of.is_empty() && !compilers_own(tcx, *r))
+        .collect()
 }
 
 /// Every function of the crate with a bound, by the traits that its types are bound by.

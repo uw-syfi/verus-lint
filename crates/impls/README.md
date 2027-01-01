@@ -41,11 +41,12 @@ printed by name and counted, when this program has read all of this:
   to its fields. A trait object is what its trait says. Types of Rust's own libraries are looked at by their type arguments. A type parameter,
   a closure and an opaque type cannot be looked through;
 - nothing believed without a proof speaks of every type with the trait: no axiom, `external_body` function, `assume_specification` or
-  `external_trait_specification` that is bound by it or by a trait it stands on, and no crate that names the trait has `admit()` or
+  `external_trait_specification` that is bound by it, by a trait it stands on, or by one that an impl gives to a type because of these
+  (`impl<T: Q> R for T`), and no crate that names the trait has `admit()` or
   `assume(..)`. Private ghost functions are in neither file, so the sources are read for these, by the names in a function's head. A
   trusted function in the text of a macro with parameters there counts as one of every trait.
 
-What it cannot read counts as a promise. So the impl of a private trait is refused: the `.vir` file leaves out the methods of one. Write `pub`.
+What it cannot read counts as a promise. A loaded crate that Verus compiled and whose `.vir` file is gone is such a thing too, for every impl. So the impl of a private trait is refused: the `.vir` file leaves out the methods of one. Write `pub`.
 Nothing of this is kept from run to run: the day the trait gets an `ensures`, its plain impls are refused. An impl marked
 `verifier::external`, or whose contract comes from `assume_specification`, is refused whatever its trait says.
 
