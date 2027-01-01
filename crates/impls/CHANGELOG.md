@@ -1,5 +1,12 @@
 # Changelog of verus-lint-impls
 
+## 0.1.4
+
+- An impl that Verus skipped is let by when its trait promises nothing: no contract on a method of it or of a trait it stands on, no ghost item,
+  no type in a signature that is a promise by itself, and no axiom or other trusted item over every type with the trait. Each one is printed as
+  `let by: ..` and counted at the end of its crate's line. Anything that cannot be read is refused as before, and the line now ends with what the
+  trait says.
+
 ## 0.1.3
 
 - Reads the files of Verus 0.2026.12.27.fb52791 and is built with Rust 1.100.1. No longer reads those of 0.2026.07.18.3a4d30b.
