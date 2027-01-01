@@ -84,7 +84,9 @@ impl<'a, 'tcx> Promises<'a, 'tcx> {
     /// A loaded crate that Verus compiled and whose `.vir` file is gone: nobody can read its axioms, nor which of its types say something.
     fn unread(&self) -> Option<String> {
         let tcx = self.tcx;
-        let plain = |c: &&CrateNum| !self.judged.contains_key(c) && !rusts_own(tcx, **c);
+        let plain = |c: &&CrateNum| {
+            !self.judged.contains_key(c) && !rusts_own(tcx, **c) && !macros_only(tcx, **c)
+        };
         let found = tcx.crates(()).iter().filter(plain).find(|c| {
             !tcx.crate_name(**c).as_str().starts_with("verus_")
                 && ids(tcx, **c).any(|d| of_verus(tcx, d))
@@ -408,6 +410,15 @@ fn rusts_own(tcx: TyCtxt<'_>, c: CrateNum) -> bool {
             .is_some_and(|d| d.krate == c)
 }
 
+/// A crate of procedural macros: a library for the compiler to load, whose metadata has no item but these.
+fn macros_only(tcx: TyCtxt<'_>, c: CrateNum) -> bool {
+    let source = tcx.used_crate_source(c);
+    source.paths().count() > 0
+        && source
+            .paths()
+            .all(|p| p.extension().is_some_and(|e| e == std::env::consts::DLL_EXTENSION))
+}
+
 /// The functions, types, traits and impls of a loaded crate.
 fn ids(tcx: TyCtxt<'_>, c: CrateNum) -> impl Iterator<Item = DefId> {
     let count = rustc_metadata::creader::CStore::from_tcx(tcx).num_def_ids_untracked(c);
@@ -443,7 +454,7 @@ fn given_by_impls(tcx: TyCtxt<'_>) -> Vec<(DefId, HashSet<DefId>)> {
     let impls = tcx
         .crates(())
         .iter()
-        .filter(|c| !rusts_own(tcx, **c))
+        .filter(|c| !rusts_own(tcx, **c) && !macros_only(tcx, **c))
         .flat_map(|c| tcx.trait_impls_in_crate(*c));
     impls
         .filter(|i| matches!(tcx.def_kind(**i), DefKind::Impl { of_trait: true }))
