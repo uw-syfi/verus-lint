@@ -434,7 +434,7 @@ fn ids(tcx: TyCtxt<'_>, c: CrateNum) -> impl Iterator<Item = DefId> {
             tcx.def_kind(*d),
             DefKind::Fn
                 | DefKind::AssocFn
-                | DefKind::AssocConst { .. }
+                | DefKind::AssocConst
                 | DefKind::Struct
                 | DefKind::Enum
                 | DefKind::Union
@@ -445,6 +445,7 @@ fn ids(tcx: TyCtxt<'_>, c: CrateNum) -> impl Iterator<Item = DefId> {
 }
 
 /// Whether the item stands in `verus!` or has a mark for Verus.
+#[allow(deprecated)] // the marks of a tool have no parsed form
 fn of_verus(tcx: TyCtxt<'_>, id: DefId) -> bool {
     tcx.get_all_attrs(id).iter().any(|a| {
         let first = a.path().first().map(ToString::to_string);
